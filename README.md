@@ -21,7 +21,7 @@ The solver is a gas-only compressible Euler blast model (no moving bullet): a ti
 - Barrel length slider (3–20 in) scales uncorking pressure, jet speed, and blowdown time
 - Live cutaway playback with OpenFOAM Pro composite, Turbo velocity/Mach, Inferno log-overpressure, Magma temperature, Coolwarm Δp, and numerical Schlieren
 - CAD overlays: gunmetal walls, scale bar, timestamp, colorbar, virtual-mic marker, and a synced mic waveform
-- Virtual-mic waveform, peak overpressure (Pa and dB SPL), A-weighted SEL estimate, exit-jet speed, breech backpressure impulse
+- Virtual-mic waveform, positive peak overpressure (Pa and dB SPL), max |Δp| swing, A-weighted SEL estimate, exit-jet speed, breech backpressure impulse
 - Compare mode: Slot A vs Slot B with Δ dB
 - Export GIF, PNG sequence, and CSV waveform
 
@@ -32,7 +32,7 @@ Copy `CanSim.exe` anywhere and double-click it. No extra DLLs.
 Headless:
 
 ```text
-CanSim.exe --headless --stl mycan.stl --ammo 22lr-sv --barrel 16 --mode 2d --quality fast --out out
+CanSim.exe --headless --stl mycan.stl --ammo 22lr-sv --barrel 16 --mode 2d --quality fast --mic-dist 35 --mic-angle 90 --out out
 CanSim.exe --e2e --out out
 ```
 
@@ -68,4 +68,4 @@ Both files are stored threads-up (`Z = 180` breech, `Z = 0` muzzle). CanSim flip
 
 ## Physics notes
 
-This is an engineering blast model for ranking cans, not a certified metrology tool. Peak pressures are uncorking estimates scaled by barrel length. The virtual microphone sits in the exterior domain (default 55 mm at 28°). Quietness vs backpressure is the tradeoff to watch: a lower mic peak with a higher breech impulse is the usual suppressor compromise.
+This is an engineering blast model for ranking cans, not a certified metrology tool. Peak pressures are interior-ballistics muzzle / uncorking states scaled by barrel length. The virtual microphone sits beside the muzzle (default 35 mm at 90°). Reported peak SPL uses positive overpressure; max |Δp| swing is listed separately. Quietness vs backpressure is the tradeoff to watch: a lower mic peak with a higher breech impulse is the usual suppressor compromise.

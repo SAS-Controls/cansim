@@ -12,8 +12,12 @@ pub struct Trace {
 
 #[derive(Clone, Debug, Default)]
 pub struct Metrics {
+    /// Positive peak overpressure, max(p - p_amb, 0). Primary blast metric.
     pub peak_overpressure_pa: f64,
     pub peak_spl_db: f64,
+    /// Peak-to-peak / max absolute swing, max(|p - p_amb|).
+    pub peak_swing_pa: f64,
+    pub peak_swing_db: f64,
     pub a_sel_db: f64,
     pub exit_jet_peak_mps: f64,
     pub breech_impulse_pa_s: f64,
@@ -33,10 +37,13 @@ impl Trace {
             return Metrics::default();
         }
         let mut peak_op: f64 = 0.0;
+        let mut peak_swing: f64 = 0.0;
         let mut peak_br = P_AMB;
         let mut jet: f64 = 0.0;
         for i in 0..self.t.len() {
-            peak_op = peak_op.max((self.p_mic[i] - P_AMB).abs());
+            let dp = self.p_mic[i] - P_AMB;
+            peak_op = peak_op.max(dp.max(0.0));
+            peak_swing = peak_swing.max(dp.abs());
             peak_br = peak_br.max(self.p_breech[i]);
             jet = jet.max(self.v_exit[i]);
         }
@@ -44,6 +51,8 @@ impl Trace {
         Metrics {
             peak_overpressure_pa: peak_op,
             peak_spl_db: spl_db(peak_op),
+            peak_swing_pa: peak_swing,
+            peak_swing_db: spl_db(peak_swing),
             a_sel_db: a_weighted_sel(&self.t, &self.p_mic),
             exit_jet_peak_mps: jet,
             breech_impulse_pa_s: impulse,
@@ -126,6 +135,23 @@ pub struct CompareDelta {
     pub a_sel_db: f64,
     pub breech_impulse_pa_s: f64,
     pub exit_jet_peak_mps: f64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn positive_peak_ignores_late_negative_dip() {
+        let mut tr = Trace::default();
+        tr.push(0.0, P_AMB, P_AMB, 0.0);
+        tr.push(0.0004, P_AMB + 1800.0, P_AMB, 100.0);
+        tr.push(0.0015, P_AMB - 56000.0, P_AMB, 10.0);
+        let m = tr.metrics();
+        assert!((m.peak_overpressure_pa - 1800.0).abs() < 1.0);
+        assert!((m.peak_swing_pa - 56000.0).abs() < 1.0);
+        assert!(m.peak_spl_db < m.peak_swing_db);
+    }
 }
 
 impl CompareDelta {

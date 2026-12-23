@@ -3,7 +3,7 @@
 use crate::ammo::BlastDrive;
 use crate::gas::{sound_speed, stabilize_si, Cons, Prim, P_AMB, RHO_AMB};
 use crate::mesh::Grid3;
-use crate::solver::{add_half, hllc_flux, reflect_wall, slope, Limiter, CFL};
+use crate::solver::{add_half, farfield_ghost, hllc_flux, reflect_wall, slope, Limiter, CFL};
 use rayon::prelude::*;
 
 #[derive(Clone, Debug)]
@@ -100,6 +100,8 @@ impl Euler3D {
         apply3(&mut f1, &u0, &l0, dt, self.gamma);
         let l1 = residual3(&f1, &self.drive, self.t + dt, self.gamma);
         heun3(&mut self.field, &u0, &l0, &l1, dt, self.gamma);
+        damp_exterior3(&mut self.field, self.muzzle_z, self.gamma);
+        apply_sponge3(&mut self.field, dt);
         self.t += dt;
         if self.field.any_bad() {
             return Err("3D solver produced a non-physical state".into());
@@ -188,7 +190,7 @@ fn residual3(field: &Field3D, drive: &BlastDrive, t: f64, gamma: f64) -> Vec<Con
             }
         }
     }
-    fill_ghosts3(&mut g, &gs, gx, gy, gz, drive, t, dx, field.origin);
+    fill_ghosts3(&mut g, &gs, gx, gy, gz, drive, t, dx, field.origin, gamma);
 
     let mut sx = vec![Prim::default(); g.len()];
     let mut sy = vec![Prim::default(); g.len()];
@@ -198,9 +200,9 @@ fn residual3(field: &Field3D, drive: &BlastDrive, t: f64, gamma: f64) -> Vec<Con
         for j in 1..gy - 1 {
             for i in 1..gx - 1 {
                 let c = g[gidx(i, j, k)];
-                sx[gidx(i, j, k)] = slope(g[gidx(i - 1, j, k)], c, g[gidx(i + 1, j, k)], Limiter::Mc);
-                sy[gidx(i, j, k)] = slope(g[gidx(i, j - 1, k)], c, g[gidx(i, j + 1, k)], Limiter::Mc);
-                sz[gidx(i, j, k)] = slope(g[gidx(i, j, k - 1)], c, g[gidx(i, j, k + 1)], Limiter::Mc);
+                sx[gidx(i, j, k)] = slope(g[gidx(i - 1, j, k)], c, g[gidx(i + 1, j, k)], Limiter::VanLeer);
+                sy[gidx(i, j, k)] = slope(g[gidx(i, j - 1, k)], c, g[gidx(i, j + 1, k)], Limiter::VanLeer);
+                sz[gidx(i, j, k)] = slope(g[gidx(i, j, k - 1)], c, g[gidx(i, j, k + 1)], Limiter::VanLeer);
             }
         }
     }
@@ -318,6 +320,7 @@ fn fill_ghosts3(
     t: f64,
     dx: f64,
     origin: [f64; 3],
+    gamma: f64,
 ) {
     let gidx = |i: usize, j: usize, k: usize| (k * gy + j) * gx + i;
     let p_in = drive.pressure_at(t);
@@ -341,14 +344,12 @@ fn fill_ghosts3(
                 if gs[gidx(inner_l, j, k)] {
                     left = reflect_wall(left, 0);
                 } else {
-                    left = Prim::ambient();
+                    left = farfield_ghost(left, -left.u, 0, gamma);
                 }
                 if gs[gidx(inner_r, j, k)] {
                     right = reflect_wall(right, 0);
                 } else {
-                    right.u *= 0.7;
-                    right.p = 0.7 * right.p + 0.3 * P_AMB;
-                    right.rho = 0.7 * right.rho + 0.3 * RHO_AMB;
+                    right = farfield_ghost(right, right.u, 0, gamma);
                 }
                 g[gidx(1 - layer.min(1), j, k)] = left;
                 g[gidx(gx - 2 + layer.min(1), j, k)] = right;
@@ -363,14 +364,12 @@ fn fill_ghosts3(
                 if gs[gidx(i, inner_l, k)] {
                     left = reflect_wall(left, 1);
                 } else {
-                    left = Prim::ambient();
+                    left = farfield_ghost(left, -left.v, 1, gamma);
                 }
                 if gs[gidx(i, inner_r, k)] {
                     right = reflect_wall(right, 1);
                 } else {
-                    right.v *= 0.7;
-                    right.p = 0.7 * right.p + 0.3 * P_AMB;
-                    right.rho = 0.7 * right.rho + 0.3 * RHO_AMB;
+                    right = farfield_ghost(right, right.v, 1, gamma);
                 }
                 g[gidx(i, 1 - layer.min(1), k)] = left;
                 g[gidx(i, gy - 2 + layer.min(1), k)] = right;
@@ -384,24 +383,118 @@ fn fill_ghosts3(
                 let x = origin[0] + (ii as f64 + 0.5) * dx;
                 let y = origin[1] + (jj as f64 + 0.5) * dx;
                 let r = (x * x + y * y).sqrt();
-                let mut inlet_g = if gs[gidx(i, j, 2)] {
+                let inlet_g = if gs[gidx(i, j, 2)] {
                     reflect_wall(g[gidx(i, j, 2)], 2)
                 } else if r <= drive.bore_radius() + 0.75 * dx {
                     inlet
                 } else {
-                    Prim::ambient()
+                    let inner = g[gidx(i, j, 2)];
+                    farfield_ghost(inner, -inner.w, 2, gamma)
                 };
-                inlet_g.w = 0.0;
                 g[gidx(i, j, 1 - layer.min(1))] = inlet_g;
-                let mut out = g[gidx(i, j, gz - 3)];
-                if gs[gidx(i, j, gz - 3)] {
-                    out = reflect_wall(out, 2);
+                let out = if gs[gidx(i, j, gz - 3)] {
+                    reflect_wall(g[gidx(i, j, gz - 3)], 2)
                 } else {
-                    out.w *= 0.65;
-                    out.p = 0.65 * out.p + 0.35 * P_AMB;
-                    out.rho = 0.65 * out.rho + 0.35 * RHO_AMB;
-                }
+                    farfield_ghost(g[gidx(i, j, gz - 3)], g[gidx(i, j, gz - 3)].w, 2, gamma)
+                };
                 g[gidx(i, j, gz - 2 + layer.min(1))] = out;
+            }
+        }
+    }
+}
+
+fn damp_exterior3(field: &mut Field3D, muzzle_z: f64, gamma: f64) {
+    let nx = field.nx;
+    let ny = field.ny;
+    let nz = field.nz;
+    if nx < 3 || ny < 3 || nz < 3 {
+        return;
+    }
+    let src = field.w.clone();
+    for k in 1..nz - 1 {
+        let z = field.origin[2] + (k as f64 + 0.5) * field.dx;
+        for j in 1..ny - 1 {
+            let y = field.origin[1] + (j as f64 + 0.5) * field.dx;
+            for i in 1..nx - 1 {
+                let id = field.idx(i, j, k);
+                if field.solid[id] {
+                    continue;
+                }
+                let x = field.origin[0] + (i as f64 + 0.5) * field.dx;
+                let r = (x * x + y * y).sqrt();
+                if !(z >= muzzle_z - 0.001 || r >= 0.0175) {
+                    continue;
+                }
+                let w = src[id];
+                if w.p < 500.0 || w.mach(gamma) > 0.50 {
+                    continue;
+                }
+                let neigh = [
+                    field.idx(i - 1, j, k),
+                    field.idx(i + 1, j, k),
+                    field.idx(i, j - 1, k),
+                    field.idx(i, j + 1, k),
+                    field.idx(i, j, k - 1),
+                    field.idx(i, j, k + 1),
+                ];
+                let mut acc_p = 0.0;
+                let mut acc_rho = 0.0;
+                let mut n = 0.0;
+                for jd in neigh {
+                    if field.solid[jd] {
+                        continue;
+                    }
+                    acc_p += src[jd].p;
+                    acc_rho += src[jd].rho;
+                    n += 1.0;
+                }
+                if n < 2.0 {
+                    continue;
+                }
+                let a = 0.035;
+                let mut out = w;
+                out.p = w.p + a * (acc_p / n - w.p);
+                out.rho = w.rho + a * (acc_rho / n - w.rho);
+                field.w[id] = stabilize_si(out, gamma);
+            }
+        }
+    }
+}
+
+fn apply_sponge3(field: &mut Field3D, dt: f64) {
+    let x0 = field.origin[0];
+    let y0 = field.origin[1];
+    let z1 = field.origin[2] + field.nz as f64 * field.dx;
+    let x1 = x0 + field.nx as f64 * field.dx;
+    let y1 = y0 + field.ny as f64 * field.dx;
+    let thick = 0.008;
+    let tau = 2.0e-5;
+    for k in 0..field.nz {
+        let z = field.origin[2] + (k as f64 + 0.5) * field.dx;
+        for j in 0..field.ny {
+            let y = y0 + (j as f64 + 0.5) * field.dx;
+            for i in 0..field.nx {
+                let id = field.idx(i, j, k);
+                if field.solid[id] || field.w[id].p < 500.0 {
+                    continue;
+                }
+                let x = x0 + (i as f64 + 0.5) * field.dx;
+                let edge = (x - x0)
+                    .min(x1 - x)
+                    .min(y - y0)
+                    .min(y1 - y)
+                    .min(z1 - z);
+                if edge >= thick {
+                    continue;
+                }
+                let s = (1.0 - edge / thick).clamp(0.0, 1.0);
+                let a = 1.0 - (-(s * s) * dt / tau).exp();
+                let w = &mut field.w[id];
+                w.rho += a * (RHO_AMB - w.rho);
+                w.u *= 1.0 - a;
+                w.v *= 1.0 - a;
+                w.w *= 1.0 - a;
+                w.p += a * (P_AMB - w.p);
             }
         }
     }

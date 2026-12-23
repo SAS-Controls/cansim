@@ -70,8 +70,8 @@ impl Default for SimConfig {
             ammo: AmmoPreset::Lr22Standard,
             barrel_in: 16.0,
             custom: None,
-            mic_distance_m: 0.055,
-            mic_angle_deg: 28.0,
+            mic_distance_m: 0.035,
+            mic_angle_deg: 90.0,
             orient: OrientOptions::default(),
             t_end_override: None,
             max_steps: None,
@@ -173,13 +173,13 @@ pub fn run_simulation(
     let exterior = ((mic_z as f32 - can.bbox.max[2]) + 0.035).max(0.070);
     let r_can = can.od * 0.5 + 0.008;
     let r_vis = match (cfg.mode, cfg.quality) {
-        (SimMode::Axisymmetric, Quality::Fast) => 0.055,
-        (SimMode::Axisymmetric, Quality::Standard) => 0.077,
-        (SimMode::Axisymmetric, Quality::High) => 0.090,
+        (SimMode::Axisymmetric, Quality::Fast) => 0.064,
+        (SimMode::Axisymmetric, Quality::Standard) => 0.082,
+        (SimMode::Axisymmetric, Quality::High) => 0.096,
         (SimMode::Full3D, _) => can.od * 0.5 + 0.028,
     };
     let r_max = match cfg.mode {
-        SimMode::Axisymmetric => r_vis.max(mic_r as f32 + 0.012),
+        SimMode::Axisymmetric => r_vis.max(mic_r as f32 + 0.024),
         SimMode::Full3D => r_vis.min(mic_r as f32 + 0.012).max(can.od * 0.5 + 0.016),
     };
     // Voxelize only the can neighbourhood; 2D exterior air is padded afterwards.

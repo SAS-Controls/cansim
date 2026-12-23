@@ -66,7 +66,7 @@ fn print_help() {
          \n\
          GUI:  CanSim\n\
          CLI:  CanSim --headless --stl can.stl [--mode 2d|3d] [--quality fast|standard|high]\n\
-                      [--ammo 22lr-sv] [--barrel 16] [--out outdir]\n\
+                      [--ammo 22lr-sv] [--barrel 16] [--mic-dist 35] [--mic-angle 90] [--out outdir]\n\
                CanSim --e2e --out /opt/cursor/artifacts\n\
                CanSim --self-test"
     );
@@ -134,6 +134,14 @@ fn headless(args: &[String]) -> Result<(), String> {
     if let Some(b) = arg_val(args, "--barrel") {
         cfg.barrel_in = b.parse().map_err(|_| "bad barrel")?;
     }
+    if let Some(d) = arg_val(args, "--mic-dist") {
+        let mm: f64 = d.parse().map_err(|_| "bad --mic-dist")?;
+        cfg.mic_distance_m = (mm / 1000.0).clamp(0.010, 0.400);
+    }
+    if let Some(a) = arg_val(args, "--mic-angle") {
+        let deg: f64 = a.parse().map_err(|_| "bad --mic-angle")?;
+        cfg.mic_angle_deg = deg.clamp(0.0, 90.0);
+    }
     if let Some(s) = arg_val(args, "--slice") {
         cfg.slice = match s {
             "0" => SliceMode::Angle0,
@@ -199,8 +207,12 @@ fn print_metrics(result: &crate::sim::SimResult) {
     println!("{}", result.notes);
     println!("wall {:.2} s   steps {}", result.wall_s, result.steps);
     println!(
-        "peak overpressure  {:.1} Pa   {:.1} dB SPL",
+        "peak +overpressure {:.1} Pa   {:.1} dB SPL",
         m.peak_overpressure_pa, m.peak_spl_db
+    );
+    println!(
+        "max swing |dp|     {:.1} Pa   {:.1} dB",
+        m.peak_swing_pa, m.peak_swing_db
     );
     println!("A-weighted SEL     {:.1} dB", m.a_sel_db);
     println!("exit jet peak      {:.1} m/s", m.exit_jet_peak_mps);

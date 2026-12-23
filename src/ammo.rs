@@ -1,4 +1,7 @@
 //! Ammunition / caliber presets and barrel-length blowdown scaling.
+//!
+//! Peak pressures are muzzle / uncorking gas states from interior ballistics,
+//! not chamber pressures.
 
 use crate::gas::{P_AMB, T_AMB};
 
@@ -69,28 +72,32 @@ pub struct BlastDrive {
 impl BlastDrive {
     pub fn from_preset(preset: AmmoPreset, barrel_in: f64) -> Self {
         let barrel_in = barrel_in.clamp(3.0, 20.0);
-        let (p_bar, t, tau_ms, bore_mm, l_ref, gamma, jet) = match preset {
-            AmmoPreset::Lr22Quiet => (42.0, 1300.0, 1.60, 5.60, 16.0, 1.28, 320.0),
-            AmmoPreset::Lr22Standard => (72.0, 1550.0, 1.35, 5.60, 16.0, 1.27, 420.0),
-            AmmoPreset::Lr22HighVel => (95.0, 1680.0, 1.15, 5.60, 16.0, 1.26, 480.0),
-            AmmoPreset::Mm9Sub147 => (210.0, 1600.0, 1.40, 9.00, 4.5, 1.26, 340.0),
-            AmmoPreset::Mm9Super115 => (280.0, 1750.0, 1.10, 9.00, 4.5, 1.25, 460.0),
-            AmmoPreset::Blk300Sub => (160.0, 1650.0, 1.50, 7.82, 9.0, 1.26, 360.0),
-            AmmoPreset::Nato556 => (340.0, 1800.0, 0.90, 5.70, 16.0, 1.25, 520.0),
-            AmmoPreset::Custom => (72.0, 1550.0, 1.35, 5.60, 16.0, 1.27, 420.0),
+        // p_mpa, T_K, tau_ms, bore_mm, l_ref_in, gamma, jet_mps, length_exp
+        let (p_mpa, t, tau_ms, bore_mm, l_ref, gamma, jet, length_exp) = match preset {
+            // Quiet: ~5.6 MPa at 4", ~1.1 MPa at 16".
+            AmmoPreset::Lr22Quiet => (5.60, 950.0, 1.55, 5.60, 4.0, 1.28, 330.0, 1.175),
+            // SV: ~1.63 MPa at 16", ~5.2 MPa at 4".
+            AmmoPreset::Lr22Standard => (1.63, 1000.0, 1.25, 5.60, 16.0, 1.27, 360.0, 0.837),
+            AmmoPreset::Lr22HighVel => (2.05, 1100.0, 1.10, 5.60, 16.0, 1.26, 400.0, 0.837),
+            AmmoPreset::Mm9Sub147 => (20.0, 1250.0, 1.20, 9.00, 4.5, 1.26, 320.0, 0.55),
+            AmmoPreset::Mm9Super115 => (23.0, 1350.0, 1.00, 9.00, 4.5, 1.25, 380.0, 0.55),
+            AmmoPreset::Blk300Sub => (17.5, 1300.0, 1.35, 7.82, 8.0, 1.26, 310.0, 0.60),
+            AmmoPreset::Nato556 => (52.0, 1450.0, 0.85, 5.70, 16.0, 1.25, 450.0, 0.50),
+            AmmoPreset::Custom => (1.63, 1000.0, 1.25, 5.60, 16.0, 1.27, 360.0, 0.837),
         };
         // Shorter barrel: higher uncorking pressure, shorter/steeper blowdown.
-        let scale_p = (l_ref / barrel_in).powf(0.72);
-        let scale_tau = (barrel_in / l_ref).powf(0.45);
+        let scale_p = (l_ref / barrel_in).powf(length_exp);
+        let scale_tau = (barrel_in / l_ref).powf(0.40);
+        let p_ref = p_mpa * 1.0e6;
         Self {
             preset,
-            peak_pressure_pa: P_AMB + (p_bar * 1.0e5 - P_AMB) * scale_p,
-            gas_temp_k: T_AMB + (t - T_AMB) * scale_p.sqrt().min(1.25),
+            peak_pressure_pa: P_AMB + (p_ref - P_AMB).max(0.0) * scale_p,
+            gas_temp_k: T_AMB + (t - T_AMB) * scale_p.sqrt().clamp(0.85, 1.20),
             tau_s: (tau_ms * 1.0e-3) * scale_tau,
             bore_diameter_m: bore_mm * 1.0e-3,
             gamma,
             barrel_in,
-            jet_speed_mps: jet * (l_ref / barrel_in).powf(0.25),
+            jet_speed_mps: jet * (l_ref / barrel_in).powf(0.18),
         }
     }
 
@@ -118,5 +125,33 @@ impl BlastDrive {
     pub fn t_end(&self, path_m: f64) -> f64 {
         let travel = path_m / 450.0;
         (2.15 * self.tau_s + travel).clamp(0.0025, 0.0035)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn muzzle_states_match_interior_ballistics_targets() {
+        let sv16 = BlastDrive::from_preset(AmmoPreset::Lr22Standard, 16.0);
+        assert!((sv16.peak_pressure_pa - 1.63e6).abs() < 2.0e4);
+        assert!(sv16.gas_temp_k > 900.0 && sv16.gas_temp_k < 1100.0);
+        assert!(sv16.jet_speed_mps > 330.0 && sv16.jet_speed_mps < 400.0);
+
+        let sv4 = BlastDrive::from_preset(AmmoPreset::Lr22Standard, 4.0);
+        assert!(sv4.peak_pressure_pa > 4.5e6 && sv4.peak_pressure_pa < 6.0e6);
+
+        let q4 = BlastDrive::from_preset(AmmoPreset::Lr22Quiet, 4.0);
+        assert!((q4.peak_pressure_pa - 5.6e6).abs() < 5.0e4);
+        let q16 = BlastDrive::from_preset(AmmoPreset::Lr22Quiet, 16.0);
+        assert!(q16.peak_pressure_pa > 1.0e6 && q16.peak_pressure_pa < 1.25e6);
+
+        let p9 = BlastDrive::from_preset(AmmoPreset::Mm9Super115, 4.5);
+        assert!(p9.peak_pressure_pa > 18.0e6 && p9.peak_pressure_pa < 25.0e6);
+        let blk = BlastDrive::from_preset(AmmoPreset::Blk300Sub, 8.0);
+        assert!(blk.peak_pressure_pa > 15.0e6 && blk.peak_pressure_pa < 20.0e6);
+        let nato = BlastDrive::from_preset(AmmoPreset::Nato556, 16.0);
+        assert!(nato.peak_pressure_pa > 45.0e6 && nato.peak_pressure_pa < 60.0e6);
     }
 }

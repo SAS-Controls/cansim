@@ -92,12 +92,16 @@ pub fn save_csv(trace: &Trace, path: &Path) -> io::Result<()> {
         fs::create_dir_all(dir)?;
     }
     let mut f = File::create(path)?;
-    writeln!(f, "t_s,p_mic_Pa,p_breech_Pa,v_exit_m_s")?;
+    writeln!(f, "t_s,p_mic_Pa,dp_mic_Pa,p_breech_Pa,v_exit_m_s")?;
     for i in 0..trace.t.len() {
         writeln!(
             f,
-            "{:.8e},{:.6},{:.6},{:.4}",
-            trace.t[i], trace.p_mic[i], trace.p_breech[i], trace.v_exit[i]
+            "{:.8e},{:.6},{:.6},{:.6},{:.4}",
+            trace.t[i],
+            trace.p_mic[i],
+            trace.p_mic[i] - crate::gas::P_AMB,
+            trace.p_breech[i],
+            trace.v_exit[i]
         )?;
     }
     Ok(())

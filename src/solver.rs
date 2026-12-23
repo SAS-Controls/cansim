@@ -1,6 +1,6 @@
 //! Shared compressible Euler numerics: HLLC, MUSCL, RK2 helpers.
 
-use crate::gas::{floor_prim, sound_speed, Cons, Prim};
+use crate::gas::{floor_prim, sound_speed, Cons, Prim, P_AMB, RHO_AMB};
 
 pub const CFL: f64 = 0.43;
 pub const RHO_FLOOR: f64 = 1e-8;
@@ -42,6 +42,52 @@ pub fn limit(a: f64, b: f64, kind: Limiter) -> f64 {
             }
         }
     }
+}
+
+/// Linearized characteristic far-field ghost.
+/// `un_out` is the interior velocity component along the outward boundary normal.
+/// Outgoing waves leave; incoming acoustic waves are taken from quiescent ambient.
+pub fn farfield_ghost(interior: Prim, un_out: f64, dir: usize, gamma: f64) -> Prim {
+    // Unit-scale Sod states are not SI blast air; keep them transmissive.
+    if interior.p < 500.0 && interior.rho < 20.0 {
+        return interior;
+    }
+    let c = sound_speed(interior.rho.max(1e-6), interior.p.max(1.0), gamma).max(1.0);
+    let mach_n = un_out / c;
+    if mach_n >= 1.0 {
+        let mut g = interior;
+        g.w = if dir == 2 { g.w } else { 0.0 };
+        return g;
+    }
+    if mach_n <= -1.0 {
+        return Prim::ambient();
+    }
+    let rho = interior.rho.max(1e-6);
+    let rho_c = rho * c;
+    // Outgoing invariant from the interior, incoming invariant from ambient (u_n = 0, p = p_amb).
+    let l_out = un_out + (interior.p - P_AMB) / rho_c;
+    let l_in = 0.0;
+    let un = 0.5 * (l_out + l_in);
+    let p = (P_AMB + 0.5 * rho_c * (l_out - l_in)).clamp(0.25 * P_AMB, 8.0 * interior.p.max(P_AMB));
+    let outflow = un >= -0.02 * c;
+    let mut g = if outflow { interior } else { Prim::ambient() };
+    g.p = p;
+    if outflow {
+        // Keep interior entropy on outflow; relax density with the characteristic pressure.
+        let t = interior.p / (rho * crate::gas::R_AIR);
+        g.rho = (p / (crate::gas::R_AIR * t.max(150.0))).clamp(0.2 * RHO_AMB, 6.0 * RHO_AMB);
+    } else {
+        g.rho = RHO_AMB;
+        g.u = 0.0;
+        g.v = 0.0;
+        g.w = 0.0;
+    }
+    match dir {
+        0 => g.u = un,
+        1 => g.v = un,
+        _ => g.w = un,
+    }
+    g
 }
 
 #[inline]

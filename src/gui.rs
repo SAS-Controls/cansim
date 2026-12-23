@@ -98,12 +98,12 @@ impl Default for CanSimApp {
             slice: SliceMode::OpenClip,
             ammo: AmmoPreset::Lr22Standard,
             barrel_in: 16.0,
-            custom_p_bar: 72.0,
-            custom_t: 1550.0,
-            custom_tau_ms: 1.35,
+            custom_p_bar: 16.3,
+            custom_t: 1000.0,
+            custom_tau_ms: 1.25,
             custom_bore_mm: 5.60,
-            mic_mm: 55.0,
-            mic_deg: 28.0,
+            mic_mm: 35.0,
+            mic_deg: 90.0,
             cmap: ColorMap::OpenFoamPro,
             running: false,
             stop: Arc::new(AtomicBool::new(false)),
@@ -572,7 +572,7 @@ impl eframe::App for CanSimApp {
                             });
                         ui.add(egui::Slider::new(&mut self.barrel_in, 3.0..=20.0).text("Barrel in"));
                         if self.ammo == AmmoPreset::Custom {
-                            ui.add(egui::Slider::new(&mut self.custom_p_bar, 5.0..=500.0).text("Peak bar"));
+                            ui.add(egui::Slider::new(&mut self.custom_p_bar, 2.0..=600.0).text("Peak bar"));
                             ui.add(egui::Slider::new(&mut self.custom_t, 400.0..=3200.0).text("Gas T K"));
                             ui.add(egui::Slider::new(&mut self.custom_tau_ms, 0.4..=3.0).text("tau ms"));
                             ui.add(egui::Slider::new(&mut self.custom_bore_mm, 4.0..=12.0).text("Bore mm"));
@@ -854,8 +854,16 @@ fn metrics_ui(ui: &mut egui::Ui, title: &str, m: &Metrics) {
     ui.label(RichText::new(title).color(TEXT_PRIMARY).strong());
     ui.label(
         RichText::new(format!(
-            "Peak OP  {:.0} Pa    {:.1} dB SPL",
+            "Peak +OP  {:.0} Pa    {:.1} dB SPL",
             m.peak_overpressure_pa, m.peak_spl_db
+        ))
+        .size(12.0)
+        .color(TEXT_SECONDARY),
+    );
+    ui.label(
+        RichText::new(format!(
+            "Max swing |dp|  {:.0} Pa    {:.1} dB",
+            m.peak_swing_pa, m.peak_swing_db
         ))
         .size(12.0)
         .color(TEXT_SECONDARY),

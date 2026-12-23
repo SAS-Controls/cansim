@@ -1,10 +1,10 @@
 //! 2D axisymmetric compressible Euler solver with cylindrical source terms.
 
 use crate::ammo::BlastDrive;
-use crate::gas::{sound_speed, stabilize_si, Cons, Prim, P_AMB, RHO_AMB, T_AMB};
+use crate::gas::{sound_speed, stabilize_si, Cons, Prim, P_AMB, RHO_AMB};
 use crate::mesh::Mask2D;
 use crate::solver::{
-    add_half, hllc_flux, reflect_wall, slope, Limiter, CFL,
+    add_half, farfield_ghost, hllc_flux, reflect_wall, slope, Limiter, CFL,
 };
 use rayon::prelude::*;
 
@@ -139,6 +139,9 @@ impl AxiSolver {
         apply_update(&mut f1, &u0, &l0, dt, self.gamma);
         let l1 = residual(&f1, &self.drive, self.t + dt, self.gamma);
         heun_update(&mut self.field, &u0, &l0, &l1, dt, self.gamma);
+        regularize_axis(&mut self.field);
+        damp_exterior_noise(&mut self.field, self.muzzle_z, self.gamma);
+        apply_sponge(&mut self.field, dt);
         self.t += dt;
         if self.field.any_bad() {
             return Err("axisymmetric solver produced a non-physical state".into());
@@ -231,8 +234,9 @@ fn residual(field: &Field2D, drive: &BlastDrive, t: f64, gamma: f64) -> Vec<Cons
 
     fill_ghosts(&mut g, &gs, gz, gr, dr, drive, t, gamma);
 
-    // MUSCL slopes on interior+ghost. MC is compressive enough to keep
-    // baffle shear layers and muzzle shocks sharp.
+    // MUSCL slopes on interior+ghost. Van Leer keeps shocks sharp without
+    // the odd-even / checkerboard growth that a compressive limiter can
+    // feed in low-Mach exterior air.
     let mut sz = vec![Prim::default(); gz * gr];
     let mut sr = vec![Prim::default(); gz * gr];
     sz.par_chunks_mut(gr)
@@ -251,8 +255,8 @@ fn residual(field: &Field2D, drive: &BlastDrive, t: f64, gamma: f64) -> Vec<Cons
                 let wp_z = wall_sample(&g, &gs, gidx, iz + 1, ir, c, 0);
                 let wm_r = wall_sample(&g, &gs, gidx, iz, ir - 1, c, 1);
                 let wp_r = wall_sample(&g, &gs, gidx, iz, ir + 1, c, 1);
-                sz_row[ir] = slope(wm_z, c, wp_z, Limiter::Mc);
-                sr_row[ir] = slope(wm_r, c, wp_r, Limiter::Mc);
+                sz_row[ir] = slope(wm_z, c, wp_z, Limiter::VanLeer);
+                sr_row[ir] = slope(wm_r, c, wp_r, Limiter::VanLeer);
             }
         });
 
@@ -402,21 +406,26 @@ fn fill_ghosts(
         w: 0.0,
         p: p_in,
     };
-    let _ = gamma;
-
-    // Axis ghosts: mirror r, ur -> -ur.
+    // Axis ghosts: mirror r, ur -> -ur. Second ghost continues the even/odd pattern
+    // so the axis slope sees a smooth centreline rather than a hard copy.
     for iz in 0..gz {
         let mut a = g[gidx(iz, 2)];
         a.v = -a.v;
         g[gidx(iz, 1)] = a;
-        let mut b = g[gidx(iz, 2)];
+        let mut b = g[gidx(iz, 3)];
         b.v = -b.v;
         g[gidx(iz, 0)] = b;
     }
-    // Outer radial: non-reflecting ambient.
+    // Outer radial: characteristic non-reflecting far field.
     for iz in 0..gz {
-        g[gidx(iz, gr - 2)] = Prim::ambient();
-        g[gidx(iz, gr - 1)] = Prim::ambient();
+        let inner = g[gidx(iz, gr - 3)];
+        let ghost = if gs[gidx(iz, gr - 3)] {
+            reflect_wall(inner, 1)
+        } else {
+            farfield_ghost(inner, inner.v, 1, gamma)
+        };
+        g[gidx(iz, gr - 2)] = ghost;
+        g[gidx(iz, gr - 1)] = ghost;
     }
     // Inlet (breech) ghosts: blast pulse only inside the barrel bore.
     let bore = drive.bore_radius();
@@ -432,29 +441,135 @@ fn fill_ghosts(
         } else {
             0.0
         };
-        let ghost = if r <= bore + 0.55 * dr { inlet } else { Prim::ambient() };
+        let ghost = if r <= bore + 0.55 * dr {
+            inlet
+        } else {
+            // Outward normal is -z, so outward velocity is -u.
+            let inner = g[gidx(2, ir)];
+            farfield_ghost(inner, -inner.u, 0, gamma)
+        };
         g[gidx(1, ir)] = ghost;
         g[gidx(0, ir)] = ghost;
     }
-    // Outlet ghosts: zero-gradient + ambient blend (sponge).
+    // Outlet ghosts: characteristic outflow, not a hard ambient jump.
     for ir in 0..gr {
         let inner = g[gidx(gz - 3, ir)];
-        let blend = Prim {
-            rho: 0.65 * inner.rho + 0.35 * RHO_AMB,
-            u: 0.65 * inner.u,
-            v: 0.65 * inner.v,
-            w: 0.0,
-            p: 0.65 * inner.p + 0.35 * P_AMB,
+        let ghost = if gs[gidx(gz - 3, ir)] {
+            reflect_wall(inner, 0)
+        } else {
+            farfield_ghost(inner, inner.u, 0, gamma)
         };
-        g[gidx(gz - 2, ir)] = blend;
-        g[gidx(gz - 1, ir)] = Prim {
-            rho: RHO_AMB,
-            u: 0.0,
-            v: 0.0,
-            w: 0.0,
-            p: P_AMB,
-        };
-        let _ = T_AMB;
+        g[gidx(gz - 2, ir)] = ghost;
+        g[gidx(gz - 1, ir)] = ghost;
+    }
+}
+
+fn regularize_axis(field: &mut Field2D) {
+    if field.nr < 2 {
+        return;
+    }
+    for iz in 0..field.nz {
+        let id0 = field.idx(iz, 0);
+        let id1 = field.idx(iz, 1);
+        if field.solid[id0] || field.solid[id1] {
+            continue;
+        }
+        // Cell centres sit at 0.5 dr and 1.5 dr. Radial velocity must vanish at r = 0.
+        field.w[id0].v = field.w[id1].v * (0.5 / 1.5);
+    }
+}
+
+fn damp_exterior_noise(field: &mut Field2D, muzzle_z: f64, gamma: f64) {
+    let nz = field.nz;
+    let nr = field.nr;
+    if nz < 3 || nr < 3 {
+        return;
+    }
+    let src = field.w.clone();
+    let can_r = 0.0175;
+    for iz in 1..nz - 1 {
+        let z = field.z0 + (iz as f64 + 0.5) * field.dz;
+        for ir in 1..nr - 1 {
+            let id = field.idx(iz, ir);
+            if field.solid[id] {
+                continue;
+            }
+            let r = (ir as f64 + 0.5) * field.dr;
+            let exterior = z >= muzzle_z - 0.001 || r >= can_r;
+            if !exterior {
+                continue;
+            }
+            let w = src[id];
+            if w.p < 500.0 || w.mach(gamma) > 0.50 {
+                continue;
+            }
+            let mut acc_p = 0.0;
+            let mut acc_rho = 0.0;
+            let mut acc_u = 0.0;
+            let mut acc_v = 0.0;
+            let mut n = 0.0;
+            for (jz, jr) in [(iz - 1, ir), (iz + 1, ir), (iz, ir - 1), (iz, ir + 1)] {
+                let jd = field.idx(jz, jr);
+                if field.solid[jd] {
+                    continue;
+                }
+                acc_p += src[jd].p;
+                acc_rho += src[jd].rho;
+                acc_u += src[jd].u;
+                acc_v += src[jd].v;
+                n += 1.0;
+            }
+            if n < 2.0 {
+                continue;
+            }
+            // Mild Laplacian viscosity, only in low-Mach exterior air, so the
+            // blast front stays sharp while checkerboard noise dies out.
+            let a = 0.045;
+            let mut out = w;
+            out.p = w.p + a * (acc_p / n - w.p);
+            out.rho = w.rho + a * (acc_rho / n - w.rho);
+            out.u = w.u + a * (acc_u / n - w.u);
+            out.v = w.v + a * (acc_v / n - w.v);
+            field.w[id] = crate::gas::stabilize_si(out, gamma);
+        }
+    }
+}
+
+fn apply_sponge(field: &mut Field2D, dt: f64) {
+    let r_max = field.nr as f64 * field.dr;
+    let z_max = field.z0 + field.nz as f64 * field.dz;
+    let thick_r = 0.010;
+    let thick_z = 0.014;
+    let tau = 2.0e-5;
+    for iz in 0..field.nz {
+        let z = field.z0 + (iz as f64 + 0.5) * field.dz;
+        for ir in 0..field.nr {
+            let id = field.idx(iz, ir);
+            if field.solid[id] || field.w[id].p < 500.0 {
+                continue;
+            }
+            let r = (ir as f64 + 0.5) * field.dr;
+            let mut sigma: f64 = 0.0;
+            let dr_edge = r_max - r;
+            if dr_edge < thick_r {
+                let s = (1.0 - dr_edge / thick_r).clamp(0.0, 1.0);
+                sigma = sigma.max(s * s);
+            }
+            let dz_edge = z_max - z;
+            if dz_edge < thick_z {
+                let s = (1.0 - dz_edge / thick_z).clamp(0.0, 1.0);
+                sigma = sigma.max(s * s);
+            }
+            if sigma <= 0.0 {
+                continue;
+            }
+            let a = 1.0 - (-sigma * dt / tau).exp();
+            let w = &mut field.w[id];
+            w.rho += a * (RHO_AMB - w.rho);
+            w.u += a * (0.0 - w.u);
+            w.v += a * (0.0 - w.v);
+            w.p += a * (P_AMB - w.p);
+        }
     }
 }
 
