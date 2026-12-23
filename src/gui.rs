@@ -431,7 +431,11 @@ impl CanSimApp {
                 overlay.mic_r = rb.mic_r as f32;
                 overlay.wall = rb.wall.clone().or_else(|| self.wall_b.clone());
                 let img_b = render_scene(fb, self.cmap, true, &overlay);
-                let stacked = stack_png(&img, &img_b);
+                let stacked = if self.cmap == ColorMap::ThreePanel {
+                    cansim::viz::stack_horizontal(&img, &img_b)
+                } else {
+                    stack_png(&img, &img_b)
+                };
                 save_png(&stacked, &path)
             } else {
                 save_png(&img, &path)
@@ -646,6 +650,8 @@ impl CanSimApp {
             wave_p,
             min_width: 960,
             wall,
+            colorbar_caption: String::new(),
+            compact: false,
         }
     }
 
@@ -1106,6 +1112,7 @@ impl eframe::App for CanSimApp {
                             ui.add(egui::Slider::new(&mut self.play_speed, 0.25..=4.0).text("Speed"));
                             egui::ComboBox::from_id_salt("cmap")
                                 .selected_text(self.cmap.label())
+                                .width(280.0)
                                 .show_ui(ui, |ui| {
                                     for c in ColorMap::ALL {
                                         ui.selectable_value(&mut self.cmap, c, c.label());
@@ -1212,33 +1219,73 @@ impl eframe::App for CanSimApp {
                                 self.view_tex = Some(Self::texture_from_rgb(ctx, "view", &img));
                                 self.view_stamp = stamp;
                             }
-                            if let Some(tex) = &self.view_tex {
-                                show_fitted_image(ui, tex);
-                            }
-                            if let Some(rb) = &self.result_b {
-                                if let Some(fb) =
-                                    rb.frames.get(self.frame_idx.min(rb.frames.len().saturating_sub(1)))
-                                {
-                                    let stamp_b = format!(
-                                        "b|{}|{}|{:.6}|{}",
-                                        self.frame_idx,
-                                        self.cmap.label(),
-                                        fb.t,
-                                        rb.wall.is_some()
-                                    );
-                                    if self.view_b_stamp != stamp_b || self.view_b_tex.is_none() {
-                                        let mut ov = self.overlay_for("Can B");
-                                        ov.wave_t = rb.trace.t.clone();
-                                        ov.wave_p = rb.trace.p_mic.clone();
-                                        ov.mic_z = rb.mic_z as f32;
-                                        ov.mic_r = rb.mic_r as f32;
-                                        let img_b = render_scene(fb, self.cmap, true, &ov);
-                                        self.view_b_tex =
-                                            Some(Self::texture_from_rgb(ctx, "viewb", &img_b));
-                                        self.view_b_stamp = stamp_b;
+                            if self.cmap == ColorMap::ThreePanel {
+                                if let Some(rb) = &self.result_b {
+                                    if let Some(fb) = rb.frames.get(
+                                        self.frame_idx.min(rb.frames.len().saturating_sub(1)),
+                                    ) {
+                                        let stamp_b = format!(
+                                            "ab|{}|{}|{:.6}|{}",
+                                            self.frame_idx,
+                                            self.cmap.label(),
+                                            fb.t,
+                                            rb.wall.is_some()
+                                        );
+                                        if self.view_stamp != stamp_b || self.view_tex.is_none() {
+                                            let img_a = render_scene(
+                                                &frame,
+                                                self.cmap,
+                                                true,
+                                                &self.overlay_for("Can A"),
+                                            );
+                                            let mut ov = self.overlay_for("Can B");
+                                            ov.wave_t = rb.trace.t.clone();
+                                            ov.wave_p = rb.trace.p_mic.clone();
+                                            ov.mic_z = rb.mic_z as f32;
+                                            ov.mic_r = rb.mic_r as f32;
+                                            let img_b = render_scene(fb, self.cmap, true, &ov);
+                                            let both = cansim::viz::stack_horizontal(&img_a, &img_b);
+                                            self.view_tex = Some(Self::texture_from_rgb(
+                                                ctx, "view", &both,
+                                            ));
+                                            self.view_stamp = stamp_b;
+                                        }
                                     }
-                                    if let Some(tex_b) = &self.view_b_tex {
-                                        show_fitted_image(ui, tex_b);
+                                }
+                                if let Some(tex) = &self.view_tex {
+                                    show_fitted_image(ui, tex);
+                                }
+                            } else {
+                                if let Some(tex) = &self.view_tex {
+                                    show_fitted_image(ui, tex);
+                                }
+                                if let Some(rb) = &self.result_b {
+                                    if let Some(fb) = rb.frames.get(
+                                        self.frame_idx.min(rb.frames.len().saturating_sub(1)),
+                                    ) {
+                                        let stamp_b = format!(
+                                            "b|{}|{}|{:.6}|{}",
+                                            self.frame_idx,
+                                            self.cmap.label(),
+                                            fb.t,
+                                            rb.wall.is_some()
+                                        );
+                                        if self.view_b_stamp != stamp_b || self.view_b_tex.is_none()
+                                        {
+                                            let mut ov = self.overlay_for("Can B");
+                                            ov.wave_t = rb.trace.t.clone();
+                                            ov.wave_p = rb.trace.p_mic.clone();
+                                            ov.mic_z = rb.mic_z as f32;
+                                            ov.mic_r = rb.mic_r as f32;
+                                            let img_b = render_scene(fb, self.cmap, true, &ov);
+                                            self.view_b_tex = Some(Self::texture_from_rgb(
+                                                ctx, "viewb", &img_b,
+                                            ));
+                                            self.view_b_stamp = stamp_b;
+                                        }
+                                        if let Some(tex_b) = &self.view_b_tex {
+                                            show_fitted_image(ui, tex_b);
+                                        }
                                     }
                                 }
                             }

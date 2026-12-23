@@ -14,10 +14,11 @@ pub enum ColorMap {
     Temperature,
     Schlieren,
     Overpressure,
+    ThreePanel,
 }
 
 impl ColorMap {
-    pub const ALL: [ColorMap; 8] = [
+    pub const ALL: [ColorMap; 9] = [
         ColorMap::OpenFoamPro,
         ColorMap::Velocity,
         ColorMap::Mach,
@@ -26,6 +27,7 @@ impl ColorMap {
         ColorMap::Temperature,
         ColorMap::Schlieren,
         ColorMap::Overpressure,
+        ColorMap::ThreePanel,
     ];
 
     pub fn label(self) -> &'static str {
@@ -38,6 +40,7 @@ impl ColorMap {
             ColorMap::Temperature => "Temperature (K)",
             ColorMap::Schlieren => "Numerical Schlieren",
             ColorMap::Overpressure => "Overpressure Δp",
+            ColorMap::ThreePanel => "3-Panel (Press / Vel / Schlieren)",
         }
     }
 
@@ -50,6 +53,7 @@ impl ColorMap {
             ColorMap::Temperature => "K",
             ColorMap::Schlieren => "grad rho",
             ColorMap::Overpressure => "bar",
+            ColorMap::ThreePanel => "3-panel",
         }
     }
 }
@@ -81,6 +85,10 @@ pub struct SceneOverlay {
     pub wave_p: Vec<f64>,
     pub min_width: u32,
     pub wall: Option<std::sync::Arc<crate::walls::WallOverlay>>,
+    /// Overrides the colorbar caption when non-empty.
+    pub colorbar_caption: String,
+    /// Tighter footer for stacked multi-panel views.
+    pub compact: bool,
 }
 
 impl Default for SceneOverlay {
@@ -93,6 +101,8 @@ impl Default for SceneOverlay {
             wave_p: Vec::new(),
             min_width: 960,
             wall: None,
+            colorbar_caption: String::new(),
+            compact: false,
         }
     }
 }
@@ -250,13 +260,20 @@ pub fn render_scene(
     mirror: bool,
     overlay: &SceneOverlay,
 ) -> RgbImage {
+    if cmap == ColorMap::ThreePanel {
+        return render_three_panel(frame, mirror, overlay);
+    }
     let nr = frame.view_nr();
     let rows = if mirror { nr * 2 } else { nr };
     let pad_l = 18u32;
-    let pad_t = 36u32;
-    let cbar_w = 96u32;
-    let wave_h = if overlay.wave_t.len() > 1 { 92u32 } else { 18u32 };
-    let pad_b = 28u32 + wave_h;
+    let cbar_w = 210u32;
+    let wave_h = if overlay.wave_t.len() > 1 {
+        92u32
+    } else if overlay.compact {
+        8u32
+    } else {
+        18u32
+    };
     let crisp = overlay.wall.is_some();
     let (field_w, field_h, scale, pitch) = if crisp {
         let z_span = frame.nz as f32 * frame.dz;
@@ -283,6 +300,11 @@ pub fn render_scene(
         (inner_w * scale, inner_h * scale, scale, frame.dz / scale.max(1) as f32)
     };
     let w = pad_l + field_w + cbar_w + 18;
+    // Scale overlay text with the canvas so titles stay readable after the
+    // viewport fits a large high-resolution frame into the window.
+    let text_scale = overlay_text_scale(w);
+    let pad_t = 12 + 9 * text_scale;
+    let pad_b = 16 + 8 * text_scale + wave_h;
     let h = pad_t + field_h + pad_b;
     let mut img = RgbImage::from_pixel(w.max(1), h.max(1), Rgb([0x14, 0x14, 0x14]));
 
@@ -343,15 +365,24 @@ pub fn render_scene(
     } else {
         format!("{}   t = {:.2} ms", overlay.title, frame.t * 1e3)
     };
-    draw_text(&mut img, 12, 10, &title, Rgb([0xEA, 0xEA, 0xEA]), 2);
     draw_text(
         &mut img,
         12,
-        pad_t + field_h + 6,
-        &format!("z  {:.0} mm", frame.nz as f32 * frame.dz * 1000.0),
-        Rgb([0x99, 0x99, 0x99]),
-        1,
+        8,
+        &title,
+        Rgb([0xEA, 0xEA, 0xEA]),
+        text_scale,
     );
+    if !overlay.compact {
+        draw_text(
+            &mut img,
+            12,
+            pad_t + field_h + 4,
+            &format!("z  {:.0} mm", frame.nz as f32 * frame.dz * 1000.0),
+            Rgb([0x99, 0x99, 0x99]),
+            text_scale.saturating_sub(1).max(2),
+        );
+    }
 
     // Scale bar: 20 mm.
     let bar_mm = 20.0f32;
@@ -360,15 +391,46 @@ pub fn render_scene(
     } else {
         ((bar_mm / 1000.0) / frame.dz * scale as f32).round() as u32
     };
+    let label_scale = text_scale.saturating_sub(1).max(2);
     let bx = pad_l + 8;
-    let by = pad_t + field_h - 14;
-    fill_rect(&mut img, bx, by, bar_px.max(8), 3, Rgb([0xEA, 0xEA, 0xEA]));
-    draw_text(&mut img, bx, by.saturating_sub(12), "20 mm", Rgb([0xEA, 0xEA, 0xEA]), 1);
+    let by = pad_t + field_h - (10 + 8 * label_scale);
+    fill_rect(
+        &mut img,
+        bx,
+        by,
+        bar_px.max(8),
+        (2 * label_scale).max(3),
+        Rgb([0xEA, 0xEA, 0xEA]),
+    );
+    draw_text(
+        &mut img,
+        bx,
+        by.saturating_sub(4 + 7 * label_scale),
+        "20 mm",
+        Rgb([0xEA, 0xEA, 0xEA]),
+        label_scale,
+    );
 
-    draw_colorbar(&mut img, pad_l + field_w + 10, pad_t, 16, field_h, cmap, lo, hi);
+    let caption = if overlay.colorbar_caption.is_empty() {
+        cmap.unit()
+    } else {
+        overlay.colorbar_caption.as_str()
+    };
+    draw_colorbar(
+        &mut img,
+        pad_l + field_w + 10,
+        pad_t,
+        16,
+        field_h,
+        cmap,
+        lo,
+        hi,
+        caption,
+        2,
+    );
 
     if overlay.wave_t.len() > 1 {
-        let y0 = pad_t + field_h + 22;
+        let y0 = pad_t + field_h + 10 + 8 * text_scale;
         fill_rect(
             &mut img,
             pad_l,
@@ -418,7 +480,7 @@ pub fn render_scene(
             y0 + 4,
             "mic overpressure",
             Rgb([0x99, 0x99, 0x99]),
-            1,
+            text_scale.saturating_sub(1).max(2),
         );
     }
     img
@@ -433,6 +495,7 @@ fn legend_range(frame: &CutawayFrame, cmap: ColorMap, v_ref: f32) -> (f32, f32) 
         ColorMap::Temperature => (288.0, 1800.0),
         ColorMap::Schlieren => (0.0, 1.0),
         ColorMap::Overpressure => (-0.4, 1.2),
+        ColorMap::ThreePanel => (0.0, 1.0),
     }
     .pipe_adjust(frame, cmap)
 }
@@ -497,6 +560,16 @@ fn cell_color(
             let t = ((s - (-0.3)) / 1.6).clamp(0.0, 1.0);
             coolwarm(t)
         }
+        ColorMap::ThreePanel => cell_color(
+            frame,
+            iz,
+            ir,
+            ColorMap::OpenFoamPro,
+            v_ref,
+            gmax,
+            lo,
+            hi,
+        ),
     }
 }
 
@@ -799,6 +872,105 @@ pub fn render_mask_preview(mask: &crate::mesh::Mask2D, scale: u32) -> RgbImage {
     img
 }
 
+fn overlay_text_scale(img_w: u32) -> u32 {
+    (img_w / 700).clamp(2, 5)
+}
+
+fn render_three_panel(frame: &CutawayFrame, mirror: bool, overlay: &SceneOverlay) -> RgbImage {
+    let panels = [
+        (
+            ColorMap::LogOverpressure,
+            "PRESSURE (kPa)",
+            "PRESSURE (kPa)",
+        ),
+        (ColorMap::OpenFoamPro, "VELOCITY (m/s)", "VELOCITY (m/s)"),
+        (
+            ColorMap::Schlieren,
+            "SCHLIEREN |grad rho|",
+            "SCHLIEREN |grad rho|",
+        ),
+    ];
+    let mut images = Vec::with_capacity(3);
+    for (cmap, title, caption) in panels {
+        let mut ov = overlay.clone();
+        ov.title = if overlay.title.is_empty() {
+            title.to_string()
+        } else {
+            format!("{}   {}", overlay.title, title)
+        };
+        ov.wave_t.clear();
+        ov.wave_p.clear();
+        ov.colorbar_caption = caption.to_string();
+        ov.compact = true;
+        images.push(render_scene(frame, cmap, mirror, &ov));
+    }
+    let gap = 8u32;
+    let width = images.iter().map(|im| im.width()).max().unwrap_or(1);
+    let mut height: u32 = images.iter().map(|im| im.height()).sum::<u32>() + gap * 2;
+    let wave = overlay.wave_t.len() > 1;
+    let wave_h = if wave { 110u32 } else { 0 };
+    height += wave_h;
+    let mut img = RgbImage::from_pixel(width, height.max(1), Rgb([0x14, 0x14, 0x14]));
+    let mut y = 0u32;
+    for panel in &images {
+        blit_rgb(&mut img, panel, 0, y);
+        y += panel.height() + gap;
+    }
+    if wave {
+        let text_scale = overlay_text_scale(width);
+        let y0 = y;
+        let field_w = width.saturating_sub(36);
+        fill_rect(&mut img, 18, y0, field_w, wave_h - 12, Rgb([0x14, 0x14, 0x14]));
+        stroke_rect(&mut img, 18, y0, field_w, wave_h - 12, Rgb([0x44, 0x44, 0x44]));
+        let wave_op: Vec<f64> = overlay.wave_p.iter().map(|p| *p - P_AMB).collect();
+        draw_waveform(
+            &mut img,
+            &overlay.wave_t,
+            &wave_op,
+            20,
+            y0 + 2,
+            field_w.saturating_sub(4),
+            wave_h.saturating_sub(16),
+            Rgb([0x3B, 0x82, 0xF6]),
+        );
+        let t0 = overlay.wave_t[0];
+        let t1 = *overlay.wave_t.last().unwrap();
+        let xn = ((frame.t - t0) / (t1 - t0).max(1e-12)).clamp(0.0, 1.0);
+        let x = 20 + (xn * (field_w.saturating_sub(5)) as f64) as u32;
+        vline(&mut img, x, y0 + 1, y0 + wave_h - 14, Rgb([0xE8, 0x72, 0x2A]));
+        draw_text(
+            &mut img,
+            24,
+            y0 + 4,
+            "mic overpressure",
+            Rgb([0x99, 0x99, 0x99]),
+            text_scale.saturating_sub(1).max(2),
+        );
+    }
+    img
+}
+
+pub fn stack_horizontal(a: &RgbImage, b: &RgbImage) -> RgbImage {
+    let w = a.width() + b.width() + 8;
+    let h = a.height().max(b.height());
+    let mut img = RgbImage::from_pixel(w.max(1), h.max(1), Rgb([0x14, 0x14, 0x14]));
+    blit_rgb(&mut img, a, 0, 0);
+    blit_rgb(&mut img, b, a.width() + 8, 0);
+    img
+}
+
+fn blit_rgb(dst: &mut RgbImage, src: &RgbImage, x0: u32, y0: u32) {
+    for y in 0..src.height() {
+        for x in 0..src.width() {
+            let xd = x0 + x;
+            let yd = y0 + y;
+            if xd < dst.width() && yd < dst.height() {
+                dst.put_pixel(xd, yd, *src.get_pixel(x, y));
+            }
+        }
+    }
+}
+
 fn draw_colorbar(
     img: &mut RgbImage,
     x: u32,
@@ -808,6 +980,8 @@ fn draw_colorbar(
     cmap: ColorMap,
     lo: f32,
     hi: f32,
+    caption: &str,
+    text_scale: u32,
 ) {
     for j in 0..h {
         let t = 1.0 - j as f32 / (h.max(2) - 1) as f32;
@@ -816,7 +990,9 @@ fn draw_colorbar(
             ColorMap::LogOverpressure | ColorMap::Pressure => inferno(t),
             ColorMap::Temperature => magma(t),
             ColorMap::Overpressure => coolwarm(t),
-            _ => turbo(t),
+            ColorMap::ThreePanel | ColorMap::OpenFoamPro | ColorMap::Velocity | ColorMap::Mach => {
+                turbo(t)
+            }
         };
         for i in 0..w {
             if x + i < img.width() && y + j < img.height() {
@@ -825,28 +1001,37 @@ fn draw_colorbar(
         }
     }
     stroke_rect(img, x, y, w, h, Rgb([0x44, 0x44, 0x44]));
-    let hi_s = format_tick(hi, cmap);
-    let lo_s = format_tick(lo, cmap);
-    draw_text(img, x + w + 4, y, &hi_s, Rgb([0xEA, 0xEA, 0xEA]), 1);
+    let hi_s = format_tick(hi, cmap, caption);
+    let lo_s = format_tick(lo, cmap, caption);
+    draw_text(img, x + w + 4, y, &hi_s, Rgb([0xEA, 0xEA, 0xEA]), text_scale);
     draw_text(
         img,
         x + w + 4,
-        y + h.saturating_sub(8),
+        y + h.saturating_sub(8 * text_scale),
         &lo_s,
         Rgb([0xEA, 0xEA, 0xEA]),
-        1,
+        text_scale,
     );
     draw_text(
         img,
         x,
         y + h + 4,
-        cmap.unit(),
+        caption,
         Rgb([0x99, 0x99, 0x99]),
-        1,
+        text_scale,
     );
 }
 
-fn format_tick(v: f32, cmap: ColorMap) -> String {
+fn format_tick(v: f32, cmap: ColorMap, caption: &str) -> String {
+    if caption.starts_with("PRESSURE") || caption == "kPa" {
+        // Log-pressure ticks shown as overpressure in kPa.
+        let kpa = 10f32.powf(v) / 1000.0;
+        return if kpa >= 10.0 {
+            format!("{kpa:.0}")
+        } else {
+            format!("{kpa:.2}")
+        };
+    }
     match cmap {
         ColorMap::LogOverpressure | ColorMap::Pressure => format!("{v:.1}"),
         ColorMap::Mach => format!("{v:.1}"),
@@ -1132,7 +1317,44 @@ fn glyph5x7(ch: char) -> [u8; 5] {
         '(' => [0x00, 0x1C, 0x22, 0x41, 0x00],
         ')' => [0x00, 0x41, 0x22, 0x1C, 0x00],
         '%' => [0x23, 0x13, 0x08, 0x64, 0x62],
+        '|' => [0x00, 0x00, 0x7F, 0x00, 0x00],
         _ => [0x00, 0x00, 0x00, 0x00, 0x00],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn three_panel_stacks_pressure_velocity_and_schlieren() {
+        let nz = 24;
+        let nr = 8;
+        let n = nz * nr;
+        let frame = CutawayFrame {
+            nz,
+            nr,
+            z0: 0.0,
+            dz: 0.001,
+            dr: 0.001,
+            solid: vec![false; n],
+            rho: vec![1.2; n],
+            p: vec![120_000.0; n],
+            u: vec![40.0; n],
+            v: vec![0.0; n],
+            speed: vec![40.0; n],
+            mach: vec![0.1; n],
+            temp: vec![300.0; n],
+            t: 0.00042,
+        };
+        let mut overlay = SceneOverlay::default();
+        overlay.title = "V22".into();
+        overlay.wave_t = vec![0.0, 0.00042, 0.0008];
+        overlay.wave_p = vec![101_325.0, 140_000.0, 110_000.0];
+        let single = render_scene(&frame, ColorMap::OpenFoamPro, true, &overlay);
+        let triple = render_scene(&frame, ColorMap::ThreePanel, true, &overlay);
+        assert!(triple.height() > single.height() * 2);
+        assert_eq!(ColorMap::ThreePanel.label(), "3-Panel (Press / Vel / Schlieren)");
     }
 }
 

@@ -61,6 +61,21 @@ pub fn run_cli(args: &[String]) -> i32 {
                 }
             }
         }
+        Some("--threepanel-preview") => {
+            let out = args
+                .iter()
+                .position(|a| a == "--out")
+                .and_then(|i| args.get(i + 1))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/opt/cursor/artifacts/threepanel_preview.png"));
+            match threepanel_preview(&out) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            }
+        }
         Some("--headless") => match headless(args) {
             Ok(()) => 0,
             Err(e) => {
@@ -225,6 +240,8 @@ fn scene_overlay(result: &crate::sim::SimResult, title: &str) -> SceneOverlay {
         wave_p: result.trace.p_mic.clone(),
         min_width: 1400,
         wall: result.wall.clone(),
+        colorbar_caption: String::new(),
+        compact: false,
     }
 }
 
@@ -405,6 +422,41 @@ fn compose_compare_preview(a: &crate::sim::SimResult, b: &crate::sim::SimResult)
     y += ib.height() + 4;
     blit(&mut img, &sb, 8, y);
     img
+}
+
+fn threepanel_preview(out: &Path) -> Result<(), String> {
+    let (_, v22) = default_testdata();
+    if !v22.exists() {
+        return Err("testdata STLs missing".into());
+    }
+    let mut cfg = SimConfig::default();
+    cfg.mode = SimMode::Axisymmetric;
+    cfg.quality = Quality::Fast;
+    cfg.ammo = AmmoPreset::Lr22Standard;
+    cfg.slice = SliceMode::OpenClip;
+    cfg.t_end_override = Some(0.00120);
+    let stop = Arc::new(AtomicBool::new(false));
+    let result = run_simulation(&v22, &cfg, stop, |_| {})?;
+    let frame = result
+        .frames
+        .iter()
+        .min_by(|a, b| {
+            (a.t - 0.00085)
+                .abs()
+                .partial_cmp(&(b.t - 0.00085).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .cloned()
+        .ok_or("no frames")?;
+    let mut overlay = scene_overlay(&result, "V22");
+    overlay.min_width = 1400;
+    let img = render_scene(&frame, ColorMap::ThreePanel, true, &overlay);
+    if let Some(dir) = out.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    save_png(&img, out).map_err(|e| e.to_string())?;
+    println!("wrote {}  t={:.2} ms", out.display(), frame.t * 1e3);
+    Ok(())
 }
 
 fn crisp_preview(out: &Path) -> Result<(), String> {

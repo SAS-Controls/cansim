@@ -35,6 +35,8 @@ fn overlay_for(
         wave_p: Vec::new(),
         min_width,
         wall,
+        colorbar_caption: String::new(),
+        compact: false,
     }
 }
 
@@ -103,6 +105,8 @@ pub fn save_gif_with_trace(
             wave_p: trace.map(|t| t.p_mic.clone()).unwrap_or_default(),
             min_width: 960,
             wall: wall.clone(),
+            colorbar_caption: String::new(),
+            compact: false,
         };
         let rgb = render_scene(f, cmap, true, &overlay);
         let rgba = image::DynamicImage::ImageRgb8(rgb).into_rgba8();
@@ -158,6 +162,8 @@ pub fn save_compare_gif(
                 wave_p: trace_a.p_mic.clone(),
                 min_width: 960,
                 wall: wall_a.clone(),
+                colorbar_caption: String::new(),
+                compact: false,
             },
         );
         let ib = render_scene(
@@ -172,9 +178,15 @@ pub fn save_compare_gif(
                 wave_p: trace_b.p_mic.clone(),
                 min_width: 960,
                 wall: wall_b.clone(),
+                colorbar_caption: String::new(),
+                compact: false,
             },
         );
-        let rgb = stack_vertical(&ia, &ib);
+        let rgb = if cmap == ColorMap::ThreePanel {
+            crate::viz::stack_horizontal(&ia, &ib)
+        } else {
+            stack_vertical(&ia, &ib)
+        };
         let rgba = image::DynamicImage::ImageRgb8(rgb).into_rgba8();
         let frame = Frame::from_parts(rgba, 0, 0, Delay::from_numer_denom_ms(36, 1));
         enc.encode_frame(frame)
