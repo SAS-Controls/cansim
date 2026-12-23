@@ -2,7 +2,7 @@
 
 use crate::gas::{floor_prim, sound_speed, Cons, Prim};
 
-pub const CFL: f64 = 0.40;
+pub const CFL: f64 = 0.43;
 pub const RHO_FLOOR: f64 = 1e-8;
 pub const P_FLOOR: f64 = 1e-8;
 
@@ -10,6 +10,7 @@ pub const P_FLOOR: f64 = 1e-8;
 pub enum Limiter {
     Minmod,
     Mc,
+    VanLeer,
 }
 
 #[inline]
@@ -33,6 +34,13 @@ pub fn limit(a: f64, b: f64, kind: Limiter) -> f64 {
     match kind {
         Limiter::Minmod => minmod(a, b),
         Limiter::Mc => minmod3(2.0 * a, 2.0 * b, 0.5 * (a + b)),
+        Limiter::VanLeer => {
+            if a * b <= 0.0 {
+                0.0
+            } else {
+                2.0 * a * b / (a + b)
+            }
+        }
     }
 }
 

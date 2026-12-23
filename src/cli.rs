@@ -1,7 +1,7 @@
 //! Headless CLI for tests, artifact generation, and batch runs.
 
 use crate::ammo::AmmoPreset;
-use crate::export::{save_csv, save_gif, save_png, save_png_sequence};
+use crate::export::{save_csv, save_gif_with_trace, save_png, save_png_sequence};
 use crate::mesh::{LoadedCan, SliceMode};
 use crate::sim::{
     default_testdata, load_can, preview_can, run_compare, run_simulation, Quality, SimConfig,
@@ -9,7 +9,7 @@ use crate::sim::{
 };
 use crate::solver::Sod1D;
 use crate::axi::axi_blast_conservation;
-use crate::viz::{draw_waveform, render_cutaway, render_mask_preview, ColorMap};
+use crate::viz::{draw_text, render_mask_preview, render_scene, ColorMap, SceneOverlay};
 use image::{Rgb, RgbImage};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -138,7 +138,8 @@ fn headless(args: &[String]) -> Result<(), String> {
         cfg.slice = match s {
             "0" => SliceMode::Angle0,
             "90" => SliceMode::Angle90,
-            _ => SliceMode::AzimuthalAverage,
+            "avg" | "average" => SliceMode::AzimuthalAverage,
+            _ => SliceMode::OpenClip,
         };
     }
     let out = PathBuf::from(arg_val(args, "--out").unwrap_or("out"));
@@ -162,18 +163,34 @@ fn headless(args: &[String]) -> Result<(), String> {
 fn dump_result(result: &crate::sim::SimResult, out: &Path) -> Result<(), String> {
     save_csv(&result.trace, &out.join("waveform.csv")).map_err(|e| e.to_string())?;
     if let Some(last) = result.frames.last() {
-        let img = render_cutaway(last, ColorMap::LogPressure, 2, true);
+        let overlay = scene_overlay(result, &result.name);
+        let img = render_scene(last, ColorMap::OpenFoamPro, true, &overlay);
         save_png(&img, &out.join("cutaway.png")).map_err(|e| e.to_string())?;
     }
-    save_png_sequence(&result.frames, ColorMap::Pressure, &out.join("frames"))
+    save_png_sequence(&result.frames, ColorMap::OpenFoamPro, &out.join("frames"))
         .map_err(|e| e.to_string())?;
-    save_gif(
+    save_gif_with_trace(
         &result.frames,
-        ColorMap::LogPressure,
+        ColorMap::OpenFoamPro,
         &out.join("blast.gif"),
+        Some(&result.trace),
+        result.mic_z as f32,
+        result.mic_r as f32,
+        &result.name,
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+fn scene_overlay(result: &crate::sim::SimResult, title: &str) -> SceneOverlay {
+    SceneOverlay {
+        title: title.to_string(),
+        mic_z: result.mic_z as f32,
+        mic_r: result.mic_r as f32,
+        wave_t: result.trace.t.clone(),
+        wave_p: result.trace.p_mic.clone(),
+        min_width: 1400,
+    }
 }
 
 fn print_metrics(result: &crate::sim::SimResult) {
@@ -219,12 +236,10 @@ pub fn e2e(out: &Path) -> Result<(), String> {
 
     let mut cfg = SimConfig::default();
     cfg.mode = SimMode::Axisymmetric;
-    cfg.quality = Quality::Fast;
+    cfg.quality = Quality::Standard;
     cfg.ammo = AmmoPreset::Lr22Standard;
     cfg.barrel_in = 16.0;
-    cfg.slice = SliceMode::AzimuthalAverage;
-    // Keep e2e bounded but long enough for a muzzle blast to reach the mic.
-    cfg.t_end_override = Some(0.0016);
+    cfg.slice = SliceMode::OpenClip;
 
     let stop = Arc::new(AtomicBool::new(false));
     println!("running 2D V21 vs V22 ...");
@@ -247,10 +262,14 @@ pub fn e2e(out: &Path) -> Result<(), String> {
 
     let preview = compose_compare_preview(&cmp.a, &cmp.b);
     save_png(&preview, &out.join("v21_vs_v22_sim_preview.png")).map_err(|e| e.to_string())?;
-    save_gif(
+    save_gif_with_trace(
         &cmp.b.frames,
-        ColorMap::LogPressure,
+        ColorMap::OpenFoamPro,
         &out.join("v22_blast_animation.gif"),
+        Some(&cmp.b.trace),
+        cmp.b.mic_z as f32,
+        cmp.b.mic_r as f32,
+        "V22 Scorpius  OpenFOAM Pro",
     )
     .map_err(|e| e.to_string())?;
     save_csv(&cmp.a.trace, &out.join("v21_waveform.csv")).map_err(|e| e.to_string())?;
@@ -277,44 +296,63 @@ pub fn e2e(out: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn pick_frame(result: &crate::sim::SimResult) -> crate::viz::CutawayFrame {
+    if result.frames.is_empty() {
+        return dummy_frame(&result.preview);
+    }
+    // Prefer a mid-blowdown frame where baffle vortices and the muzzle plume coexist.
+    let target = 0.00085;
+    result
+        .frames
+        .iter()
+        .min_by(|a, b| {
+            (a.t - target)
+                .abs()
+                .partial_cmp(&(b.t - target).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .cloned()
+        .unwrap()
+}
+
 fn compose_compare_preview(a: &crate::sim::SimResult, b: &crate::sim::SimResult) -> RgbImage {
-    let fa = a.frames.last().cloned().unwrap_or_else(|| dummy_frame(&a.preview));
-    let fb = b.frames.last().cloned().unwrap_or_else(|| dummy_frame(&b.preview));
-    let ia = render_cutaway(&fa, ColorMap::LogPressure, 2, true);
-    let ib = render_cutaway(&fb, ColorMap::LogPressure, 2, true);
-    let ma = render_cutaway(&fa, ColorMap::Mach, 2, true);
-    let mb = render_cutaway(&fb, ColorMap::Mach, 2, true);
-    let w = ia.width().max(ib.width()) + ma.width().max(mb.width()) + 24;
-    let h_img = ia.height().max(ib.height());
-    let wave_h = 140;
-    let h = h_img * 2 + wave_h + 36;
-    let mut img = RgbImage::from_pixel(w.max(640), h.max(360), Rgb([10, 12, 16]));
-    blit(&mut img, &ia, 8, 8);
-    blit(&mut img, &ma, ia.width() + 16, 8);
-    blit(&mut img, &ib, 8, h_img + 16);
-    blit(&mut img, &mb, ib.width() + 16, h_img + 16);
-    let y_wave = h_img * 2 + 24;
-    let half = img.width() / 2;
-    draw_waveform(
+    let fa = pick_frame(a);
+    let fb = pick_frame(b);
+    let mut oa = scene_overlay(a, "V21 Slim  OpenFOAM Pro");
+    let mut ob = scene_overlay(b, "V22 Scorpius  OpenFOAM Pro");
+    oa.min_width = 1400;
+    ob.min_width = 1400;
+    let ia = render_scene(&fa, ColorMap::OpenFoamPro, true, &oa);
+    let ib = render_scene(&fb, ColorMap::OpenFoamPro, true, &ob);
+    let sa = render_scene(&fa, ColorMap::Schlieren, true, &{
+        let mut o = oa.clone();
+        o.title = "V21  Numerical Schlieren".into();
+        o
+    });
+    let sb = render_scene(&fb, ColorMap::Schlieren, true, &{
+        let mut o = ob.clone();
+        o.title = "V22  Numerical Schlieren".into();
+        o
+    });
+    let w = ia.width().max(ib.width()).max(sa.width()).max(sb.width()) + 16;
+    let h = ia.height() + sa.height() + ib.height() + sb.height() + 48;
+    let mut img = RgbImage::from_pixel(w.max(1400), h.max(720), Rgb([0x1E, 0x1E, 0x1E]));
+    draw_text(
         &mut img,
-        &a.trace.t,
-        &a.trace.p_mic,
-        8,
-        y_wave,
-        half - 16,
-        wave_h - 8,
-        Rgb([80, 200, 255]),
+        16,
+        10,
+        "CanSim  V21 vs V22   2D axisymmetric Standard",
+        Rgb([0xEA, 0xEA, 0xEA]),
+        2,
     );
-    draw_waveform(
-        &mut img,
-        &b.trace.t,
-        &b.trace.p_mic,
-        half + 8,
-        y_wave,
-        half - 16,
-        wave_h - 8,
-        Rgb([255, 170, 70]),
-    );
+    let mut y = 32;
+    blit(&mut img, &ia, 8, y);
+    y += ia.height() + 4;
+    blit(&mut img, &sa, 8, y);
+    y += sa.height() + 4;
+    blit(&mut img, &ib, 8, y);
+    y += ib.height() + 4;
+    blit(&mut img, &sb, 8, y);
     img
 }
 
@@ -327,7 +365,10 @@ fn dummy_frame(mask: &crate::mesh::Mask2D) -> crate::viz::CutawayFrame {
         dz: mask.dz,
         dr: mask.dr,
         solid: mask.solid.clone(),
+        rho: vec![1.225; n],
         p: vec![101325.0; n],
+        u: vec![0.0; n],
+        v: vec![0.0; n],
         speed: vec![0.0; n],
         mach: vec![0.0; n],
         temp: vec![288.0; n],

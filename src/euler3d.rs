@@ -198,9 +198,9 @@ fn residual3(field: &Field3D, drive: &BlastDrive, t: f64, gamma: f64) -> Vec<Con
         for j in 1..gy - 1 {
             for i in 1..gx - 1 {
                 let c = g[gidx(i, j, k)];
-                sx[gidx(i, j, k)] = slope(g[gidx(i - 1, j, k)], c, g[gidx(i + 1, j, k)], Limiter::Minmod);
-                sy[gidx(i, j, k)] = slope(g[gidx(i, j - 1, k)], c, g[gidx(i, j + 1, k)], Limiter::Minmod);
-                sz[gidx(i, j, k)] = slope(g[gidx(i, j, k - 1)], c, g[gidx(i, j, k + 1)], Limiter::Minmod);
+                sx[gidx(i, j, k)] = slope(g[gidx(i - 1, j, k)], c, g[gidx(i + 1, j, k)], Limiter::Mc);
+                sy[gidx(i, j, k)] = slope(g[gidx(i, j - 1, k)], c, g[gidx(i, j + 1, k)], Limiter::Mc);
+                sz[gidx(i, j, k)] = slope(g[gidx(i, j, k - 1)], c, g[gidx(i, j, k + 1)], Limiter::Mc);
             }
         }
     }
@@ -326,7 +326,7 @@ fn fill_ghosts3(
         rho: p_in / (crate::gas::R_AIR * t_in),
         u: 0.0,
         v: 0.0,
-        w: 0.0,
+        w: drive.jet_speed_mps * (-t / drive.tau_s.max(1e-6)).exp(),
         p: p_in,
     };
     // Copy / reflect / outflow on all six sides, two layers.

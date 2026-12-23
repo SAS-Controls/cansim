@@ -9,6 +9,7 @@ pub enum SliceMode {
     Angle0,
     Angle90,
     AzimuthalAverage,
+    OpenClip,
 }
 
 impl SliceMode {
@@ -17,6 +18,7 @@ impl SliceMode {
             SliceMode::Angle0 => "Slice 0°",
             SliceMode::Angle90 => "Slice 90°",
             SliceMode::AzimuthalAverage => "Azimuthal average",
+            SliceMode::OpenClip => "Open clips",
         }
     }
 }
@@ -242,7 +244,7 @@ pub fn voxelize(can: &LoadedCan, domain: &Domain, dx: f32, bore_r: f32) -> Grid3
     let mut shell = vec![false; n];
 
     // Bin triangles for local queries.
-    let bins = 24usize;
+    let bins = 32usize;
     let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); bins * bins * bins];
     let sx = (domain.x1 - domain.x0).max(1e-6);
     let sy = (domain.y1 - domain.y0).max(1e-6);
@@ -277,7 +279,7 @@ pub fn voxelize(can: &LoadedCan, domain: &Domain, dx: f32, bore_r: f32) -> Grid3
         }
     }
 
-    let thick = 0.72 * dx;
+    let thick = 0.55 * dx;
     let mark: Vec<bool> = (0..n)
         .into_par_iter()
         .map(|id| {
@@ -451,7 +453,7 @@ pub fn extract_cutaway(grid: &Grid3, mode: SliceMode) -> Mask2D {
                 SliceMode::Angle0 => grid.sample_solid(r, 0.0, z) || grid.sample_solid(-r, 0.0, z),
                 SliceMode::Angle90 => grid.sample_solid(0.0, r, z) || grid.sample_solid(0.0, -r, z),
                 SliceMode::AzimuthalAverage => {
-                    let samples = 12;
+                    let samples = 16;
                     let mut n_solid = 0;
                     for s in 0..samples {
                         let th = (s as f32) * std::f32::consts::TAU / samples as f32;
@@ -460,6 +462,18 @@ pub fn extract_cutaway(grid: &Grid3, mode: SliceMode) -> Mask2D {
                         }
                     }
                     n_solid * 2 >= samples
+                }
+                SliceMode::OpenClip => {
+                    // Keep a chamber open if any clip or lattice port connects it.
+                    let samples = 16;
+                    let mut n_solid = 0;
+                    for s in 0..samples {
+                        let th = (s as f32) * std::f32::consts::TAU / samples as f32;
+                        if grid.sample_solid(r * th.cos(), r * th.sin(), z) {
+                            n_solid += 1;
+                        }
+                    }
+                    n_solid * 4 >= samples * 3
                 }
             };
             solid[iz * nr + ir] = is_solid;
@@ -496,7 +510,7 @@ pub fn extend_mask_radius(mask: &Mask2D, nr_new: usize) -> Mask2D {
 pub fn preview_mask(can: &LoadedCan, bore_r: f32, mode: SliceMode) -> Mask2D {
     let r_max = can.od * 0.5 + 0.008;
     let domain = make_domain(can, 0.012, 0.020, r_max);
-    let dx = (can.length / 220.0).clamp(0.00055, 0.0011);
+    let dx = (can.length / 420.0).clamp(0.00032, 0.00070);
     let grid = voxelize(can, &domain, dx, bore_r);
     extract_cutaway(&grid, mode)
 }

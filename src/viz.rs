@@ -1,33 +1,54 @@
-//! Colormaps and cutaway rasterization for live view, PNG, and GIF export.
+//! ParaView-style colormaps, numerical Schlieren, and engineering overlays.
 
 use crate::gas::{sound_speed, Prim, GAMMA_AIR, P_AMB};
 use image::{Rgb, RgbImage};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColorMap {
-    Pressure,
-    LogPressure,
+    OpenFoamPro,
     Velocity,
     Mach,
+    LogOverpressure,
+    Pressure,
     Temperature,
+    Schlieren,
+    Overpressure,
 }
 
 impl ColorMap {
-    pub const ALL: [ColorMap; 5] = [
-        ColorMap::Pressure,
-        ColorMap::LogPressure,
+    pub const ALL: [ColorMap; 8] = [
+        ColorMap::OpenFoamPro,
         ColorMap::Velocity,
         ColorMap::Mach,
+        ColorMap::LogOverpressure,
+        ColorMap::Pressure,
         ColorMap::Temperature,
+        ColorMap::Schlieren,
+        ColorMap::Overpressure,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            ColorMap::Pressure => "Pressure (bar)",
-            ColorMap::LogPressure => "Log pressure / Schlieren",
+            ColorMap::OpenFoamPro => "OpenFOAM Pro",
             ColorMap::Velocity => "Velocity (m/s)",
             ColorMap::Mach => "Mach number",
+            ColorMap::LogOverpressure => "Log overpressure",
+            ColorMap::Pressure => "Pressure (bar)",
             ColorMap::Temperature => "Temperature (K)",
+            ColorMap::Schlieren => "Numerical Schlieren",
+            ColorMap::Overpressure => "Overpressure Δp",
+        }
+    }
+
+    pub fn unit(self) -> &'static str {
+        match self {
+            ColorMap::OpenFoamPro | ColorMap::Velocity => "m/s",
+            ColorMap::Mach => "Mach",
+            ColorMap::LogOverpressure => "log10(dp Pa)",
+            ColorMap::Pressure => "log10(dp Pa)",
+            ColorMap::Temperature => "K",
+            ColorMap::Schlieren => "grad rho",
+            ColorMap::Overpressure => "bar",
         }
     }
 }
@@ -40,27 +61,55 @@ pub struct CutawayFrame {
     pub dz: f32,
     pub dr: f32,
     pub solid: Vec<bool>,
+    pub rho: Vec<f32>,
     pub p: Vec<f32>,
+    pub u: Vec<f32>,
+    pub v: Vec<f32>,
     pub speed: Vec<f32>,
     pub mach: Vec<f32>,
     pub temp: Vec<f32>,
     pub t: f64,
 }
 
+#[derive(Clone, Debug)]
+pub struct SceneOverlay {
+    pub title: String,
+    pub mic_z: f32,
+    pub mic_r: f32,
+    pub wave_t: Vec<f64>,
+    pub wave_p: Vec<f64>,
+    pub min_width: u32,
+}
+
+impl Default for SceneOverlay {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            mic_z: f32::NAN,
+            mic_r: f32::NAN,
+            wave_t: Vec::new(),
+            wave_p: Vec::new(),
+            min_width: 960,
+        }
+    }
+}
+
 impl CutawayFrame {
-    pub fn from_axi(
-        field: &crate::axi::Field2D,
-        gamma: f64,
-        t: f64,
-    ) -> Self {
+    pub fn from_axi(field: &crate::axi::Field2D, gamma: f64, t: f64) -> Self {
         let n = field.nz * field.nr;
+        let mut rho = vec![0.0f32; n];
         let mut p = vec![0.0f32; n];
+        let mut u = vec![0.0f32; n];
+        let mut v = vec![0.0f32; n];
         let mut speed = vec![0.0f32; n];
         let mut mach = vec![0.0f32; n];
         let mut temp = vec![0.0f32; n];
         for i in 0..n {
             let w = field.w[i];
+            rho[i] = w.rho as f32;
             p[i] = w.p as f32;
+            u[i] = w.u as f32;
+            v[i] = w.v as f32;
             speed[i] = w.speed() as f32;
             mach[i] = w.mach(gamma) as f32;
             temp[i] = crate::gas::temperature(w.rho, w.p) as f32;
@@ -72,7 +121,10 @@ impl CutawayFrame {
             dz: field.dz as f32,
             dr: field.dr as f32,
             solid: field.solid.clone(),
+            rho,
             p,
+            u,
+            v,
             speed,
             mach,
             temp,
@@ -81,13 +133,15 @@ impl CutawayFrame {
     }
 
     pub fn from_3d_slice(field: &crate::euler3d::Field3D, gamma: f64, t: f64) -> Self {
-        // y ≈ 0 plane, x from 0..nx mapped as signed radius display: full diameter.
         let nx = field.nx;
         let nz = field.nz;
         let j = field.ny / 2;
         let n = nz * nx;
         let mut solid = vec![false; n];
+        let mut rho = vec![0.0f32; n];
         let mut p = vec![0.0f32; n];
+        let mut u = vec![0.0f32; n];
+        let mut v = vec![0.0f32; n];
         let mut speed = vec![0.0f32; n];
         let mut mach = vec![0.0f32; n];
         let mut temp = vec![0.0f32; n];
@@ -97,7 +151,10 @@ impl CutawayFrame {
                 let id = k * nx + i;
                 solid[id] = field.solid[id3];
                 let w = field.w[id3];
+                rho[id] = w.rho as f32;
                 p[id] = w.p as f32;
+                u[id] = w.w as f32;
+                v[id] = w.u as f32;
                 speed[id] = w.speed() as f32;
                 mach[id] = w.mach(gamma) as f32;
                 temp[id] = crate::gas::temperature(w.rho, w.p) as f32;
@@ -110,7 +167,10 @@ impl CutawayFrame {
             dz: field.dx as f32,
             dr: field.dx as f32,
             solid,
+            rho,
             p,
+            u,
+            v,
             speed,
             mach,
             temp,
@@ -118,82 +178,378 @@ impl CutawayFrame {
         }
     }
 
-    fn scalar(&self, i: usize, cmap: ColorMap) -> f32 {
-        match cmap {
-            ColorMap::Pressure => self.p[i] / 1.0e5,
-            ColorMap::LogPressure => {
-                let dp = (self.p[i] as f64 - P_AMB).abs().max(1.0);
-                (dp.log10()) as f32
-            }
-            ColorMap::Velocity => self.speed[i],
-            ColorMap::Mach => self.mach[i],
-            ColorMap::Temperature => self.temp[i],
-        }
+    fn idx(&self, iz: usize, ir: usize) -> usize {
+        iz * self.nr + ir
     }
 
-    fn range(&self, cmap: ColorMap) -> (f32, f32) {
-        match cmap {
-            ColorMap::Pressure => (0.8, 8.0),
-            ColorMap::LogPressure => (1.5, 5.5),
-            ColorMap::Velocity => (0.0, 700.0),
-            ColorMap::Mach => (0.0, 2.0),
-            ColorMap::Temperature => (280.0, 1800.0),
+    fn percentile_speed(&self, q: f32) -> f32 {
+        let mut vals: Vec<f32> = self
+            .speed
+            .iter()
+            .zip(self.solid.iter())
+            .filter_map(|(s, solid)| if *solid { None } else { Some(*s) })
+            .collect();
+        if vals.is_empty() {
+            return 1.0;
         }
+        vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let i = ((vals.len() as f32 - 1.0) * q).round() as usize;
+        vals[i.min(vals.len() - 1)].max(40.0)
+    }
+
+    fn max_grad_rho(&self) -> f32 {
+        let mut m: f32 = 1e-6;
+        for iz in 1..self.nz.saturating_sub(1) {
+            for ir in 1..self.nr.saturating_sub(1) {
+                let id = self.idx(iz, ir);
+                if self.solid[id] {
+                    continue;
+                }
+                m = m.max(self.grad_rho(iz, ir));
+            }
+        }
+        m
+    }
+
+    fn grad_rho(&self, iz: usize, ir: usize) -> f32 {
+        let rho = |z: usize, r: usize| -> f32 {
+            let id = self.idx(z.min(self.nz - 1), r.min(self.nr - 1));
+            if self.solid[id] {
+                self.rho[self.idx(iz, ir)]
+            } else {
+                self.rho[id]
+            }
+        };
+        let dz = (rho(iz + 1, ir) - rho(iz.saturating_sub(1), ir)) / (2.0 * self.dz.max(1e-6));
+        let dr = (rho(iz, (ir + 1).min(self.nr - 1)) - rho(iz, ir.saturating_sub(1)))
+            / (2.0 * self.dr.max(1e-6));
+        (dz * dz + dr * dr).sqrt()
+    }
+
+    fn view_nr(&self) -> usize {
+        // Crop unused far-field so the can fills the frame even if the mic
+        // sits farther out. Keep enough exterior for the muzzle plume.
+        let r_keep = 0.078f32;
+        let nr = ((r_keep / self.dr.max(1e-6)).ceil() as usize).clamp(8, self.nr);
+        nr
     }
 }
 
 pub fn render_cutaway(frame: &CutawayFrame, cmap: ColorMap, scale: u32, mirror: bool) -> RgbImage {
-    let rows = if mirror { frame.nr * 2 } else { frame.nr };
-    let w = frame.nz as u32 * scale;
-    let h = rows as u32 * scale;
-    let mut img = RgbImage::from_pixel(w.max(1), h.max(1), Rgb([12, 14, 18]));
-    let (lo, hi) = frame.range(cmap);
+    let mut overlay = SceneOverlay::default();
+    overlay.min_width = (frame.nz as u32 * scale.max(1)).max(320);
+    render_scene(frame, cmap, mirror, &overlay)
+}
+
+pub fn render_scene(
+    frame: &CutawayFrame,
+    cmap: ColorMap,
+    mirror: bool,
+    overlay: &SceneOverlay,
+) -> RgbImage {
+    let nr = frame.view_nr();
+    let rows = if mirror { nr * 2 } else { nr };
+    let pad_l = 18u32;
+    let pad_t = 36u32;
+    let cbar_w = 96u32;
+    let wave_h = if overlay.wave_t.len() > 1 { 92u32 } else { 18u32 };
+    let pad_b = 28u32 + wave_h;
+    let inner_w = frame.nz as u32;
+    let inner_h = rows as u32;
+    let mut scale = 1u32;
+    while pad_l + inner_w * scale + cbar_w + 16 < overlay.min_width.max(640) && scale < 6 {
+        scale += 1;
+    }
+    let field_w = inner_w * scale;
+    let field_h = inner_h * scale;
+    let w = pad_l + field_w + cbar_w + 18;
+    let h = pad_t + field_h + pad_b;
+    let mut img = RgbImage::from_pixel(w.max(1), h.max(1), Rgb([0x14, 0x14, 0x14]));
+
+    let v_ref = frame.percentile_speed(0.992);
+    let gmax = frame.max_grad_rho();
+    let (lo, hi) = legend_range(frame, cmap, v_ref);
+
     for iz in 0..frame.nz {
-        for ir in 0..frame.nr {
-            let id = iz * frame.nr + ir;
+        for ir in 0..nr {
+            let id = frame.idx(iz, ir);
             let color = if frame.solid[id] {
-                Rgb([46, 50, 58])
+                solid_color(frame, iz, ir, nr)
             } else {
-                let v = ((frame.scalar(id, cmap) - lo) / (hi - lo).max(1e-6)).clamp(0.0, 1.0);
-                turbo(v)
+                cell_color(frame, iz, ir, cmap, v_ref, gmax, lo, hi)
             };
-            let paint = |img: &mut RgbImage, x0: u32, y0: u32| {
-                for dy in 0..scale {
-                    for dx in 0..scale {
-                        let x = x0 + dx;
-                        let y = y0 + dy;
-                        if x < img.width() && y < img.height() {
-                            img.put_pixel(x, y, color);
-                        }
-                    }
-                }
-            };
+            paint_cell(&mut img, pad_l, pad_t, iz, ir, nr, scale, mirror, color);
+        }
+    }
+
+    // Mic crosshair if it falls inside the cropped view.
+    if overlay.mic_z.is_finite() && overlay.mic_r.is_finite() {
+        let iz = ((overlay.mic_z - frame.z0) / frame.dz).round() as i32;
+        let ir = (overlay.mic_r / frame.dr).round() as i32;
+        if iz >= 0 && (iz as usize) < frame.nz && ir >= 0 && (ir as usize) < nr {
+            let x = pad_l + iz as u32 * scale + scale / 2;
+            let y_up = pad_t + (nr as u32 - 1 - ir as u32) * scale + scale / 2;
+            crosshair(&mut img, x, y_up, Rgb([0xE8, 0x72, 0x2A]));
             if mirror {
-                // +r upward from centre, -r downward. Image y grows downward.
-                let y_up = (frame.nr - 1 - ir) as u32 * scale;
-                let y_dn = (frame.nr + ir) as u32 * scale;
-                paint(&mut img, iz as u32 * scale, y_up);
-                paint(&mut img, iz as u32 * scale, y_dn);
-            } else {
-                let y = (frame.nr - 1 - ir) as u32 * scale;
-                paint(&mut img, iz as u32 * scale, y);
+                let y_dn = pad_t + (nr as u32 + ir as u32) * scale + scale / 2;
+                crosshair(&mut img, x, y_dn, Rgb([0xE8, 0x72, 0x2A]));
             }
         }
     }
+
+    let title = if overlay.title.is_empty() {
+        format!("{}   t = {:.2} ms", cmap.label(), frame.t * 1e3)
+    } else {
+        format!("{}   t = {:.2} ms", overlay.title, frame.t * 1e3)
+    };
+    draw_text(&mut img, 12, 10, &title, Rgb([0xEA, 0xEA, 0xEA]), 2);
+    draw_text(
+        &mut img,
+        12,
+        pad_t + field_h + 6,
+        &format!("z  {:.0} mm", frame.nz as f32 * frame.dz * 1000.0),
+        Rgb([0x99, 0x99, 0x99]),
+        1,
+    );
+
+    // Scale bar: 20 mm.
+    let bar_mm = 20.0f32;
+    let bar_px = ((bar_mm / 1000.0) / frame.dz * scale as f32).round() as u32;
+    let bx = pad_l + 8;
+    let by = pad_t + field_h - 14;
+    fill_rect(&mut img, bx, by, bar_px.max(8), 3, Rgb([0xEA, 0xEA, 0xEA]));
+    draw_text(&mut img, bx, by.saturating_sub(12), "20 mm", Rgb([0xEA, 0xEA, 0xEA]), 1);
+
+    draw_colorbar(&mut img, pad_l + field_w + 10, pad_t, 16, field_h, cmap, lo, hi);
+
+    if overlay.wave_t.len() > 1 {
+        let y0 = pad_t + field_h + 22;
+        fill_rect(
+            &mut img,
+            pad_l,
+            y0,
+            field_w,
+            wave_h - 8,
+            Rgb([0x14, 0x14, 0x14]),
+        );
+        stroke_rect(
+            &mut img,
+            pad_l,
+            y0,
+            field_w,
+            wave_h - 8,
+            Rgb([0x44, 0x44, 0x44]),
+        );
+        let wave_op: Vec<f64> = overlay.wave_p.iter().map(|p| *p - P_AMB).collect();
+        draw_waveform(
+            &mut img,
+            &overlay.wave_t,
+            &wave_op,
+            pad_l + 2,
+            y0 + 2,
+            field_w.saturating_sub(4),
+            wave_h.saturating_sub(12),
+            Rgb([0x3B, 0x82, 0xF6]),
+        );
+        draw_waveform(
+            &mut img,
+            &overlay.wave_t,
+            &wave_op,
+            pad_l + 2,
+            y0 + 3,
+            field_w.saturating_sub(4),
+            wave_h.saturating_sub(12),
+            Rgb([0x3B, 0x82, 0xF6]),
+        );
+        // Playhead at current frame time.
+        let t0 = overlay.wave_t[0];
+        let t1 = *overlay.wave_t.last().unwrap();
+        let xn = ((frame.t - t0) / (t1 - t0).max(1e-12)).clamp(0.0, 1.0);
+        let x = pad_l + 2 + (xn * (field_w.saturating_sub(5)) as f64) as u32;
+        vline(&mut img, x, y0 + 1, y0 + wave_h - 10, Rgb([0xE8, 0x72, 0x2A]));
+        draw_text(
+            &mut img,
+            pad_l + 6,
+            y0 + 4,
+            "mic overpressure",
+            Rgb([0x99, 0x99, 0x99]),
+            1,
+        );
+    }
     img
+}
+
+fn legend_range(frame: &CutawayFrame, cmap: ColorMap, v_ref: f32) -> (f32, f32) {
+    match cmap {
+        ColorMap::OpenFoamPro | ColorMap::Velocity => (0.0, v_ref),
+        ColorMap::Mach => (0.0, 2.4),
+        ColorMap::LogOverpressure => (0.0, 6.8),
+        ColorMap::Pressure => (0.0, 6.8),
+        ColorMap::Temperature => (288.0, 1800.0),
+        ColorMap::Schlieren => (0.0, 1.0),
+        ColorMap::Overpressure => (-0.4, 1.2),
+    }
+    .pipe_adjust(frame, cmap)
+}
+
+trait PipeAdjust {
+    fn pipe_adjust(self, frame: &CutawayFrame, cmap: ColorMap) -> (f32, f32);
+}
+impl PipeAdjust for (f32, f32) {
+    fn pipe_adjust(self, frame: &CutawayFrame, cmap: ColorMap) -> (f32, f32) {
+        if cmap == ColorMap::Pressure || cmap == ColorMap::LogOverpressure {
+            let mut pmax = P_AMB as f32;
+            for (p, s) in frame.p.iter().zip(frame.solid.iter()) {
+                if !*s {
+                    pmax = pmax.max(*p);
+                }
+            }
+            let hi = ((pmax - P_AMB as f32).max(1.0)).log10().clamp(4.5, 7.2);
+            (0.0, hi)
+        } else {
+            self
+        }
+    }
+}
+
+fn cell_color(
+    frame: &CutawayFrame,
+    iz: usize,
+    ir: usize,
+    cmap: ColorMap,
+    v_ref: f32,
+    gmax: f32,
+    lo: f32,
+    hi: f32,
+) -> Rgb<u8> {
+    let id = frame.idx(iz, ir);
+    let sch = schlieren(frame.grad_rho(iz, ir), gmax);
+    match cmap {
+        ColorMap::Schlieren => schlieren_rgb(sch),
+        ColorMap::OpenFoamPro => {
+            let t = (frame.speed[id] / v_ref.max(1.0)).clamp(0.0, 1.0).sqrt();
+            let base = turbo(t);
+            modulate_schlieren(base, sch)
+        }
+        ColorMap::Velocity => {
+            let t = (frame.speed[id] / v_ref.max(1.0)).clamp(0.0, 1.0).sqrt();
+            turbo(t)
+        }
+        ColorMap::Mach => turbo((frame.mach[id] / 2.4).clamp(0.0, 1.0)),
+        ColorMap::LogOverpressure | ColorMap::Pressure => {
+            let dp = (frame.p[id] - P_AMB as f32).abs().max(1.0);
+            let t = ((dp.log10() - lo) / (hi - lo).max(1e-3)).clamp(0.0, 1.0);
+            inferno(t)
+        }
+        ColorMap::Temperature => {
+            let t = ((frame.temp[id] - lo) / (hi - lo).max(1e-3)).clamp(0.0, 1.0);
+            magma(t)
+        }
+        ColorMap::Overpressure => {
+            let dp_bar = (frame.p[id] - P_AMB as f32) / 1.0e5;
+            // Signed log so chamber blast and exterior acoustics both read.
+            let s = dp_bar.signum() * (1.0 + dp_bar.abs()).log10();
+            let t = ((s - (-0.3)) / 1.6).clamp(0.0, 1.0);
+            coolwarm(t)
+        }
+    }
+}
+
+fn schlieren(grad: f32, gmax: f32) -> f32 {
+    let k = 28.0;
+    (-k * (grad / gmax.max(1e-6))).exp()
+}
+
+fn schlieren_rgb(s: f32) -> Rgb<u8> {
+    // Crisp blue-steel numerical Schlieren: shocks go dark, quiet air stays light.
+    let v = (18.0 + 220.0 * s).clamp(0.0, 255.0) as u8;
+    let b = (40.0 + 200.0 * s).clamp(0.0, 255.0) as u8;
+    Rgb([v.saturating_sub(8), v, b])
+}
+
+fn modulate_schlieren(base: Rgb<u8>, sch: f32) -> Rgb<u8> {
+    let edge = (1.0 - sch).clamp(0.0, 1.0);
+    let shade = 0.42 + 0.58 * sch;
+    let dark = 18.0 + 30.0 * sch;
+    Rgb([
+        mix(base[0] as f32 * shade, dark, edge * 0.72) as u8,
+        mix(base[1] as f32 * shade, dark + 6.0, edge * 0.72) as u8,
+        mix(base[2] as f32 * shade, dark + 18.0, edge * 0.72) as u8,
+    ])
+}
+
+fn mix(a: f32, b: f32, t: f32) -> f32 {
+    (a * (1.0 - t) + b * t).clamp(0.0, 255.0)
+}
+
+fn solid_color(frame: &CutawayFrame, iz: usize, ir: usize, nr: usize) -> Rgb<u8> {
+    let fluid_near = |z: isize, r: isize| -> bool {
+        if z < 0 || r < 0 {
+            return false;
+        }
+        let z = z as usize;
+        let r = r as usize;
+        if z >= frame.nz || r >= frame.nr || r >= nr {
+            return false;
+        }
+        !frame.solid[frame.idx(z, r)]
+    };
+    let edge = fluid_near(iz as isize - 1, ir as isize)
+        || fluid_near(iz as isize + 1, ir as isize)
+        || fluid_near(iz as isize, ir as isize - 1)
+        || fluid_near(iz as isize, ir as isize + 1);
+    if edge {
+        Rgb([0xC5, 0xCD, 0xD6])
+    } else {
+        Rgb([0x3A, 0x40, 0x48])
+    }
+}
+
+fn paint_cell(
+    img: &mut RgbImage,
+    pad_l: u32,
+    pad_t: u32,
+    iz: usize,
+    ir: usize,
+    nr: usize,
+    scale: u32,
+    mirror: bool,
+    color: Rgb<u8>,
+) {
+    let paint = |img: &mut RgbImage, x0: u32, y0: u32| {
+        for dy in 0..scale {
+            for dx in 0..scale {
+                let x = x0 + dx;
+                let y = y0 + dy;
+                if x < img.width() && y < img.height() {
+                    img.put_pixel(x, y, color);
+                }
+            }
+        }
+    };
+    let x0 = pad_l + iz as u32 * scale;
+    if mirror {
+        let y_up = pad_t + (nr - 1 - ir) as u32 * scale;
+        let y_dn = pad_t + (nr + ir) as u32 * scale;
+        paint(img, x0, y_up);
+        paint(img, x0, y_dn);
+    } else {
+        let y = pad_t + (nr - 1 - ir) as u32 * scale;
+        paint(img, x0, y);
+    }
 }
 
 pub fn render_mask_preview(mask: &crate::mesh::Mask2D, scale: u32) -> RgbImage {
     let w = mask.nz as u32 * scale;
     let h = mask.nr as u32 * 2 * scale;
-    let mut img = RgbImage::from_pixel(w.max(1), h.max(1), Rgb([18, 22, 28]));
+    let mut img = RgbImage::from_pixel(w.max(1), h.max(1), Rgb([0x14, 0x14, 0x14]));
     for iz in 0..mask.nz {
         for ir in 0..mask.nr {
             let solid = mask.is_solid(iz, ir);
             let color = if solid {
-                Rgb([70, 76, 88])
+                Rgb([0xC5, 0xCD, 0xD6])
             } else {
-                Rgb([28, 92, 120])
+                Rgb([0x14, 0x2A, 0x3C])
             };
             let y_up = (mask.nr - 1 - ir) as u32 * scale;
             let y_dn = (mask.nr + ir) as u32 * scale;
@@ -208,14 +564,139 @@ pub fn render_mask_preview(mask: &crate::mesh::Mask2D, scale: u32) -> RgbImage {
     img
 }
 
-fn turbo(t: f32) -> Rgb<u8> {
-    // Compact turbo-like polynomial.
-    let t = t.clamp(0.0, 1.0);
-    let r = (34.0 + t * (900.0 * t * (1.4 - t) + 80.0)).clamp(0.0, 255.0);
-    let g = (12.0 + 280.0 * t * (1.0 - 0.35 * t)).clamp(0.0, 255.0);
-    let b = (80.0 + 200.0 * (1.0 - t) * (0.4 + t)).clamp(0.0, 255.0);
-    Rgb([r as u8, g as u8, b as u8])
+fn draw_colorbar(
+    img: &mut RgbImage,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    cmap: ColorMap,
+    lo: f32,
+    hi: f32,
+) {
+    for j in 0..h {
+        let t = 1.0 - j as f32 / (h.max(2) - 1) as f32;
+        let c = match cmap {
+            ColorMap::Schlieren => schlieren_rgb(t),
+            ColorMap::LogOverpressure | ColorMap::Pressure => inferno(t),
+            ColorMap::Temperature => magma(t),
+            ColorMap::Overpressure => coolwarm(t),
+            _ => turbo(t),
+        };
+        for i in 0..w {
+            if x + i < img.width() && y + j < img.height() {
+                img.put_pixel(x + i, y + j, c);
+            }
+        }
+    }
+    stroke_rect(img, x, y, w, h, Rgb([0x44, 0x44, 0x44]));
+    let hi_s = format_tick(hi, cmap);
+    let lo_s = format_tick(lo, cmap);
+    draw_text(img, x + w + 4, y, &hi_s, Rgb([0xEA, 0xEA, 0xEA]), 1);
+    draw_text(
+        img,
+        x + w + 4,
+        y + h.saturating_sub(8),
+        &lo_s,
+        Rgb([0xEA, 0xEA, 0xEA]),
+        1,
+    );
+    draw_text(
+        img,
+        x,
+        y + h + 4,
+        cmap.unit(),
+        Rgb([0x99, 0x99, 0x99]),
+        1,
+    );
 }
+
+fn format_tick(v: f32, cmap: ColorMap) -> String {
+    match cmap {
+        ColorMap::LogOverpressure | ColorMap::Pressure => format!("{v:.1}"),
+        ColorMap::Mach => format!("{v:.1}"),
+        ColorMap::Temperature => format!("{v:.0}"),
+        ColorMap::Overpressure => format!("{v:.1}"),
+        ColorMap::Schlieren => format!("{v:.1}"),
+        _ => format!("{v:.0}"),
+    }
+}
+
+/// Google Turbo colormap.
+pub fn turbo(t: f32) -> Rgb<u8> {
+    let x = t.clamp(0.0, 1.0);
+    let r = 0.13572138
+        + x * (4.61539260
+            + x * (-42.66032258 + x * (132.13108234 + x * (-152.94239396 + x * 59.28637943))));
+    let g = 0.09140261
+        + x * (2.19418839
+            + x * (4.84296658 + x * (-14.18503333 + x * (4.27729857 + x * 2.82956604))));
+    let b = 0.10667330
+        + x * (12.64194608
+            + x * (-60.58204836 + x * (110.36276771 + x * (-89.90310912 + x * 27.34824973))));
+    Rgb([
+        (r.clamp(0.0, 1.0) * 255.0) as u8,
+        (g.clamp(0.0, 1.0) * 255.0) as u8,
+        (b.clamp(0.0, 1.0) * 255.0) as u8,
+    ])
+}
+
+fn inferno(t: f32) -> Rgb<u8> {
+    lerp_table(t, &INFERNO)
+}
+fn magma(t: f32) -> Rgb<u8> {
+    lerp_table(t, &MAGMA)
+}
+fn coolwarm(t: f32) -> Rgb<u8> {
+    lerp_table(t, &COOLWARM)
+}
+
+fn lerp_table(t: f32, table: &[[u8; 3]]) -> Rgb<u8> {
+    let t = t.clamp(0.0, 1.0) * (table.len() - 1) as f32;
+    let i = t.floor() as usize;
+    let f = t - i as f32;
+    let a = table[i];
+    let b = table[(i + 1).min(table.len() - 1)];
+    Rgb([
+        (a[0] as f32 + (b[0] as f32 - a[0] as f32) * f) as u8,
+        (a[1] as f32 + (b[1] as f32 - a[1] as f32) * f) as u8,
+        (a[2] as f32 + (b[2] as f32 - a[2] as f32) * f) as u8,
+    ])
+}
+
+const INFERNO: [[u8; 3]; 9] = [
+    [0, 0, 4],
+    [31, 12, 72],
+    [85, 15, 109],
+    [136, 34, 106],
+    [186, 54, 85],
+    [227, 89, 51],
+    [249, 140, 10],
+    [249, 201, 50],
+    [252, 255, 164],
+];
+const MAGMA: [[u8; 3]; 9] = [
+    [0, 0, 4],
+    [28, 16, 68],
+    [79, 18, 123],
+    [129, 37, 129],
+    [181, 54, 122],
+    [229, 80, 100],
+    [251, 135, 97],
+    [254, 194, 135],
+    [252, 253, 191],
+];
+const COOLWARM: [[u8; 3]; 9] = [
+    [59, 76, 192],
+    [98, 130, 234],
+    [141, 176, 254],
+    [184, 208, 249],
+    [221, 221, 221],
+    [245, 196, 173],
+    [244, 154, 123],
+    [222, 96, 77],
+    [180, 4, 38],
+];
 
 pub fn draw_waveform(
     img: &mut RgbImage,
@@ -279,6 +760,144 @@ fn line(img: &mut RgbImage, x0: u32, y0: u32, x1: u32, y1: u32, color: Rgb<u8>) 
             err += dx;
             y0 += sy;
         }
+    }
+}
+
+fn fill_rect(img: &mut RgbImage, x: u32, y: u32, w: u32, h: u32, c: Rgb<u8>) {
+    for yy in y..y.saturating_add(h).min(img.height()) {
+        for xx in x..x.saturating_add(w).min(img.width()) {
+            img.put_pixel(xx, yy, c);
+        }
+    }
+}
+
+fn stroke_rect(img: &mut RgbImage, x: u32, y: u32, w: u32, h: u32, c: Rgb<u8>) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    for xx in x..x.saturating_add(w).min(img.width()) {
+        if y < img.height() {
+            img.put_pixel(xx, y, c);
+        }
+        let yb = y + h - 1;
+        if yb < img.height() {
+            img.put_pixel(xx, yb, c);
+        }
+    }
+    for yy in y..y.saturating_add(h).min(img.height()) {
+        if x < img.width() {
+            img.put_pixel(x, yy, c);
+        }
+        let xr = x + w - 1;
+        if xr < img.width() {
+            img.put_pixel(xr, yy, c);
+        }
+    }
+}
+
+fn vline(img: &mut RgbImage, x: u32, y0: u32, y1: u32, c: Rgb<u8>) {
+    if x >= img.width() {
+        return;
+    }
+    for y in y0.min(y1)..=y0.max(y1).min(img.height().saturating_sub(1)) {
+        img.put_pixel(x, y, c);
+    }
+}
+
+fn crosshair(img: &mut RgbImage, x: u32, y: u32, c: Rgb<u8>) {
+    for d in 0..7 {
+        let dx = d as i32 - 3;
+        put(img, x as i32 + dx, y as i32, c);
+        put(img, x as i32, y as i32 + dx, c);
+    }
+}
+
+fn put(img: &mut RgbImage, x: i32, y: i32, c: Rgb<u8>) {
+    if x >= 0 && y >= 0 && (x as u32) < img.width() && (y as u32) < img.height() {
+        img.put_pixel(x as u32, y as u32, c);
+    }
+}
+
+pub fn draw_text(img: &mut RgbImage, x: u32, y: u32, text: &str, color: Rgb<u8>, scale: u32) {
+    let scale = scale.max(1);
+    let mut cx = x;
+    for ch in text.chars() {
+        blit_glyph(img, cx, y, ch, color, scale);
+        cx += 6 * scale;
+    }
+}
+
+fn blit_glyph(img: &mut RgbImage, x: u32, y: u32, ch: char, color: Rgb<u8>, scale: u32) {
+    let glyph = glyph5x7(ch);
+    for col in 0..5 {
+        let bits = glyph[col];
+        for row in 0..7 {
+            if bits & (1 << row) != 0 {
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        put(
+                            img,
+                            (x + col as u32 * scale + dx) as i32,
+                            (y + row as u32 * scale + dy) as i32,
+                            color,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn glyph5x7(ch: char) -> [u8; 5] {
+    match ch {
+        ' ' => [0x00, 0x00, 0x00, 0x00, 0x00],
+        '0' => [0x3E, 0x51, 0x49, 0x45, 0x3E],
+        '1' => [0x00, 0x42, 0x7F, 0x40, 0x00],
+        '2' => [0x42, 0x61, 0x51, 0x49, 0x46],
+        '3' => [0x21, 0x41, 0x45, 0x4B, 0x31],
+        '4' => [0x18, 0x14, 0x12, 0x7F, 0x10],
+        '5' => [0x27, 0x45, 0x45, 0x45, 0x39],
+        '6' => [0x3C, 0x4A, 0x49, 0x49, 0x30],
+        '7' => [0x01, 0x71, 0x09, 0x05, 0x03],
+        '8' => [0x36, 0x49, 0x49, 0x49, 0x36],
+        '9' => [0x06, 0x49, 0x49, 0x29, 0x1E],
+        'A' | 'a' => [0x7E, 0x11, 0x11, 0x11, 0x7E],
+        'B' | 'b' => [0x7F, 0x49, 0x49, 0x49, 0x36],
+        'C' | 'c' => [0x3E, 0x41, 0x41, 0x41, 0x22],
+        'D' | 'd' => [0x7F, 0x41, 0x41, 0x22, 0x1C],
+        'E' | 'e' => [0x7F, 0x49, 0x49, 0x49, 0x41],
+        'F' | 'f' => [0x7F, 0x09, 0x09, 0x09, 0x01],
+        'G' | 'g' => [0x3E, 0x41, 0x49, 0x49, 0x7A],
+        'H' | 'h' => [0x7F, 0x08, 0x08, 0x08, 0x7F],
+        'I' | 'i' => [0x00, 0x41, 0x7F, 0x41, 0x00],
+        'J' | 'j' => [0x20, 0x40, 0x41, 0x3F, 0x01],
+        'K' | 'k' => [0x7F, 0x08, 0x14, 0x22, 0x41],
+        'L' | 'l' => [0x7F, 0x40, 0x40, 0x40, 0x40],
+        'M' | 'm' => [0x7F, 0x02, 0x0C, 0x02, 0x7F],
+        'N' | 'n' => [0x7F, 0x04, 0x08, 0x10, 0x7F],
+        'O' | 'o' => [0x3E, 0x41, 0x41, 0x41, 0x3E],
+        'P' | 'p' => [0x7F, 0x09, 0x09, 0x09, 0x06],
+        'Q' | 'q' => [0x3E, 0x41, 0x51, 0x21, 0x5E],
+        'R' | 'r' => [0x7F, 0x09, 0x19, 0x29, 0x46],
+        'S' | 's' => [0x46, 0x49, 0x49, 0x49, 0x31],
+        'T' | 't' => [0x01, 0x01, 0x7F, 0x01, 0x01],
+        'U' | 'u' => [0x3F, 0x40, 0x40, 0x40, 0x3F],
+        'V' | 'v' => [0x1F, 0x20, 0x40, 0x20, 0x1F],
+        'W' | 'w' => [0x3F, 0x40, 0x38, 0x40, 0x3F],
+        'X' | 'x' => [0x63, 0x14, 0x08, 0x14, 0x63],
+        'Y' | 'y' => [0x07, 0x08, 0x70, 0x08, 0x07],
+        'Z' | 'z' => [0x61, 0x51, 0x49, 0x45, 0x43],
+        '.' => [0x00, 0x60, 0x60, 0x00, 0x00],
+        ',' => [0x00, 0x50, 0x30, 0x00, 0x00],
+        ':' => [0x00, 0x36, 0x36, 0x00, 0x00],
+        '-' => [0x08, 0x08, 0x08, 0x08, 0x08],
+        '+' => [0x08, 0x08, 0x3E, 0x08, 0x08],
+        '/' => [0x20, 0x10, 0x08, 0x04, 0x02],
+        '=' => [0x14, 0x14, 0x14, 0x14, 0x14],
+        '(' => [0x00, 0x1C, 0x22, 0x41, 0x00],
+        ')' => [0x00, 0x41, 0x22, 0x1C, 0x00],
+        '%' => [0x23, 0x13, 0x08, 0x64, 0x62],
+        _ => [0x00, 0x00, 0x00, 0x00, 0x00],
     }
 }
 

@@ -1,21 +1,41 @@
-//! Native egui desktop interface.
+//! Native egui desktop interface with an industrial dark engineering theme.
 
 use cansim::ammo::{AmmoPreset, BlastDrive};
-use cansim::export::{save_csv, save_gif, save_png, save_png_sequence};
+use cansim::export::{save_csv, save_gif_with_trace, save_png, save_png_sequence};
 use cansim::mesh::{LoadedCan, OrientOptions, SliceMode};
 use cansim::metrics::{CompareDelta, Metrics};
 use cansim::sim::{
     load_can, preview_can, run_compare, run_simulation, Progress, Quality, SimConfig, SimMode,
     SimResult,
 };
-use cansim::viz::{render_cutaway, render_mask_preview, ColorMap, CutawayFrame};
-use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
+use cansim::viz::{render_mask_preview, render_scene, ColorMap, CutawayFrame, SceneOverlay};
+use eframe::egui::{
+    self, Color32, ColorImage, FontFamily, FontId, Frame, Margin, RichText, Rounding, Stroke,
+    TextureHandle, TextureOptions, Vec2,
+};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
+
+const BG_DARK: Color32 = Color32::from_rgb(0x1E, 0x1E, 0x1E);
+const BG_MEDIUM: Color32 = Color32::from_rgb(0x2B, 0x2B, 0x2B);
+const BG_CARD: Color32 = Color32::from_rgb(0x33, 0x33, 0x33);
+const BG_CARD_HOVER: Color32 = Color32::from_rgb(0x3E, 0x3E, 0x3E);
+const BG_INPUT: Color32 = Color32::from_rgb(0x14, 0x14, 0x14);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xEA, 0xEA, 0xEA);
+const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x99, 0x99, 0x99);
+const TEXT_MUTED: Color32 = Color32::from_rgb(0x66, 0x66, 0x66);
+const BORDER: Color32 = Color32::from_rgb(0x44, 0x44, 0x44);
+const ACCENT: Color32 = Color32::from_rgb(0x00, 0x70, 0xBB);
+const ACCENT_DARK: Color32 = Color32::from_rgb(0x00, 0x5A, 0x96);
+const ACCENT_LIGHT: Color32 = Color32::from_rgb(0x4F, 0x81, 0xBD);
+const ORANGE: Color32 = Color32::from_rgb(0xE8, 0x72, 0x2A);
+const STATUS_GOOD: Color32 = Color32::from_rgb(0x22, 0xC5, 0x5E);
+const STATUS_WARN: Color32 = Color32::from_rgb(0xF5, 0x9E, 0x0B);
+const STATUS_ERROR: Color32 = Color32::from_rgb(0xEF, 0x44, 0x44);
 
 enum WorkerMsg {
     Progress { #[allow(dead_code)] slot: char, p: Progress },
@@ -74,17 +94,17 @@ impl Default for CanSimApp {
             flip: false,
             axis_override: None,
             mode: SimMode::Axisymmetric,
-            quality: Quality::Fast,
-            slice: SliceMode::AzimuthalAverage,
+            quality: Quality::Standard,
+            slice: SliceMode::OpenClip,
             ammo: AmmoPreset::Lr22Standard,
             barrel_in: 16.0,
-            custom_p_bar: 48.0,
-            custom_t: 1850.0,
-            custom_tau_ms: 0.30,
-            custom_bore_mm: 5.70,
-            mic_mm: 150.0,
-            mic_deg: 90.0,
-            cmap: ColorMap::LogPressure,
+            custom_p_bar: 72.0,
+            custom_t: 1550.0,
+            custom_tau_ms: 1.35,
+            custom_bore_mm: 5.60,
+            mic_mm: 55.0,
+            mic_deg: 28.0,
+            cmap: ColorMap::OpenFoamPro,
             running: false,
             stop: Arc::new(AtomicBool::new(false)),
             rx: None,
@@ -134,6 +154,7 @@ impl CanSimApp {
                 bore_diameter_m: self.custom_bore_mm as f64 * 1.0e-3,
                 gamma: 1.27,
                 barrel_in: self.barrel_in as f64,
+                jet_speed_mps: 380.0,
             });
         }
         cfg
@@ -145,7 +166,7 @@ impl CanSimApp {
             match load_can(p, &opt) {
                 Ok(c) => {
                     self.status = format!(
-                        "Loaded {}  ·  {:.0} mm OAL  ·  {:.1} mm OD  ·  breech at inlet",
+                        "Loaded {}   {:.0} mm OAL   {:.1} mm OD   breech at inlet",
                         c.name,
                         c.length * 1000.0,
                         c.od * 1000.0
@@ -189,7 +210,7 @@ impl CanSimApp {
         self.delta = None;
         self.live_frame = None;
         self.frame_idx = 0;
-        self.status = "Running…".into();
+        self.status = "Building mesh and starting solver...".into();
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         let cfg = self.config();
@@ -224,7 +245,7 @@ impl CanSimApp {
         while let Ok(msg) = rx.try_recv() {
             match msg {
                 WorkerMsg::Progress { p, .. } => {
-                    self.progress = (p.t / p.t_end.max(1e-9)) as f32;
+                    self.progress = (p.t / p.t_end.max(1e-9)).clamp(0.0, 1.0) as f32;
                     if let Some(f) = p.frame {
                         self.live_frame = Some(f);
                     }
@@ -252,7 +273,7 @@ impl CanSimApp {
                     match res {
                         Ok((a, b, d)) => {
                             self.status = format!(
-                                "Compare done. Δ peak SPL (B−A) {:+.2} dB",
+                                "Compare done.  d peak SPL (B-A) {:+.2} dB",
                                 d.peak_spl_db
                             );
                             self.frame_idx = a.frames.len().saturating_sub(1);
@@ -285,25 +306,142 @@ impl CanSimApp {
         }
     }
 
+    fn overlay_for(&self, title: &str) -> SceneOverlay {
+        let (mic_z, mic_r, wave_t, wave_p) = if let Some(r) = &self.result_a {
+            (
+                r.mic_z as f32,
+                r.mic_r as f32,
+                r.trace.t.clone(),
+                r.trace.p_mic.clone(),
+            )
+        } else {
+            (f32::NAN, f32::NAN, Vec::new(), Vec::new())
+        };
+        SceneOverlay {
+            title: title.to_string(),
+            mic_z,
+            mic_r,
+            wave_t,
+            wave_p,
+            min_width: 960,
+        }
+    }
+
     fn texture_from_rgb(ctx: &egui::Context, name: &str, img: &image::RgbImage) -> TextureHandle {
         let size = [img.width() as usize, img.height() as usize];
         let mut pixels = Vec::with_capacity(size[0] * size[1]);
         for p in img.pixels() {
             pixels.push(egui::Color32::from_rgb(p[0], p[1], p[2]));
         }
-        ctx.load_texture(name, ColorImage { size, pixels }, TextureOptions::NEAREST)
+        ctx.load_texture(name, ColorImage { size, pixels }, TextureOptions::LINEAR)
     }
+}
+
+fn apply_theme(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    style.visuals = egui::Visuals::dark();
+    style.visuals.dark_mode = true;
+    style.visuals.override_text_color = Some(TEXT_PRIMARY);
+    style.visuals.panel_fill = BG_DARK;
+    style.visuals.window_fill = BG_MEDIUM;
+    style.visuals.extreme_bg_color = BG_INPUT;
+    style.visuals.faint_bg_color = BG_CARD;
+    style.visuals.widgets.noninteractive.bg_fill = BG_CARD;
+    style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_SECONDARY);
+    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x4A, 0x4A, 0x4A);
+    style.visuals.widgets.inactive.weak_bg_fill = BG_INPUT;
+    style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    style.visuals.widgets.hovered.bg_fill = BG_CARD_HOVER;
+    style.visuals.slider_trailing_fill = true;
+    style.visuals.selection.bg_fill = ACCENT;
+    style.visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    style.visuals.widgets.active.bg_fill = ACCENT;
+    style.visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    style.visuals.selection.bg_fill = ACCENT;
+    style.visuals.widgets.inactive.rounding = Rounding::same(6.0);
+    style.visuals.widgets.hovered.rounding = Rounding::same(6.0);
+    style.visuals.widgets.active.rounding = Rounding::same(6.0);
+    style.visuals.window_rounding = Rounding::same(8.0);
+    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+    style.spacing.button_padding = Vec2::new(10.0, 6.0);
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        FontId::new(18.0, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Body,
+        FontId::new(13.0, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Small,
+        FontId::new(11.0, FontFamily::Proportional),
+    );
+    ctx.set_style(style);
+}
+
+fn card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    Frame::none()
+        .fill(BG_CARD)
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::same(12.0))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(title.to_uppercase())
+                    .size(11.0)
+                    .color(TEXT_SECONDARY)
+                    .strong(),
+            );
+            ui.add_space(6.0);
+            add(ui);
+        });
+    ui.add_space(8.0);
+}
+
+fn accent_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).color(Color32::WHITE).strong())
+            .fill(ACCENT)
+            .stroke(Stroke::NONE)
+            .rounding(Rounding::same(6.0))
+            .min_size(Vec2::new(0.0, 32.0)),
+    )
+}
+
+fn ghost_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).color(TEXT_PRIMARY))
+            .fill(BG_MEDIUM)
+            .stroke(Stroke::new(1.0_f32, BORDER))
+            .rounding(Rounding::same(6.0))
+            .min_size(Vec2::new(0.0, 28.0)),
+    )
+}
+
+fn status_pill(ui: &mut egui::Ui, text: &str, color: Color32) {
+    Frame::none()
+        .fill(BG_INPUT)
+        .stroke(Stroke::new(1.0_f32, color))
+        .rounding(Rounding::same(10.0))
+        .inner_margin(Margin::symmetric(8.0, 3.0))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(11.0).color(color).strong());
+        });
 }
 
 impl eframe::App for CanSimApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        apply_theme(ctx);
         self.poll_worker(ctx);
 
-        // Drag-and-drop STL.
         ctx.input(|i| {
             if let Some(f) = i.raw.dropped_files.first() {
                 if let Some(path) = &f.path {
-                    if path.extension().and_then(|e| e.to_str()).unwrap_or("").eq_ignore_ascii_case("stl")
+                    if path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .eq_ignore_ascii_case("stl")
                     {
                         if self.path_a.is_none() || !self.compare {
                             self.path_a = Some(path.clone());
@@ -324,7 +462,7 @@ impl eframe::App for CanSimApp {
             if let Some(r) = &self.result_a {
                 if !r.frames.is_empty() {
                     let dt = self.last_tick.elapsed().as_secs_f32();
-                    if dt > 0.06 / self.play_speed.max(0.1) {
+                    if dt > 0.036 / self.play_speed.max(0.1) {
                         self.frame_idx += 1;
                         if self.frame_idx >= r.frames.len() {
                             if self.loop_play {
@@ -341,230 +479,431 @@ impl eframe::App for CanSimApp {
             }
         }
 
+        egui::TopBottomPanel::top("header")
+            .exact_height(52.0)
+            .frame(Frame::none().fill(BG_MEDIUM).inner_margin(Margin::symmetric(16.0, 8.0)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("CanSim").size(20.0).color(TEXT_PRIMARY).strong());
+                    ui.label(
+                        RichText::new("Suppressor muzzle-blast CFD")
+                            .size(12.0)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.running {
+                            status_pill(ui, "RUNNING", STATUS_WARN);
+                        } else if self.result_a.is_some() {
+                            status_pill(ui, "READY", STATUS_GOOD);
+                        } else {
+                            status_pill(ui, "IDLE", TEXT_MUTED);
+                        }
+                        ui.label(RichText::new(&self.status).size(12.0).color(TEXT_PRIMARY));
+                    });
+                });
+            });
+
         egui::SidePanel::left("controls")
             .resizable(false)
-            .exact_width(320.0)
+            .exact_width(280.0)
+            .frame(Frame::none().fill(BG_MEDIUM).inner_margin(Margin::same(12.0)))
             .show(ctx, |ui| {
-                ui.heading("CanSim");
-                ui.label("Drop a suppressor STL, pick ammo, hit Run.");
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("Browse STL A").clicked() {
-                        self.browse(false);
-                    }
-                    if ui.button("Browse STL B").clicked() {
-                        self.compare = true;
-                        self.browse(true);
-                    }
-                });
-                if let Some(p) = &self.path_a {
-                    ui.small(p.display().to_string());
-                }
-                ui.checkbox(&mut self.compare, "Compare mode: Slot A vs Slot B");
-                if self.compare {
-                    if let Some(p) = &self.path_b {
-                        ui.small(format!("B: {}", p.display()));
-                    }
-                }
-                ui.separator();
-                if ui.button("Flip Breech ↔ Muzzle").clicked() {
-                    self.flip = !self.flip;
-                    self.reload_cans();
-                }
-                ui.horizontal(|ui| {
-                    ui.label("Rotate axis");
-                    if ui.selectable_label(self.axis_override.is_none(), "Auto").clicked() {
-                        self.axis_override = None;
-                        self.reload_cans();
-                    }
-                    for (i, name) in [(0, "X"), (1, "Y"), (2, "Z")] {
-                        if ui
-                            .selectable_label(self.axis_override == Some(i), name)
-                            .clicked()
-                        {
-                            self.axis_override = Some(i);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    card(ui, "Geometry", |ui| {
+                        ui.horizontal(|ui| {
+                            if accent_button(ui, "Browse A").clicked() {
+                                self.browse(false);
+                            }
+                            if ghost_button(ui, "Browse B").clicked() {
+                                self.compare = true;
+                                self.browse(true);
+                            }
+                        });
+                        if let Some(p) = &self.path_a {
+                            ui.label(
+                                RichText::new(p.file_name().and_then(|s| s.to_str()).unwrap_or("STL A"))
+                                    .size(11.0)
+                                    .color(TEXT_SECONDARY),
+                            );
+                        }
+                        ui.checkbox(&mut self.compare, "Compare A vs B");
+                        if self.compare {
+                            if let Some(p) = &self.path_b {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "B: {}",
+                                        p.file_name().and_then(|s| s.to_str()).unwrap_or("STL B")
+                                    ))
+                                    .size(11.0)
+                                    .color(TEXT_SECONDARY),
+                                );
+                            }
+                        }
+                        if ghost_button(ui, "Flip Breech / Muzzle").clicked() {
+                            self.flip = !self.flip;
                             self.reload_cans();
                         }
-                    }
-                });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.mode, SimMode::Axisymmetric, "2D Axisymmetric");
-                    ui.selectable_value(&mut self.mode, SimMode::Full3D, "3D");
-                });
-                ui.horizontal(|ui| {
-                    for q in [Quality::Fast, Quality::Standard, Quality::High] {
-                        ui.selectable_value(&mut self.quality, q, q.label());
-                    }
-                });
-                ui.horizontal(|ui| {
-                    for s in [
-                        SliceMode::Angle0,
-                        SliceMode::Angle90,
-                        SliceMode::AzimuthalAverage,
-                    ] {
-                        if ui
-                            .selectable_label(self.slice == s, s.label())
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Axis").color(TEXT_SECONDARY).size(11.0));
+                            if ui.selectable_label(self.axis_override.is_none(), "Auto").clicked() {
+                                self.axis_override = None;
+                                self.reload_cans();
+                            }
+                            for (i, name) in [(0, "X"), (1, "Y"), (2, "Z")] {
+                                if ui
+                                    .selectable_label(self.axis_override == Some(i), name)
+                                    .clicked()
+                                {
+                                    self.axis_override = Some(i);
+                                    self.reload_cans();
+                                }
+                            }
+                        });
+                    });
+
+                    card(ui, "Ballistics", |ui| {
+                        egui::ComboBox::from_id_salt("ammo")
+                            .selected_text(self.ammo.label())
+                            .width(ui.available_width())
+                            .show_ui(ui, |ui| {
+                                for a in AmmoPreset::ALL {
+                                    ui.selectable_value(&mut self.ammo, a, a.label());
+                                }
+                            });
+                        ui.add(egui::Slider::new(&mut self.barrel_in, 3.0..=20.0).text("Barrel in"));
+                        if self.ammo == AmmoPreset::Custom {
+                            ui.add(egui::Slider::new(&mut self.custom_p_bar, 5.0..=500.0).text("Peak bar"));
+                            ui.add(egui::Slider::new(&mut self.custom_t, 400.0..=3200.0).text("Gas T K"));
+                            ui.add(egui::Slider::new(&mut self.custom_tau_ms, 0.4..=3.0).text("tau ms"));
+                            ui.add(egui::Slider::new(&mut self.custom_bore_mm, 4.0..=12.0).text("Bore mm"));
+                        }
+                    });
+
+                    card(ui, "Solver", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.mode, SimMode::Axisymmetric, "2D Axi");
+                            ui.selectable_value(&mut self.mode, SimMode::Full3D, "3D");
+                        });
+                        ui.horizontal(|ui| {
+                            for q in [Quality::Fast, Quality::Standard, Quality::High] {
+                                ui.selectable_value(&mut self.quality, q, q.label());
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            for s in [
+                                SliceMode::OpenClip,
+                                SliceMode::Angle0,
+                                SliceMode::Angle90,
+                                SliceMode::AzimuthalAverage,
+                            ] {
+                                if ui.selectable_label(self.slice == s, s.label()).clicked() {
+                                    self.slice = s;
+                                    self.preview_dirty = true;
+                                }
+                            }
+                        });
+                    });
+
+                    card(ui, "Virtual Mic", |ui| {
+                        ui.add(egui::Slider::new(&mut self.mic_mm, 30.0..=300.0).text("Distance mm"));
+                        ui.add(egui::Slider::new(&mut self.mic_deg, 0.0..=90.0).text("Angle deg"));
+                    });
+
+                    ui.horizontal(|ui| {
+                        if !self.running {
+                            if accent_button(ui, "Run").clicked() {
+                                self.start_run();
+                            }
+                        } else if ui
+                            .add(
+                                egui::Button::new(RichText::new("Stop").color(Color32::WHITE).strong())
+                                    .fill(STATUS_ERROR)
+                                    .rounding(Rounding::same(6.0)),
+                            )
                             .clicked()
                         {
-                            self.slice = s;
-                            self.preview_dirty = true;
-                        }
-                    }
-                });
-                egui::ComboBox::from_label("Ammo")
-                    .selected_text(self.ammo.label())
-                    .show_ui(ui, |ui| {
-                        for a in AmmoPreset::ALL {
-                            ui.selectable_value(&mut self.ammo, a, a.label());
+                            self.stop.store(true, Ordering::Relaxed);
                         }
                     });
-                ui.add(egui::Slider::new(&mut self.barrel_in, 3.0..=20.0).text("Barrel (in)"));
-                if self.ammo == AmmoPreset::Custom {
-                    ui.add(egui::Slider::new(&mut self.custom_p_bar, 5.0..=500.0).text("Peak bar"));
-                    ui.add(egui::Slider::new(&mut self.custom_t, 400.0..=3200.0).text("Gas T (K)"));
-                    ui.add(egui::Slider::new(&mut self.custom_tau_ms, 0.05..=1.5).text("tau (ms)"));
-                    ui.add(egui::Slider::new(&mut self.custom_bore_mm, 4.0..=12.0).text("Bore mm"));
-                }
-                ui.add(egui::Slider::new(&mut self.mic_mm, 40.0..=300.0).text("Mic distance mm"));
-                ui.add(egui::Slider::new(&mut self.mic_deg, 0.0..=90.0).text("Mic angle deg"));
-                ui.separator();
+                    ui.add(
+                        egui::ProgressBar::new(self.progress)
+                            .show_percentage()
+                            .fill(ACCENT),
+                    );
+                    if let Some(t0) = self.started {
+                        let elapsed = t0.elapsed().as_secs_f32();
+                        let eta = if self.progress > 0.02 {
+                            elapsed * (1.0 - self.progress) / self.progress
+                        } else {
+                            f32::NAN
+                        };
+                        let eta_txt = if eta.is_finite() {
+                            format!("ETA {eta:.1}s")
+                        } else {
+                            "ETA --".into()
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "elapsed {elapsed:.1}s    {eta_txt}    {:.1}%",
+                                self.progress * 100.0
+                            ))
+                            .size(11.0)
+                            .color(TEXT_SECONDARY),
+                        );
+                    }
+                });
+            });
+
+        egui::TopBottomPanel::bottom("dash")
+            .exact_height(196.0)
+            .frame(Frame::none().fill(BG_MEDIUM).inner_margin(Margin::same(10.0)))
+            .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if !self.running {
-                        if ui.button("Run").clicked() {
-                            self.start_run();
+                    ui.label(
+                        RichText::new("ACOUSTICS AND BACKPRESSURE")
+                            .size(11.0)
+                            .color(TEXT_SECONDARY)
+                            .strong(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(r) = &self.result_a {
+                            if ghost_button(ui, "CSV").clicked() {
+                                let _ = save_csv(&r.trace, &PathBuf::from("cansim_waveform.csv"));
+                            }
+                            if ghost_button(ui, "GIF").clicked() {
+                                let _ = save_gif_with_trace(
+                                    &r.frames,
+                                    self.cmap,
+                                    &PathBuf::from("cansim_blast.gif"),
+                                    Some(&r.trace),
+                                    r.mic_z as f32,
+                                    r.mic_r as f32,
+                                    "CanSim",
+                                );
+                            }
+                            if ghost_button(ui, "PNG seq").clicked() {
+                                let _ = save_png_sequence(
+                                    &r.frames,
+                                    self.cmap,
+                                    &PathBuf::from("cansim_frames"),
+                                );
+                            }
+                            if ghost_button(ui, "PNG").clicked() {
+                                if let Some(f) = r.frames.get(self.frame_idx) {
+                                    let img = render_scene(f, self.cmap, true, &self.overlay_for("CanSim"));
+                                    let _ = save_png(&img, &PathBuf::from("cansim_cutaway.png"));
+                                }
+                            }
                         }
-                    } else if ui.button("Stop").clicked() {
-                        self.stop.store(true, Ordering::Relaxed);
+                    });
+                });
+                ui.columns(if self.result_b.is_some() { 3 } else { 2 }, |cols| {
+                    if let Some(r) = &self.result_a {
+                        metrics_ui(&mut cols[0], "Can A", &r.metrics);
+                        let play_t = r
+                            .frames
+                            .get(self.frame_idx.min(r.frames.len().saturating_sub(1)))
+                            .map(|f| f.t)
+                            .unwrap_or(0.0);
+                        let op: Vec<f64> = r.trace.p_mic.iter().map(|p| *p - 101_325.0).collect();
+                        waveform_ui(&mut cols[0], &r.trace.t, &op, play_t, ACCENT_LIGHT);
+                    }
+                    if let Some(r) = &self.result_b {
+                        metrics_ui(&mut cols[1], "Can B", &r.metrics);
+                        let play_t = r
+                            .frames
+                            .get(self.frame_idx.min(r.frames.len().saturating_sub(1)))
+                            .map(|f| f.t)
+                            .unwrap_or(0.0);
+                        let op: Vec<f64> = r.trace.p_mic.iter().map(|p| *p - 101_325.0).collect();
+                        waveform_ui(&mut cols[1], &r.trace.t, &op, play_t, ORANGE);
+                        if let Some(d) = &self.delta {
+                            cols[2].label(
+                                RichText::new("COMPARE DELTA  B - A")
+                                    .size(11.0)
+                                    .color(TEXT_MUTED)
+                                    .strong(),
+                            );
+                            delta_badge(&mut cols[2], "Peak SPL", d.peak_spl_db, "dB");
+                            delta_badge(&mut cols[2], "A-SEL", d.a_sel_db, "dB");
+                            delta_badge(&mut cols[2], "Breech impulse", d.breech_impulse_pa_s, "Pa.s");
+                            delta_badge(&mut cols[2], "Exit jet", d.exit_jet_peak_mps, "m/s");
+                        }
+                    } else if self.result_a.is_some() {
+                        cols[1].label(
+                            RichText::new("Load STL B and enable Compare to see delta badges.")
+                                .size(12.0)
+                                .color(TEXT_SECONDARY),
+                        );
                     }
                 });
-                ui.add(egui::ProgressBar::new(self.progress).show_percentage());
-                if let Some(t0) = self.started {
-                    let elapsed = t0.elapsed().as_secs_f32();
-                    let eta = if self.progress > 0.02 {
-                        elapsed * (1.0 - self.progress) / self.progress
-                    } else {
-                        0.0
-                    };
-                    ui.small(format!("elapsed {elapsed:.1}s   ETA {eta:.1}s"));
-                }
-                ui.label(&self.status);
             });
 
-        egui::TopBottomPanel::bottom("dash").exact_height(168.0).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("Acoustics & backpressure");
-                egui::ComboBox::from_label("Colormap")
-                    .selected_text(self.cmap.label())
-                    .show_ui(ui, |ui| {
-                        for c in ColorMap::ALL {
-                            ui.selectable_value(&mut self.cmap, c, c.label());
+        egui::CentralPanel::default()
+            .frame(Frame::none().fill(BG_DARK).inner_margin(Margin::same(10.0)))
+            .show(ctx, |ui| {
+                Frame::none()
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(Margin::same(8.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if accent_button(ui, if self.play { "Pause" } else { "Play" }).clicked() {
+                                self.play = !self.play;
+                                self.last_tick = Instant::now();
+                            }
+                            if ghost_button(ui, "<").clicked() {
+                                self.play = false;
+                                self.frame_idx = self.frame_idx.saturating_sub(1);
+                            }
+                            if ghost_button(ui, ">").clicked() {
+                                self.play = false;
+                                if let Some(r) = &self.result_a {
+                                    self.frame_idx =
+                                        (self.frame_idx + 1).min(r.frames.len().saturating_sub(1));
+                                }
+                            }
+                            ui.checkbox(&mut self.loop_play, "Loop");
+                            ui.add(egui::Slider::new(&mut self.play_speed, 0.25..=4.0).text("Speed"));
+                            egui::ComboBox::from_id_salt("cmap")
+                                .selected_text(self.cmap.label())
+                                .show_ui(ui, |ui| {
+                                    for c in ColorMap::ALL {
+                                        ui.selectable_value(&mut self.cmap, c, c.label());
+                                    }
+                                });
+                            if let Some(r) = &self.result_a {
+                                let max = r.frames.len().saturating_sub(1);
+                                ui.add(egui::Slider::new(&mut self.frame_idx, 0..=max).text("Timeline"));
+                            }
+                        });
+                    });
+                ui.add_space(8.0);
+
+                if self.preview_dirty {
+                    if let Some(can) = &self.can_a {
+                        let mask = preview_can(can, &self.config());
+                        let img = render_mask_preview(&mask, 2);
+                        self.preview_tex = Some(Self::texture_from_rgb(ctx, "preview", &img));
+                    }
+                    self.preview_dirty = false;
+                }
+
+                Frame::none()
+                    .fill(BG_INPUT)
+                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(Margin::same(8.0))
+                    .show(ui, |ui| {
+                        if self.result_a.is_none() && self.live_frame.is_none() {
+                            ui.label(
+                                RichText::new(
+                                    "2D axial cutaway preview. Confirm breech and muzzle, then Run.",
+                                )
+                                .color(TEXT_SECONDARY),
+                            );
+                            if let Some(tex) = &self.preview_tex {
+                                let avail = ui.available_size();
+                                ui.add(
+                                    egui::Image::new(tex)
+                                        .max_size(avail)
+                                        .maintain_aspect_ratio(true),
+                                );
+                            }
+                        } else if let Some(frame) = self.current_frame().cloned() {
+                            let img = render_scene(
+                                &frame,
+                                self.cmap,
+                                true,
+                                &self.overlay_for("Can A"),
+                            );
+                            self.view_tex = Some(Self::texture_from_rgb(ctx, "view", &img));
+                            if let Some(tex) = &self.view_tex {
+                                let avail = ui.available_size();
+                                ui.add(
+                                    egui::Image::new(tex)
+                                        .max_size(avail)
+                                        .maintain_aspect_ratio(true),
+                                );
+                            }
+                            if let Some(rb) = &self.result_b {
+                                if let Some(fb) =
+                                    rb.frames.get(self.frame_idx.min(rb.frames.len().saturating_sub(1)))
+                                {
+                                    let mut ov = self.overlay_for("Can B");
+                                    ov.wave_t = rb.trace.t.clone();
+                                    ov.wave_p = rb.trace.p_mic.clone();
+                                    ov.mic_z = rb.mic_z as f32;
+                                    ov.mic_r = rb.mic_r as f32;
+                                    let img_b = render_scene(fb, self.cmap, true, &ov);
+                                    let tex_b = Self::texture_from_rgb(ctx, "viewb", &img_b);
+                                    let avail = ui.available_size();
+                                    ui.add(
+                                        egui::Image::new(&tex_b)
+                                            .max_size(avail)
+                                            .maintain_aspect_ratio(true),
+                                    );
+                                }
+                            }
                         }
                     });
             });
-            ui.columns(if self.result_b.is_some() { 3 } else { 2 }, |cols| {
-                if let Some(r) = &self.result_a {
-                    metrics_ui(&mut cols[0], "Can A", &r.metrics);
-                    waveform_ui(&mut cols[0], &r.trace.t, &r.trace.p_mic);
-                }
-                if let Some(r) = &self.result_b {
-                    metrics_ui(&mut cols[1], "Can B", &r.metrics);
-                    waveform_ui(&mut cols[1], &r.trace.t, &r.trace.p_mic);
-                    if let Some(d) = &self.delta {
-                        cols[2].label(format!("Δ peak SPL (B−A): {:+.2} dB", d.peak_spl_db));
-                        cols[2].label(format!("Δ A-SEL: {:+.2} dB", d.a_sel_db));
-                        cols[2].label(format!("Δ breech impulse: {:+.3} Pa·s", d.breech_impulse_pa_s));
-                        cols[2].label(format!("Δ exit jet: {:+.1} m/s", d.exit_jet_peak_mps));
-                    }
-                } else if let Some(r) = &self.result_a {
-                    cols[1].label("Export");
-                    if cols[1].button("Export GIF").clicked() {
-                        let _ = save_gif(&r.frames, self.cmap, &PathBuf::from("cansim_blast.gif"));
-                    }
-                    if cols[1].button("Export PNG sequence").clicked() {
-                        let _ = save_png_sequence(&r.frames, self.cmap, &PathBuf::from("cansim_frames"));
-                    }
-                    if cols[1].button("Export CSV waveform").clicked() {
-                        let _ = save_csv(&r.trace, &PathBuf::from("cansim_waveform.csv"));
-                    }
-                    if cols[1].button("Export current PNG").clicked() {
-                        if let Some(f) = r.frames.get(self.frame_idx) {
-                            let img = render_cutaway(f, self.cmap, 3, true);
-                            let _ = save_png(&img, &PathBuf::from("cansim_cutaway.png"));
-                        }
-                    }
-                }
-            });
-        });
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button(if self.play { "Pause" } else { "Play" }).clicked() {
-                    self.play = !self.play;
-                    self.last_tick = Instant::now();
-                }
-                ui.checkbox(&mut self.loop_play, "Loop");
-                ui.add(egui::Slider::new(&mut self.play_speed, 0.25..=4.0).text("Speed"));
-                if let Some(r) = &self.result_a {
-                    let max = r.frames.len().saturating_sub(1);
-                    ui.add(egui::Slider::new(&mut self.frame_idx, 0..=max).text("Timeline"));
-                }
-            });
-
-            if self.preview_dirty {
-                if let Some(can) = &self.can_a {
-                    let mask = preview_can(can, &self.config());
-                    let img = render_mask_preview(&mask, 2);
-                    self.preview_tex = Some(Self::texture_from_rgb(ctx, "preview", &img));
-                }
-                self.preview_dirty = false;
-            }
-
-            if self.result_a.is_none() && self.live_frame.is_none() {
-                ui.label("2D axial cutaway preview — solid wall vs air cavity. Confirm breech / muzzle before Run.");
-                if let Some(tex) = &self.preview_tex {
-                    ui.image((tex.id(), tex.size_vec2()));
-                }
-            } else if let Some(frame) = self.current_frame().cloned() {
-                let img = render_cutaway(&frame, self.cmap, 2, true);
-                self.view_tex = Some(Self::texture_from_rgb(ctx, "view", &img));
-                if let Some(tex) = &self.view_tex {
-                    ui.image((tex.id(), tex.size_vec2()));
-                }
-                if let Some(rb) = &self.result_b {
-                    if let Some(fb) = rb.frames.get(self.frame_idx.min(rb.frames.len().saturating_sub(1)))
-                    {
-                        let img_b = render_cutaway(fb, self.cmap, 2, true);
-                        let tex_b = Self::texture_from_rgb(ctx, "viewb", &img_b);
-                        ui.image((tex_b.id(), tex_b.size_vec2()));
-                    }
-                }
-            }
-        });
     }
 }
 
 fn metrics_ui(ui: &mut egui::Ui, title: &str, m: &Metrics) {
-    ui.strong(title);
-    ui.label(format!(
-        "Peak OP  {:.0} Pa   {:.1} dB SPL",
-        m.peak_overpressure_pa, m.peak_spl_db
-    ));
-    ui.label(format!("A-weighted SEL  {:.1} dB", m.a_sel_db));
-    ui.label(format!("Exit jet peak  {:.0} m/s", m.exit_jet_peak_mps));
-    ui.label(format!(
-        "Breech impulse  {:.3} Pa·s   peak {:.0} Pa",
-        m.breech_impulse_pa_s, m.peak_breech_pa
-    ));
+    ui.label(RichText::new(title).color(TEXT_PRIMARY).strong());
+    ui.label(
+        RichText::new(format!(
+            "Peak OP  {:.0} Pa    {:.1} dB SPL",
+            m.peak_overpressure_pa, m.peak_spl_db
+        ))
+        .size(12.0)
+        .color(TEXT_SECONDARY),
+    );
+    ui.label(
+        RichText::new(format!("A-weighted SEL  {:.1} dB", m.a_sel_db))
+            .size(12.0)
+            .color(TEXT_SECONDARY),
+    );
+    ui.label(
+        RichText::new(format!("Exit jet peak  {:.0} m/s", m.exit_jet_peak_mps))
+            .size(12.0)
+            .color(TEXT_SECONDARY),
+    );
+    ui.label(
+        RichText::new(format!(
+            "Breech impulse  {:.3} Pa.s    peak {:.0} Pa",
+            m.breech_impulse_pa_s, m.peak_breech_pa
+        ))
+        .size(12.0)
+        .color(TEXT_SECONDARY),
+    );
 }
 
-fn waveform_ui(ui: &mut egui::Ui, t: &[f64], p: &[f64]) {
+fn delta_badge(ui: &mut egui::Ui, label: &str, value: f64, unit: &str) {
+    let color = if value.abs() < 0.05 {
+        TEXT_SECONDARY
+    } else if value < 0.0 {
+        STATUS_GOOD
+    } else {
+        ORANGE
+    };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(12.0).color(TEXT_SECONDARY));
+        status_pill(ui, &format!("{value:+.2} {unit}"), color);
+    });
+}
+
+fn waveform_ui(ui: &mut egui::Ui, t: &[f64], p: &[f64], play_t: f64, color: Color32) {
     if t.len() < 2 {
         return;
     }
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 62.0), egui::Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 2.0, egui::Color32::from_rgb(16, 18, 24));
+    painter.rect_filled(rect, 4.0, BG_INPUT);
+    painter.rect_stroke(rect, 4.0, Stroke::new(1.0_f32, BORDER));
     let t0 = t[0];
     let t1 = *t.last().unwrap();
     let mut pmin = f64::INFINITY;
@@ -576,6 +915,14 @@ fn waveform_ui(ui: &mut egui::Ui, t: &[f64], p: &[f64]) {
     if (pmax - pmin).abs() < 1.0 {
         pmax = pmin + 1.0;
     }
+    // Light grid, matching the trend-plot look.
+    for i in 1..4 {
+        let y = rect.top() + rect.height() * (i as f32) / 4.0;
+        painter.line_segment(
+            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0x44, 0x44, 0x44, 90)),
+        );
+    }
     let mut pts = Vec::with_capacity(t.len());
     for i in 0..t.len() {
         let x = rect.left() + ((t[i] - t0) / (t1 - t0).max(1e-12)) as f32 * rect.width();
@@ -583,19 +930,33 @@ fn waveform_ui(ui: &mut egui::Ui, t: &[f64], p: &[f64]) {
         let y = rect.bottom() - yn * rect.height();
         pts.push(egui::pos2(x, y));
     }
-    painter.add(egui::Shape::line(pts, egui::Stroke::new(1.4_f32, egui::Color32::from_rgb(90, 200, 255))));
+    painter.add(egui::Shape::line(pts, Stroke::new(1.6_f32, color)));
+    let xn = ((play_t - t0) / (t1 - t0).max(1e-12)).clamp(0.0, 1.0) as f32;
+    let x = rect.left() + xn * rect.width();
+    painter.line_segment(
+        [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+        Stroke::new(1.2_f32, ORANGE),
+    );
 }
 
 pub fn run_gui() -> eframe::Result<()> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1380.0, 900.0])
+            .with_inner_size([1440.0, 920.0])
             .with_title("CanSim"),
         ..Default::default()
     };
     eframe::run_native(
         "CanSim",
         opts,
-        Box::new(|_cc| Ok(Box::new(CanSimApp::default()))),
+        Box::new(|cc| {
+            apply_theme(&cc.egui_ctx);
+            Ok(Box::new(CanSimApp::default()))
+        }),
     )
+}
+
+#[allow(dead_code)]
+fn _accent_dark() {
+    let _ = ACCENT_DARK;
 }

@@ -63,20 +63,21 @@ pub struct BlastDrive {
     pub bore_diameter_m: f64,
     pub gamma: f64,
     pub barrel_in: f64,
+    pub jet_speed_mps: f64,
 }
 
 impl BlastDrive {
     pub fn from_preset(preset: AmmoPreset, barrel_in: f64) -> Self {
         let barrel_in = barrel_in.clamp(3.0, 20.0);
-        let (p_bar, t, tau_ms, bore_mm, l_ref, gamma) = match preset {
-            AmmoPreset::Lr22Quiet => (28.0, 1450.0, 0.38, 5.70, 16.0, 1.28),
-            AmmoPreset::Lr22Standard => (48.0, 1850.0, 0.30, 5.70, 16.0, 1.27),
-            AmmoPreset::Lr22HighVel => (58.0, 2050.0, 0.26, 5.70, 16.0, 1.26),
-            AmmoPreset::Mm9Sub147 => (95.0, 2200.0, 0.42, 9.02, 4.5, 1.26),
-            AmmoPreset::Mm9Super115 => (145.0, 2550.0, 0.34, 9.02, 4.5, 1.25),
-            AmmoPreset::Blk300Sub => (85.0, 2150.0, 0.48, 7.82, 9.0, 1.26),
-            AmmoPreset::Nato556 => (360.0, 2850.0, 0.22, 5.70, 16.0, 1.25),
-            AmmoPreset::Custom => (48.0, 1850.0, 0.30, 5.70, 16.0, 1.27),
+        let (p_bar, t, tau_ms, bore_mm, l_ref, gamma, jet) = match preset {
+            AmmoPreset::Lr22Quiet => (42.0, 1300.0, 1.60, 5.60, 16.0, 1.28, 320.0),
+            AmmoPreset::Lr22Standard => (72.0, 1550.0, 1.35, 5.60, 16.0, 1.27, 420.0),
+            AmmoPreset::Lr22HighVel => (95.0, 1680.0, 1.15, 5.60, 16.0, 1.26, 480.0),
+            AmmoPreset::Mm9Sub147 => (210.0, 1600.0, 1.40, 9.00, 4.5, 1.26, 340.0),
+            AmmoPreset::Mm9Super115 => (280.0, 1750.0, 1.10, 9.00, 4.5, 1.25, 460.0),
+            AmmoPreset::Blk300Sub => (160.0, 1650.0, 1.50, 7.82, 9.0, 1.26, 360.0),
+            AmmoPreset::Nato556 => (340.0, 1800.0, 0.90, 5.70, 16.0, 1.25, 520.0),
+            AmmoPreset::Custom => (72.0, 1550.0, 1.35, 5.60, 16.0, 1.27, 420.0),
         };
         // Shorter barrel: higher uncorking pressure, shorter/steeper blowdown.
         let scale_p = (l_ref / barrel_in).powf(0.72);
@@ -89,6 +90,7 @@ impl BlastDrive {
             bore_diameter_m: bore_mm * 1.0e-3,
             gamma,
             barrel_in,
+            jet_speed_mps: jet * (l_ref / barrel_in).powf(0.25),
         }
     }
 
@@ -114,7 +116,7 @@ impl BlastDrive {
     }
 
     pub fn t_end(&self, path_m: f64) -> f64 {
-        let travel = path_m / 380.0;
-        (6.5 * self.tau_s + travel).clamp(0.0012, 0.006)
+        let travel = path_m / 450.0;
+        (2.15 * self.tau_s + travel).clamp(0.0025, 0.0035)
     }
 }

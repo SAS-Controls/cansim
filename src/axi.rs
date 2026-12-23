@@ -85,20 +85,51 @@ impl AxiSolver {
 
     pub fn cfl_dt(&self) -> f64 {
         let f = &self.field;
-        let mut max_s: f64 = 1e-9;
-        for iz in 0..f.nz {
-            for ir in 0..f.nr {
-                let id = f.idx(iz, ir);
-                if f.solid[id] {
-                    continue;
+        let gamma = self.gamma;
+        let max_s = f
+            .w
+            .par_iter()
+            .zip(f.solid.par_iter())
+            .map(|(w, solid)| {
+                if *solid {
+                    1e-9
+                } else {
+                    let c = sound_speed(w.rho, w.p, gamma);
+                    ((w.u.abs() + c) / f.dz).max((w.v.abs() + c) / f.dr)
                 }
-                let w = f.w[id];
-                let c = sound_speed(w.rho, w.p, self.gamma);
-                max_s = max_s.max((w.u.abs() + c) / f.dz);
-                max_s = max_s.max((w.v.abs() + c) / f.dr);
+            })
+            .reduce(|| 1e-9, f64::max);
+        CFL / max_s
+    }
+
+    /// Fill the stub-barrel bore with the uncorking jet so the first frames
+    /// already contain a pressurized slug rather than ambient air.
+    pub fn prime_inlet(&mut self) {
+        let bore = self.drive.bore_radius();
+        let p = self.drive.pressure_at(0.0);
+        let t = self.drive.temperature_at(0.0);
+        let rho = p / (crate::gas::R_AIR * t);
+        let u = self.drive.jet_speed_mps;
+        let f = &mut self.field;
+        for iz in 0..f.nz {
+            let z = f.z0 + (iz as f64 + 0.5) * f.dz;
+            if z > self.breech_z + 0.001 {
+                continue;
+            }
+            for ir in 0..f.nr {
+                let r = (ir as f64 + 0.5) * f.dr;
+                let id = f.idx(iz, ir);
+                if !f.solid[id] && r <= bore + 0.55 * f.dr {
+                    f.w[id] = Prim {
+                        rho,
+                        u,
+                        v: 0.0,
+                        w: 0.0,
+                        p,
+                    };
+                }
             }
         }
-        CFL / max_s
     }
 
     pub fn step(&mut self, dt: f64) -> Result<(), String> {
@@ -142,10 +173,10 @@ fn prim_to_cons(w: &[Prim], gamma: f64) -> Vec<Cons> {
 }
 
 fn apply_update(field: &mut Field2D, u0: &[Cons], l: &[Cons], dt: f64, gamma: f64) {
-    for i in 0..field.w.len() {
+    field.w.par_iter_mut().enumerate().for_each(|(i, w)| {
         if field.solid[i] {
-            field.w[i] = Prim::ambient();
-            continue;
+            *w = Prim::ambient();
+            return;
         }
         let u = Cons {
             rho: u0[i].rho + dt * l[i].rho,
@@ -154,16 +185,16 @@ fn apply_update(field: &mut Field2D, u0: &[Cons], l: &[Cons], dt: f64, gamma: f6
             rhow: 0.0,
             e: u0[i].e + dt * l[i].e,
         };
-        field.w[i] = stabilize_si(u.to_prim(gamma), gamma);
-        field.w[i].w = 0.0;
-    }
+        *w = stabilize_si(u.to_prim(gamma), gamma);
+        w.w = 0.0;
+    });
 }
 
 fn heun_update(field: &mut Field2D, u0: &[Cons], l0: &[Cons], l1: &[Cons], dt: f64, gamma: f64) {
-    for i in 0..field.w.len() {
+    field.w.par_iter_mut().enumerate().for_each(|(i, w)| {
         if field.solid[i] {
-            field.w[i] = Prim::ambient();
-            continue;
+            *w = Prim::ambient();
+            return;
         }
         let u = Cons {
             rho: 0.5 * (u0[i].rho + (u0[i].rho + dt * l0[i].rho) + dt * l1[i].rho),
@@ -172,9 +203,9 @@ fn heun_update(field: &mut Field2D, u0: &[Cons], l0: &[Cons], l1: &[Cons], dt: f
             rhow: 0.0,
             e: 0.5 * (u0[i].e + (u0[i].e + dt * l0[i].e) + dt * l1[i].e),
         };
-        field.w[i] = stabilize_si(u.to_prim(gamma), gamma);
-        field.w[i].w = 0.0;
-    }
+        *w = stabilize_si(u.to_prim(gamma), gamma);
+        w.w = 0.0;
+    });
 }
 
 fn residual(field: &Field2D, drive: &BlastDrive, t: f64, gamma: f64) -> Vec<Cons> {
@@ -200,16 +231,30 @@ fn residual(field: &Field2D, drive: &BlastDrive, t: f64, gamma: f64) -> Vec<Cons
 
     fill_ghosts(&mut g, &gs, gz, gr, dr, drive, t, gamma);
 
-    // MUSCL slopes on interior+ghost.
+    // MUSCL slopes on interior+ghost. MC is compressive enough to keep
+    // baffle shear layers and muzzle shocks sharp.
     let mut sz = vec![Prim::default(); gz * gr];
     let mut sr = vec![Prim::default(); gz * gr];
-    for iz in 1..gz - 1 {
-        for ir in 1..gr - 1 {
-            let c = g[gidx(iz, ir)];
-            sz[gidx(iz, ir)] = slope(g[gidx(iz - 1, ir)], c, g[gidx(iz + 1, ir)], Limiter::Minmod);
-            sr[gidx(iz, ir)] = slope(g[gidx(iz, ir - 1)], c, g[gidx(iz, ir + 1)], Limiter::Minmod);
-        }
-    }
+    sz.par_chunks_mut(gr)
+        .zip(sr.par_chunks_mut(gr))
+        .enumerate()
+        .for_each(|(iz, (sz_row, sr_row))| {
+            if iz == 0 || iz + 1 >= gz {
+                return;
+            }
+            for ir in 1..gr - 1 {
+                let c = g[gidx(iz, ir)];
+                if gs[gidx(iz, ir)] {
+                    continue;
+                }
+                let wm_z = wall_sample(&g, &gs, gidx, iz - 1, ir, c, 0);
+                let wp_z = wall_sample(&g, &gs, gidx, iz + 1, ir, c, 0);
+                let wm_r = wall_sample(&g, &gs, gidx, iz, ir - 1, c, 1);
+                let wp_r = wall_sample(&g, &gs, gidx, iz, ir + 1, c, 1);
+                sz_row[ir] = slope(wm_z, c, wp_z, Limiter::Mc);
+                sr_row[ir] = slope(wm_r, c, wp_r, Limiter::Mc);
+            }
+        });
 
     // Z-fluxes at faces iz+1/2, for ir interior.
     let mut fz = vec![Cons::default(); (nz + 1) * nr];
@@ -315,6 +360,22 @@ fn residual(field: &Field2D, drive: &BlastDrive, t: f64, gamma: f64) -> Vec<Cons
     l
 }
 
+fn wall_sample(
+    g: &[Prim],
+    gs: &[bool],
+    gidx: impl Fn(usize, usize) -> usize,
+    iz: usize,
+    ir: usize,
+    fluid: Prim,
+    dir: usize,
+) -> Prim {
+    if gs[gidx(iz, ir)] {
+        reflect_wall(fluid, dir)
+    } else {
+        g[gidx(iz, ir)]
+    }
+}
+
 fn fill_ghosts(
     g: &mut [Prim],
     gs: &[bool],
@@ -329,9 +390,14 @@ fn fill_ghosts(
     let p_in = drive.pressure_at(t);
     let t_in = drive.temperature_at(t);
     let rho_in = p_in / (crate::gas::R_AIR * t_in);
+    let decay = if t < 0.0 {
+        0.0
+    } else {
+        (-t / drive.tau_s.max(1e-6)).exp()
+    };
     let inlet = Prim {
         rho: rho_in,
-        u: 0.0,
+        u: drive.jet_speed_mps * decay,
         v: 0.0,
         w: 0.0,
         p: p_in,

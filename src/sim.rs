@@ -65,13 +65,13 @@ impl Default for SimConfig {
     fn default() -> Self {
         Self {
             mode: SimMode::Axisymmetric,
-            quality: Quality::Fast,
-            slice: SliceMode::AzimuthalAverage,
+            quality: Quality::Standard,
+            slice: SliceMode::OpenClip,
             ammo: AmmoPreset::Lr22Standard,
             barrel_in: 16.0,
             custom: None,
-            mic_distance_m: 0.150,
-            mic_angle_deg: 90.0,
+            mic_distance_m: 0.055,
+            mic_angle_deg: 28.0,
             orient: OrientOptions::default(),
             t_end_override: None,
             max_steps: None,
@@ -101,6 +101,8 @@ pub struct SimResult {
     pub t_end: f64,
     pub wall_s: f64,
     pub notes: String,
+    pub mic_z: f64,
+    pub mic_r: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -130,9 +132,9 @@ pub fn preview_can(can: &LoadedCan, cfg: &SimConfig) -> crate::mesh::Mask2D {
 
 fn dx_for(cfg: &SimConfig, can: &LoadedCan, r_max: f32, z_span: f32) -> f32 {
     match (cfg.mode, cfg.quality) {
-        (SimMode::Axisymmetric, Quality::Fast) => 0.00085,
-        (SimMode::Axisymmetric, Quality::Standard) => 0.00062,
-        (SimMode::Axisymmetric, Quality::High) => 0.00048,
+        (SimMode::Axisymmetric, Quality::Fast) => 0.00050,
+        (SimMode::Axisymmetric, Quality::Standard) => 0.00035,
+        (SimMode::Axisymmetric, Quality::High) => 0.00025,
         (SimMode::Full3D, q) => {
             let budget = match q {
                 Quality::Fast => 140_000.0,
@@ -168,11 +170,17 @@ pub fn run_simulation(
     let breech_z = can.bbox.min[2] as f64;
     let (mic_z, mic_r) = mic_zr(cfg, muzzle_z);
     let stub = 0.018f32;
-    let exterior = ((mic_z as f32 - can.bbox.max[2]) + 0.030).max(0.055);
+    let exterior = ((mic_z as f32 - can.bbox.max[2]) + 0.035).max(0.070);
     let r_can = can.od * 0.5 + 0.008;
+    let r_vis = match (cfg.mode, cfg.quality) {
+        (SimMode::Axisymmetric, Quality::Fast) => 0.055,
+        (SimMode::Axisymmetric, Quality::Standard) => 0.077,
+        (SimMode::Axisymmetric, Quality::High) => 0.090,
+        (SimMode::Full3D, _) => can.od * 0.5 + 0.028,
+    };
     let r_max = match cfg.mode {
-        SimMode::Axisymmetric => r_can.max(mic_r as f32 + 0.018),
-        SimMode::Full3D => (can.od * 0.5 + 0.028).min(mic_r as f32 + 0.012).max(can.od * 0.5 + 0.016),
+        SimMode::Axisymmetric => r_vis.max(mic_r as f32 + 0.012),
+        SimMode::Full3D => r_vis.min(mic_r as f32 + 0.012).max(can.od * 0.5 + 0.016),
     };
     // Voxelize only the can neighbourhood; 2D exterior air is padded afterwards.
     let r_vox = match cfg.mode {
@@ -185,12 +193,12 @@ pub fn run_simulation(
     let grid = voxelize(&can, &domain, dx, drive.bore_radius() as f32);
     let path_m = (can.length + stub + exterior) as f64;
     let t_end = cfg.t_end_override.unwrap_or_else(|| drive.t_end(path_m));
-    let snap_every_t = t_end / 40.0;
+    let snap_every_t = t_end / 100.0;
 
     let mut frames = Vec::new();
     let mut trace = Trace::default();
     let mut steps = 0usize;
-    let mut last_snap = -1.0;
+    let mut last_snap = 0.0f64;
 
     match cfg.mode {
         SimMode::Axisymmetric => {
@@ -199,6 +207,19 @@ pub fn run_simulation(
             mask = crate::mesh::extend_mask_radius(&mask, nr_need);
             let mic_r = mic_r.min((mask.nr as f64 - 1.5) * mask.dr as f64);
             let mut solver = AxiSolver::new(&mask, drive.clone(), muzzle_z, breech_z, mic_z, mic_r);
+            solver.prime_inlet();
+            {
+                let frame = CutawayFrame::from_axi(&solver.field, solver.gamma, solver.t);
+                on_progress(Progress {
+                    t: solver.t,
+                    t_end,
+                    step: 0,
+                    frame: Some(frame.clone()),
+                    mic_p: solver.mic_pressure(),
+                    breech_p: solver.breech_pressure(),
+                });
+                frames.push(frame);
+            }
             while solver.t < t_end {
                 if stop.load(Ordering::Relaxed) {
                     break;
@@ -214,7 +235,7 @@ pub fn run_simulation(
                 }
                 solver.step(dt)?;
                 steps += 1;
-                if steps > 120_000 {
+                if steps > 250_000 {
                     return Err("axisymmetric step limit exceeded".into());
                 }
                 if steps % 4 == 0 {
@@ -254,6 +275,18 @@ pub fn run_simulation(
             let mic_z = mic_z.min(domain.z1 as f64 - 1.5 * dx as f64);
             let mic = [mic_r, 0.0, mic_z];
             let mut solver = Euler3D::new(&grid, drive.clone(), muzzle_z, breech_z, mic);
+            {
+                let frame = CutawayFrame::from_3d_slice(&solver.field, solver.gamma, solver.t);
+                on_progress(Progress {
+                    t: solver.t,
+                    t_end,
+                    step: 0,
+                    frame: Some(frame.clone()),
+                    mic_p: solver.mic_pressure(),
+                    breech_p: solver.breech_pressure(),
+                });
+                frames.push(frame);
+            }
             while solver.t < t_end {
                 if stop.load(Ordering::Relaxed) {
                     break;
@@ -269,7 +302,7 @@ pub fn run_simulation(
                 }
                 solver.step(dt)?;
                 steps += 1;
-                if steps > 120_000 {
+                if steps > 250_000 {
                     return Err("axisymmetric step limit exceeded".into());
                 }
                 if steps % 2 == 0 {
@@ -327,6 +360,8 @@ pub fn run_simulation(
             steps,
             t_end * 1000.0
         ),
+        mic_z,
+        mic_r,
     })
 }
 

@@ -13,11 +13,14 @@ The solver is a gas-only compressible Euler blast model (no moving bullet): a ti
 - **Flip Breech ↔ Muzzle** and **Rotate Axis (X/Y/Z)** overrides
 - Instant 2D axial cutaway preview before Run
 - Immersed-boundary voxel rasterizer that tolerates slightly messy STLs
-- **2D axisymmetric** mode (default, seconds) with cylindrical geometric terms
+- **2D axisymmetric** mode (default) with cylindrical geometric terms, MUSCL-HLLC, and RK2
+- Grid: Fast ~0.50 mm, Standard ~0.35 mm, High ~0.25 mm
+- Open-clip cutaway so baffle chambers and lattice ports stay connected to the bore
 - **Full 3D** mode for clips, helixes, and lattices
 - Ammo presets: `.22 LR` Quiet / SV / HV, `9mm` 147 / 115, `.300 BLK` subsonic, `5.56 NATO`, Custom
-- Barrel length slider (3–20 in) scales uncorking pressure and blowdown time
-- Live cutaway playback, pressure / Schlieren / velocity / Mach / temperature colormaps
+- Barrel length slider (3–20 in) scales uncorking pressure, jet speed, and blowdown time
+- Live cutaway playback with OpenFOAM Pro composite, Turbo velocity/Mach, Inferno log-overpressure, Magma temperature, Coolwarm Δp, and numerical Schlieren
+- CAD overlays: gunmetal walls, scale bar, timestamp, colorbar, virtual-mic marker, and a synced mic waveform
 - Virtual-mic waveform, peak overpressure (Pa and dB SPL), A-weighted SEL estimate, exit-jet speed, breech backpressure impulse
 - Compare mode: Slot A vs Slot B with Δ dB
 - Export GIF, PNG sequence, and CSV waveform
@@ -65,4 +68,4 @@ Both files are stored threads-up (`Z = 180` breech, `Z = 0` muzzle). CanSim flip
 
 ## Physics notes
 
-This is an engineering blast model for ranking cans, not a certified metrology tool. Peak pressures are uncorking estimates scaled by barrel length. The virtual microphone sits in the exterior domain (default 150 mm at 90°). Quietness vs backpressure is the tradeoff to watch: a lower mic peak with a higher breech impulse is the usual suppressor compromise.
+This is an engineering blast model for ranking cans, not a certified metrology tool. Peak pressures are uncorking estimates scaled by barrel length. The virtual microphone sits in the exterior domain (default 55 mm at 28°). Quietness vs backpressure is the tradeoff to watch: a lower mic peak with a higher breech impulse is the usual suppressor compromise.
