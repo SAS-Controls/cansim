@@ -744,6 +744,43 @@ fn fluid_sample(frame: &CutawayFrame, z: f32, r: f32, nr: usize) -> Option<(usiz
     None
 }
 
+/// Coarse fluid frame sampled from the CAD wall mask.
+///
+/// Idle cutaway previews use this instead of re-voxelizing the STL. The crisp
+/// wall overlay still draws the true suppressor edges.
+pub fn frame_from_wall(wall: &crate::walls::WallOverlay) -> CutawayFrame {
+    let step = 4usize;
+    let nz = wall.nz.div_ceil(step).max(8);
+    let nr = wall.nr.div_ceil(step).max(8);
+    let dz = wall.dz * step as f32;
+    let dr = wall.dr * step as f32;
+    let n = nz * nr;
+    let mut solid = vec![false; n];
+    for iz in 0..nz {
+        for ir in 0..nr {
+            let z = wall.z0 + (iz as f32 + 0.5) * dz;
+            let r = (ir as f32 + 0.5) * dr;
+            solid[iz * nr + ir] = wall.sample(z, r);
+        }
+    }
+    CutawayFrame {
+        nz,
+        nr,
+        z0: wall.z0,
+        dz,
+        dr,
+        solid,
+        rho: vec![1.225; n],
+        p: vec![101_325.0; n],
+        u: vec![0.0; n],
+        v: vec![0.0; n],
+        speed: vec![0.0; n],
+        mach: vec![0.0; n],
+        temp: vec![288.0; n],
+        t: 0.0,
+    }
+}
+
 pub fn frame_from_mask(mask: &crate::mesh::Mask2D) -> CutawayFrame {
     let n = mask.nz * mask.nr;
     CutawayFrame {
@@ -1355,6 +1392,27 @@ mod tests {
         let triple = render_scene(&frame, ColorMap::ThreePanel, true, &overlay);
         assert!(triple.height() > single.height() * 2);
         assert_eq!(ColorMap::ThreePanel.label(), "3-Panel (Press / Vel / Schlieren)");
+    }
+
+    #[test]
+    fn wall_preview_frame_keeps_bore_open() {
+        let wall = crate::walls::WallOverlay {
+            z0: 0.0,
+            dz: 0.00008,
+            dr: 0.00008,
+            nz: 32,
+            nr: 16,
+            solid: {
+                let mut solid = vec![false; 32 * 16];
+                for iz in 0..32 {
+                    solid[iz * 16 + 12] = true;
+                }
+                solid
+            },
+        };
+        let frame = frame_from_wall(&wall);
+        assert!(frame.nz >= 8 && frame.nr >= 8);
+        assert!(!frame.solid[frame.idx(0, 0)], "bore stays open in the preview frame");
     }
 }
 

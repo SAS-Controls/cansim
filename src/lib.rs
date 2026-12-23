@@ -6,6 +6,7 @@ pub mod cli;
 pub mod euler3d;
 pub mod export;
 pub mod gas;
+pub mod idle;
 pub mod mesh;
 pub mod metrics;
 pub mod sim;

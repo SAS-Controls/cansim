@@ -4,11 +4,17 @@ use cansim::ammo::{AmmoPreset, BlastDrive};
 use cansim::export::{save_compare_gif, save_csv, save_gif_with_trace, save_png};
 use cansim::mesh::{LoadedCan, OrientOptions, SliceMode};
 use cansim::metrics::{CompareDelta, Metrics};
+use cansim::idle::{
+    should_request_repaint, view_cache_needs_rebuild, view_cache_stamp, PreviewCacheKey,
+    RepaintActivity,
+};
 use cansim::sim::{
     load_can, preview_can, run_compare, run_simulation, Progress, Quality, SimConfig, SimMode,
     SimResult,
 };
-use cansim::viz::{frame_from_mask, render_mask_preview, render_scene, ColorMap, CutawayFrame, SceneOverlay};
+use cansim::viz::{
+    frame_from_wall, render_mask_preview, render_scene, ColorMap, CutawayFrame, SceneOverlay,
+};
 use cansim::walls::{build_wall_overlay, WallOverlay};
 use eframe::egui::{
     self, Color32, ColorImage, FontFamily, FontId, Frame, Margin, RichText, Rounding, Stroke,
@@ -49,11 +55,19 @@ enum ExportMsg {
     Done(Result<PathBuf, String>),
 }
 
-enum WallMsg {
+struct PreviewSlot {
+    can: LoadedCan,
+    wall: Option<Arc<WallOverlay>>,
+    image: image::RgbImage,
+}
+
+enum PreviewMsg {
     Ready {
-        sig: String,
-        a: Option<Arc<WallOverlay>>,
-        b: Option<Arc<WallOverlay>>,
+        gen: u64,
+        key_a: Option<PreviewCacheKey>,
+        key_b: Option<PreviewCacheKey>,
+        a: Option<Result<PreviewSlot, String>>,
+        b: Option<Result<PreviewSlot, String>>,
     },
 }
 
@@ -93,13 +107,15 @@ pub struct CanSimApp {
     frame_idx: usize,
     last_tick: Instant,
     preview_tex: Option<TextureHandle>,
+    preview_b_tex: Option<TextureHandle>,
     view_tex: Option<TextureHandle>,
     view_b_tex: Option<TextureHandle>,
-    preview_dirty: bool,
     wall_a: Option<Arc<WallOverlay>>,
     wall_b: Option<Arc<WallOverlay>>,
-    wall_sig: String,
-    wall_rx: Option<Receiver<WallMsg>>,
+    preview_key_a: Option<PreviewCacheKey>,
+    preview_key_b: Option<PreviewCacheKey>,
+    preview_rx: Option<Receiver<PreviewMsg>>,
+    preview_gen: u64,
     export_rx: Option<Receiver<ExportMsg>>,
     exporting: bool,
     export_done: usize,
@@ -107,6 +123,7 @@ pub struct CanSimApp {
     saved_path: Option<String>,
     view_stamp: String,
     view_b_stamp: String,
+    theme_ready: bool,
 }
 
 impl Default for CanSimApp {
@@ -147,13 +164,15 @@ impl Default for CanSimApp {
             frame_idx: 0,
             last_tick: Instant::now(),
             preview_tex: None,
+            preview_b_tex: None,
             view_tex: None,
             view_b_tex: None,
-            preview_dirty: true,
             wall_a: None,
             wall_b: None,
-            wall_sig: String::new(),
-            wall_rx: None,
+            preview_key_a: None,
+            preview_key_b: None,
+            preview_rx: None,
+            preview_gen: 0,
             export_rx: None,
             exporting: false,
             export_done: 0,
@@ -161,6 +180,7 @@ impl Default for CanSimApp {
             saved_path: None,
             view_stamp: String::new(),
             view_b_stamp: String::new(),
+            theme_ready: false,
         }
     }
 }
@@ -198,68 +218,169 @@ impl CanSimApp {
         cfg
     }
 
-    fn wall_signature(&self) -> String {
-        format!(
-            "{:?}|{:?}|{:.5}|{}|{:?}|{}|{}",
-            self.path_a,
-            self.path_b,
-            self.config().drive().bore_radius(),
-            self.slice.label(),
-            self.axis_override,
+    fn slot_key(&self, path: &Option<PathBuf>) -> Option<PreviewCacheKey> {
+        let path = path.as_ref()?;
+        Some(PreviewCacheKey::new(
+            path.display().to_string(),
             self.flip,
-            self.mode.label(),
-        )
+            self.axis_override,
+            self.slice.label(),
+            self.config().drive().bore_radius() as f32,
+            self.mode == SimMode::Axisymmetric,
+        ))
     }
 
-    fn refresh_walls(&mut self) {
-        let sig = self.wall_signature();
-        if sig == self.wall_sig && (self.wall_a.is_some() || self.can_a.is_none()) {
-            return;
-        }
-        if self.wall_rx.is_some() && sig == self.wall_sig {
-            return;
-        }
-        self.wall_sig = sig.clone();
-        self.wall_a = None;
-        self.wall_b = None;
-        self.preview_dirty = true;
-        self.view_stamp.clear();
-        self.view_b_stamp.clear();
-        if self.mode != SimMode::Axisymmetric {
-            self.wall_rx = None;
-            return;
-        }
-        let Some(can_a) = self.can_a.clone() else {
-            self.wall_rx = None;
-            return;
+    fn preview_job_running(&self) -> bool {
+        self.preview_rx.is_some()
+    }
+
+    fn preview_needs_rebuild(&self) -> bool {
+        let key_a = self.slot_key(&self.path_a);
+        let key_b = if self.compare {
+            self.slot_key(&self.path_b)
+        } else {
+            None
         };
-        let can_b = if self.compare { self.can_b.clone() } else { None };
+        let need_a = match &key_a {
+            Some(key) => PreviewCacheKey::needs_rebuild(self.preview_key_a.as_ref(), key),
+            None => false,
+        };
+        let need_b = match &key_b {
+            Some(key) => PreviewCacheKey::needs_rebuild(self.preview_key_b.as_ref(), key),
+            None => false,
+        };
+        need_a || need_b
+    }
+
+    fn refresh_preview(&mut self) {
+        if self.preview_rx.is_some() {
+            return;
+        }
+        let key_a = self.slot_key(&self.path_a);
+        let key_b = if self.compare {
+            self.slot_key(&self.path_b)
+        } else {
+            None
+        };
+        let need_a = match &key_a {
+            Some(key) => PreviewCacheKey::needs_rebuild(self.preview_key_a.as_ref(), key),
+            None => false,
+        };
+        let need_b = match &key_b {
+            Some(key) => PreviewCacheKey::needs_rebuild(self.preview_key_b.as_ref(), key),
+            None => false,
+        };
+        if !need_a && !need_b {
+            if key_a.is_none() {
+                self.can_a = None;
+                self.wall_a = None;
+                self.preview_tex = None;
+                self.preview_key_a = None;
+            }
+            if key_b.is_none() {
+                self.can_b = None;
+                self.wall_b = None;
+                self.preview_b_tex = None;
+                self.preview_key_b = None;
+            }
+            return;
+        }
+
+        let path_a = if need_a { self.path_a.clone() } else { None };
+        let path_b = if need_b { self.path_b.clone() } else { None };
+        let orient = self.orient();
         let slice = self.slice;
         let bore = self.config().drive().bore_radius() as f32;
+        let axisymmetric = self.mode == SimMode::Axisymmetric;
+        let cfg = self.config();
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        let gen = self.preview_gen;
+        self.status = "Building cutaway preview...".into();
         let (tx, rx) = mpsc::channel();
-        self.wall_rx = Some(rx);
+        self.preview_rx = Some(rx);
         thread::spawn(move || {
-            let a = Some(Arc::new(build_wall_overlay(&can_a, slice, bore)));
-            let b = can_b.map(|c| Arc::new(build_wall_overlay(&c, slice, bore)));
-            let _ = tx.send(WallMsg::Ready { sig, a, b });
+            let a = path_a.map(|p| build_preview_slot(&p, &orient, slice, bore, axisymmetric, &cfg));
+            let b = path_b.map(|p| build_preview_slot(&p, &orient, slice, bore, axisymmetric, &cfg));
+            let _ = tx.send(PreviewMsg::Ready {
+                gen,
+                key_a,
+                key_b,
+                a,
+                b,
+            });
         });
     }
 
-    fn poll_walls(&mut self) {
-        let Some(rx) = &self.wall_rx else { return };
-        if let Ok(WallMsg::Ready { sig, a, b }) = rx.try_recv() {
-            if sig == self.wall_sig {
-                self.wall_a = a;
-                self.wall_b = b;
-                self.preview_dirty = true;
-                self.view_stamp.clear();
-                self.view_b_stamp.clear();
+    fn poll_preview(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.preview_rx else { return };
+        let Ok(PreviewMsg::Ready {
+            gen,
+            key_a,
+            key_b,
+            a,
+            b,
+        }) = rx.try_recv()
+        else {
+            return;
+        };
+        self.preview_rx = None;
+        if gen != self.preview_gen {
+            // A newer load superseded this job. Rebuild from the current paths.
+            self.preview_key_a = None;
+            self.preview_key_b = None;
+            return;
+        }
+        if let Some(result) = a {
+            match result {
+                Ok(slot) => {
+                    self.status = format!(
+                        "Loaded {}   {:.0} mm OAL   {:.1} mm OD   breech at inlet",
+                        slot.can.name,
+                        slot.can.length * 1000.0,
+                        slot.can.od * 1000.0
+                    );
+                    self.preview_tex = Some(Self::texture_from_rgb(ctx, "preview", &slot.image));
+                    self.wall_a = slot.wall;
+                    self.can_a = Some(slot.can);
+                    self.preview_key_a = key_a;
+                    self.view_stamp.clear();
+                }
+                Err(e) => {
+                    self.status = e;
+                    self.preview_key_a = key_a;
+                }
             }
-            self.wall_rx = None;
+        }
+        if let Some(result) = b {
+            match result {
+                Ok(slot) => {
+                    self.preview_b_tex = Some(Self::texture_from_rgb(ctx, "previewb", &slot.image));
+                    self.wall_b = slot.wall;
+                    self.can_b = Some(slot.can);
+                    self.preview_key_b = key_b;
+                    self.view_b_stamp.clear();
+                    if self.can_a.is_some() {
+                        self.status = format!(
+                            "Compare ready   A {}   B {}",
+                            self.can_a.as_ref().map(|c| c.name.as_str()).unwrap_or("A"),
+                            self.can_b.as_ref().map(|c| c.name.as_str()).unwrap_or("B")
+                        );
+                    }
+                }
+                Err(e) => {
+                    self.status = e;
+                    self.preview_key_b = key_b;
+                }
+            }
+        } else if key_b.is_none() {
+            self.can_b = None;
+            self.wall_b = None;
+            self.preview_b_tex = None;
+            self.preview_key_b = None;
         }
     }
 
-    fn poll_export(&mut self, ctx: &egui::Context) {
+    fn poll_export(&mut self) {
         let Some(rx) = &self.export_rx else { return };
         let mut finished = false;
         while let Ok(msg) = rx.try_recv() {
@@ -283,8 +404,6 @@ impl CanSimApp {
         if finished {
             self.exporting = false;
             self.export_rx = None;
-        } else if self.exporting {
-            ctx.request_repaint();
         }
     }
 
@@ -474,26 +593,12 @@ impl CanSimApp {
         }
     }
 
-    fn reload_cans(&mut self) {
-        let opt = self.orient();
-        if let Some(p) = &self.path_a {
-            match load_can(p, &opt) {
-                Ok(c) => {
-                    self.status = format!(
-                        "Loaded {}   {:.0} mm OAL   {:.1} mm OD   breech at inlet",
-                        c.name,
-                        c.length * 1000.0,
-                        c.od * 1000.0
-                    );
-                    self.can_a = Some(c);
-                }
-                Err(e) => self.status = e,
-            }
-        }
-        if let Some(p) = &self.path_b {
-            self.can_b = load_can(p, &opt).ok();
-        }
-        self.preview_dirty = true;
+    fn invalidate_preview(&mut self) {
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        self.preview_key_a = None;
+        self.preview_key_b = None;
+        self.view_stamp.clear();
+        self.view_b_stamp.clear();
     }
 
     fn browse(&mut self, slot_b: bool) {
@@ -503,10 +608,15 @@ impl CanSimApp {
         {
             if slot_b {
                 self.path_b = Some(path);
+                self.preview_key_b = None;
             } else {
                 self.path_a = Some(path);
+                self.preview_key_a = None;
             }
-            self.reload_cans();
+            // Drop any in-flight preview so the newly chosen STL is the one that lands.
+            self.preview_gen = self.preview_gen.wrapping_add(1);
+            self.view_stamp.clear();
+            self.view_b_stamp.clear();
         }
     }
 
@@ -553,7 +663,7 @@ impl CanSimApp {
         });
     }
 
-    fn poll_worker(&mut self, ctx: &egui::Context) {
+    fn poll_worker(&mut self) {
         let Some(rx) = &self.rx else { return };
         let mut done = false;
         while let Ok(msg) = rx.try_recv() {
@@ -607,9 +717,6 @@ impl CanSimApp {
             self.rx = None;
             self.progress = 1.0;
         }
-        if self.running {
-            ctx.request_repaint();
-        }
     }
 
     fn current_frame(&self) -> Option<&CutawayFrame> {
@@ -662,6 +769,38 @@ impl CanSimApp {
             pixels.push(egui::Color32::from_rgb(p[0], p[1], p[2]));
         }
         ctx.load_texture(name, ColorImage { size, pixels }, TextureOptions::NEAREST)
+    }
+}
+
+fn build_preview_slot(
+    path: &std::path::Path,
+    orient: &OrientOptions,
+    slice: SliceMode,
+    bore: f32,
+    axisymmetric: bool,
+    cfg: &SimConfig,
+) -> Result<PreviewSlot, String> {
+    let can = load_can(path, orient)?;
+    if axisymmetric {
+        let wall = Arc::new(build_wall_overlay(&can, slice, bore));
+        let frame = frame_from_wall(&wall);
+        let mut overlay = SceneOverlay::default();
+        overlay.title = format!("{}   Cutaway preview", can.name);
+        overlay.wall = Some(wall.clone());
+        let image = render_scene(&frame, ColorMap::OpenFoamPro, true, &overlay);
+        Ok(PreviewSlot {
+            can,
+            wall: Some(wall),
+            image,
+        })
+    } else {
+        let mask = preview_can(&can, cfg);
+        let image = render_mask_preview(&mask, 2);
+        Ok(PreviewSlot {
+            can,
+            wall: None,
+            image,
+        })
     }
 }
 
@@ -782,14 +921,14 @@ fn status_pill(ui: &mut egui::Ui, text: &str, color: Color32) {
 
 impl eframe::App for CanSimApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        apply_theme(ctx);
-        self.poll_worker(ctx);
-        self.poll_walls();
-        self.poll_export(ctx);
-        self.refresh_walls();
-        if self.wall_rx.is_some() {
-            ctx.request_repaint();
+        if !self.theme_ready {
+            apply_theme(ctx);
+            self.theme_ready = true;
         }
+        self.poll_worker();
+        self.poll_preview(ctx);
+        self.poll_export();
+        self.refresh_preview();
 
         ctx.input(|i| {
             if let Some(f) = i.raw.dropped_files.first() {
@@ -812,7 +951,7 @@ impl eframe::App for CanSimApp {
             }
         });
         if ctx.input(|i| !i.raw.dropped_files.is_empty()) {
-            self.reload_cans();
+            self.invalidate_preview();
         }
 
         if self.play {
@@ -831,7 +970,6 @@ impl eframe::App for CanSimApp {
                         }
                         self.last_tick = Instant::now();
                     }
-                    ctx.request_repaint();
                 }
             }
         }
@@ -898,13 +1036,13 @@ impl eframe::App for CanSimApp {
                         }
                         if ghost_button(ui, "Flip Breech / Muzzle").clicked() {
                             self.flip = !self.flip;
-                            self.reload_cans();
+                            self.invalidate_preview();
                         }
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Axis").color(TEXT_SECONDARY).size(11.0));
                             if ui.selectable_label(self.axis_override.is_none(), "Auto").clicked() {
                                 self.axis_override = None;
-                                self.reload_cans();
+                                self.invalidate_preview();
                             }
                             for (i, name) in [(0, "X"), (1, "Y"), (2, "Z")] {
                                 if ui
@@ -912,7 +1050,7 @@ impl eframe::App for CanSimApp {
                                     .clicked()
                                 {
                                     self.axis_override = Some(i);
-                                    self.reload_cans();
+                                    self.invalidate_preview();
                                 }
                             }
                         });
@@ -958,8 +1096,7 @@ impl eframe::App for CanSimApp {
                             ] {
                                 if ui.selectable_label(self.slice == s, s.label()).clicked() {
                                     self.slice = s;
-                                    self.preview_dirty = true;
-                                    self.wall_sig.clear();
+                                    self.invalidate_preview();
                                 }
                             }
                         });
@@ -1154,30 +1291,6 @@ impl eframe::App for CanSimApp {
                     });
                 ui.add_space(8.0);
 
-                if self.preview_dirty {
-                    if let Some(can) = &self.can_a {
-                        if self.mode == SimMode::Axisymmetric && self.wall_a.is_none() {
-                            // Wait for the STL wall mask so the preview does not flash stair-stepped cells.
-                            self.preview_tex = None;
-                        } else {
-                            let mask = preview_can(can, &self.config());
-                            let img = if let Some(wall) = &self.wall_a {
-                                let frame = frame_from_mask(&mask);
-                                let mut overlay = SceneOverlay::default();
-                                overlay.title = "Cutaway preview".into();
-                                overlay.wall = Some(wall.clone());
-                                render_scene(&frame, ColorMap::OpenFoamPro, true, &overlay)
-                            } else {
-                                render_mask_preview(&mask, 2)
-                            };
-                            self.preview_tex = Some(Self::texture_from_rgb(ctx, "preview", &img));
-                            self.preview_dirty = false;
-                        }
-                    } else {
-                        self.preview_dirty = false;
-                    }
-                }
-
                 Frame::none()
                     .fill(BG_INPUT)
                     .stroke(Stroke::new(1.0_f32, BORDER))
@@ -1191,7 +1304,7 @@ impl eframe::App for CanSimApp {
                                 )
                                 .color(TEXT_SECONDARY),
                             );
-                            if self.wall_rx.is_some() && self.wall_a.is_none() {
+                            if self.preview_job_running() {
                                 ui.label(
                                     RichText::new("Building CAD wall overlay...")
                                         .color(TEXT_SECONDARY),
@@ -1200,78 +1313,120 @@ impl eframe::App for CanSimApp {
                             if let Some(tex) = &self.preview_tex {
                                 show_fitted_image(ui, tex);
                             }
-                        } else if let Some(frame) = self.current_frame().cloned() {
-                            let stamp = format!(
-                                "{}|{}|{:.6}|{}|{}",
+                            if self.compare {
+                                if let Some(tex) = &self.preview_b_tex {
+                                    show_fitted_image(ui, tex);
+                                }
+                            }
+                        } else if self.current_frame().is_some() {
+                            let frame_t = self.current_frame().map(|f| f.t).unwrap_or(0.0);
+                            let wall_ready = self
+                                .result_a
+                                .as_ref()
+                                .and_then(|r| r.wall.as_ref())
+                                .is_some()
+                                || self.wall_a.is_some();
+                            let stamp = view_cache_stamp(
                                 self.frame_idx,
                                 self.cmap.label(),
-                                frame.t,
-                                self.wall_a.is_some(),
-                                self.result_a.as_ref().and_then(|r| r.wall.as_ref()).is_some()
+                                frame_t,
+                                self.result_b.is_some(),
+                                wall_ready,
                             );
-                            if self.view_stamp != stamp || self.view_tex.is_none() {
-                                let img = render_scene(
-                                    &frame,
-                                    self.cmap,
-                                    true,
-                                    &self.overlay_for("Can A"),
-                                );
-                                self.view_tex = Some(Self::texture_from_rgb(ctx, "view", &img));
-                                self.view_stamp = stamp;
-                            }
-                            if self.cmap == ColorMap::ThreePanel {
-                                if let Some(rb) = &self.result_b {
-                                    if let Some(fb) = rb.frames.get(
-                                        self.frame_idx.min(rb.frames.len().saturating_sub(1)),
-                                    ) {
-                                        let stamp_b = format!(
-                                            "ab|{}|{}|{:.6}|{}",
-                                            self.frame_idx,
-                                            self.cmap.label(),
-                                            fb.t,
-                                            rb.wall.is_some()
-                                        );
-                                        if self.view_stamp != stamp_b || self.view_tex.is_none() {
-                                            let img_a = render_scene(
+                            if view_cache_needs_rebuild(
+                                &self.view_stamp,
+                                &stamp,
+                                self.view_tex.is_none(),
+                            ) {
+                                if let Some(frame) = self.current_frame().cloned() {
+                                    if self.cmap == ColorMap::ThreePanel {
+                                        if let Some(rb) = &self.result_b {
+                                            if let Some(fb) = rb.frames.get(
+                                                self.frame_idx
+                                                    .min(rb.frames.len().saturating_sub(1)),
+                                            ) {
+                                                let img_a = render_scene(
+                                                    &frame,
+                                                    self.cmap,
+                                                    true,
+                                                    &self.overlay_for("Can A"),
+                                                );
+                                                let mut ov = self.overlay_for("Can B");
+                                                ov.wave_t = rb.trace.t.clone();
+                                                ov.wave_p = rb.trace.p_mic.clone();
+                                                ov.mic_z = rb.mic_z as f32;
+                                                ov.mic_r = rb.mic_r as f32;
+                                                let img_b =
+                                                    render_scene(fb, self.cmap, true, &ov);
+                                                let both =
+                                                    cansim::viz::stack_horizontal(&img_a, &img_b);
+                                                self.view_tex = Some(Self::texture_from_rgb(
+                                                    ctx, "view", &both,
+                                                ));
+                                            } else {
+                                                let img = render_scene(
+                                                    &frame,
+                                                    self.cmap,
+                                                    true,
+                                                    &self.overlay_for("Can A"),
+                                                );
+                                                self.view_tex = Some(Self::texture_from_rgb(
+                                                    ctx, "view", &img,
+                                                ));
+                                            }
+                                        } else {
+                                            let img = render_scene(
                                                 &frame,
                                                 self.cmap,
                                                 true,
-                                                &self.overlay_for("Can A"),
+                                                &self.overlay_for(
+                                                    if self.result_b.is_some() {
+                                                        "Can A"
+                                                    } else {
+                                                        "CanSim"
+                                                    },
+                                                ),
                                             );
-                                            let mut ov = self.overlay_for("Can B");
-                                            ov.wave_t = rb.trace.t.clone();
-                                            ov.wave_p = rb.trace.p_mic.clone();
-                                            ov.mic_z = rb.mic_z as f32;
-                                            ov.mic_r = rb.mic_r as f32;
-                                            let img_b = render_scene(fb, self.cmap, true, &ov);
-                                            let both = cansim::viz::stack_horizontal(&img_a, &img_b);
-                                            self.view_tex = Some(Self::texture_from_rgb(
-                                                ctx, "view", &both,
-                                            ));
-                                            self.view_stamp = stamp_b;
+                                            self.view_tex =
+                                                Some(Self::texture_from_rgb(ctx, "view", &img));
                                         }
+                                    } else {
+                                        let img = render_scene(
+                                            &frame,
+                                            self.cmap,
+                                            true,
+                                            &self.overlay_for(if self.result_b.is_some() {
+                                                "Can A"
+                                            } else {
+                                                "CanSim"
+                                            }),
+                                        );
+                                        self.view_tex =
+                                            Some(Self::texture_from_rgb(ctx, "view", &img));
                                     }
+                                    self.view_stamp = stamp;
                                 }
-                                if let Some(tex) = &self.view_tex {
-                                    show_fitted_image(ui, tex);
-                                }
-                            } else {
-                                if let Some(tex) = &self.view_tex {
-                                    show_fitted_image(ui, tex);
-                                }
+                            }
+                            if let Some(tex) = &self.view_tex {
+                                show_fitted_image(ui, tex);
+                            }
+                            if self.cmap != ColorMap::ThreePanel {
                                 if let Some(rb) = &self.result_b {
                                     if let Some(fb) = rb.frames.get(
                                         self.frame_idx.min(rb.frames.len().saturating_sub(1)),
                                     ) {
-                                        let stamp_b = format!(
-                                            "b|{}|{}|{:.6}|{}",
+                                        let stamp_b = view_cache_stamp(
                                             self.frame_idx,
                                             self.cmap.label(),
                                             fb.t,
-                                            rb.wall.is_some()
+                                            true,
+                                            rb.wall.is_some() || self.wall_b.is_some(),
                                         );
-                                        if self.view_b_stamp != stamp_b || self.view_b_tex.is_none()
-                                        {
+                                        if view_cache_needs_rebuild(
+                                            &self.view_b_stamp,
+                                            &stamp_b,
+                                            self.view_b_tex.is_none(),
+                                        ) {
                                             let mut ov = self.overlay_for("Can B");
                                             ov.wave_t = rb.trace.t.clone();
                                             ov.wave_p = rb.trace.p_mic.clone();
@@ -1292,6 +1447,26 @@ impl eframe::App for CanSimApp {
                         }
                     });
             });
+
+        // Path, slice, flip, and compare can change after the first refresh.
+        // Start the background job in this same frame so a file dialog does not
+        // leave the preview stale until the next mouse move.
+        self.refresh_preview();
+
+        let activity = RepaintActivity {
+            simulation_running: self.running,
+            playback_running: self.play && self.has_frames(),
+            gif_export_running: self.exporting,
+            background_preview_running: self.preview_job_running(),
+        };
+        if should_request_repaint(activity) {
+            ctx.request_repaint();
+        } else if self.preview_needs_rebuild() {
+            // A file dialog can return without another input event. Wake again so
+            // the background preview starts and the idle cache can settle.
+            ctx.request_repaint();
+            ctx.request_repaint_after(std::time::Duration::from_millis(40));
+        }
     }
 }
 
