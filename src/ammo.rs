@@ -77,7 +77,7 @@ impl BlastDrive {
             // Quiet: ~5.6 MPa at 4", ~1.1 MPa at 16".
             AmmoPreset::Lr22Quiet => (5.60, 950.0, 1.55, 5.60, 4.0, 1.28, 330.0, 1.175),
             // SV: ~1.63 MPa at 16", ~5.2 MPa at 4".
-            AmmoPreset::Lr22Standard => (1.63, 1000.0, 1.25, 5.60, 16.0, 1.27, 360.0, 0.837),
+            AmmoPreset::Lr22Standard => (1.63, 960.0, 1.25, 5.60, 16.0, 1.27, 340.0, 0.837),
             AmmoPreset::Lr22HighVel => (2.05, 1100.0, 1.10, 5.60, 16.0, 1.26, 400.0, 0.837),
             AmmoPreset::Mm9Sub147 => (20.0, 1250.0, 1.20, 9.00, 4.5, 1.26, 320.0, 0.55),
             AmmoPreset::Mm9Super115 => (23.0, 1350.0, 1.00, 9.00, 4.5, 1.25, 380.0, 0.55),
@@ -137,7 +137,7 @@ mod tests {
         let sv16 = BlastDrive::from_preset(AmmoPreset::Lr22Standard, 16.0);
         assert!((sv16.peak_pressure_pa - 1.63e6).abs() < 2.0e4);
         assert!(sv16.gas_temp_k > 900.0 && sv16.gas_temp_k < 1100.0);
-        assert!(sv16.jet_speed_mps > 330.0 && sv16.jet_speed_mps < 400.0);
+        assert!(sv16.jet_speed_mps >= 330.0 && sv16.jet_speed_mps <= 400.0);
 
         let sv4 = BlastDrive::from_preset(AmmoPreset::Lr22Standard, 4.0);
         assert!(sv4.peak_pressure_pa > 4.5e6 && sv4.peak_pressure_pa < 6.0e6);

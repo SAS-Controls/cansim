@@ -99,7 +99,7 @@ impl Default for CanSimApp {
             ammo: AmmoPreset::Lr22Standard,
             barrel_in: 16.0,
             custom_p_bar: 16.3,
-            custom_t: 1000.0,
+            custom_t: 960.0,
             custom_tau_ms: 1.25,
             custom_bore_mm: 5.60,
             mic_mm: 35.0,
@@ -154,7 +154,7 @@ impl CanSimApp {
                 bore_diameter_m: self.custom_bore_mm as f64 * 1.0e-3,
                 gamma: 1.27,
                 barrel_in: self.barrel_in as f64,
-                jet_speed_mps: 380.0,
+                jet_speed_mps: 340.0,
             });
         }
         cfg

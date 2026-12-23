@@ -66,7 +66,7 @@ fn print_help() {
          \n\
          GUI:  CanSim\n\
          CLI:  CanSim --headless --stl can.stl [--mode 2d|3d] [--quality fast|standard|high]\n\
-                      [--ammo 22lr-sv] [--barrel 16] [--mic-dist 35] [--mic-angle 90] [--out outdir]\n\
+                      [--ammo 22lr-sv] [--barrel 16] [--mic-dist 35] [--mic-angle 90] [--t-end 3.2] [--out outdir]\n\
                CanSim --e2e --out /opt/cursor/artifacts\n\
                CanSim --self-test"
     );
@@ -141,6 +141,10 @@ fn headless(args: &[String]) -> Result<(), String> {
     if let Some(a) = arg_val(args, "--mic-angle") {
         let deg: f64 = a.parse().map_err(|_| "bad --mic-angle")?;
         cfg.mic_angle_deg = deg.clamp(0.0, 90.0);
+    }
+    if let Some(te) = arg_val(args, "--t-end") {
+        let ms: f64 = te.parse().map_err(|_| "bad --t-end")?;
+        cfg.t_end_override = Some((ms / 1000.0).clamp(0.0002, 0.006));
     }
     if let Some(s) = arg_val(args, "--slice") {
         cfg.slice = match s {

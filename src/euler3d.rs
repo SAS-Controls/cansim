@@ -100,6 +100,7 @@ impl Euler3D {
         apply3(&mut f1, &u0, &l0, dt, self.gamma);
         let l1 = residual3(&f1, &self.drive, self.t + dt, self.gamma);
         heun3(&mut self.field, &u0, &l0, &l1, dt, self.gamma);
+        baffle_drag3(&mut self.field, self.breech_z, self.muzzle_z, self.gamma, dt);
         damp_exterior3(&mut self.field, self.muzzle_z, self.gamma);
         apply_sponge3(&mut self.field, dt);
         self.t += dt;
@@ -403,6 +404,38 @@ fn fill_ghosts3(
     }
 }
 
+fn baffle_drag3(field: &mut Field3D, breech_z: f64, muzzle_z: f64, gamma: f64, dt: f64) {
+    for k in 0..field.nz {
+        let z = field.origin[2] + (k as f64 + 0.5) * field.dx;
+        if z < breech_z - 0.001 || z > muzzle_z + 0.008 {
+            continue;
+        }
+        for j in 0..field.ny {
+            let y = field.origin[1] + (j as f64 + 0.5) * field.dx;
+            for i in 0..field.nx {
+                let id = field.idx(i, j, k);
+                if field.solid[id] || field.w[id].p < 500.0 {
+                    continue;
+                }
+                let x = field.origin[0] + (i as f64 + 0.5) * field.dx;
+                let r = (x * x + y * y).sqrt();
+                if r > 0.0165 {
+                    continue;
+                }
+                let exit_boost = if z > muzzle_z - 0.028 { 2.35 } else { 1.0 };
+                let damp = (-exit_boost * 3200.0 * dt).exp();
+                let w = &mut field.w[id];
+                let ke0 = 0.5 * w.rho * (w.u * w.u + w.v * w.v + w.w * w.w);
+                w.u *= damp;
+                w.v *= damp;
+                w.w *= damp;
+                let ke1 = 0.5 * w.rho * (w.u * w.u + w.v * w.v + w.w * w.w);
+                w.p += (gamma - 1.0) * (ke0 - ke1);
+            }
+        }
+    }
+}
+
 fn damp_exterior3(field: &mut Field3D, muzzle_z: f64, gamma: f64) {
     let nx = field.nx;
     let ny = field.ny;
@@ -451,7 +484,7 @@ fn damp_exterior3(field: &mut Field3D, muzzle_z: f64, gamma: f64) {
                 if n < 2.0 {
                     continue;
                 }
-                let a = 0.035;
+                let a = 0.020;
                 let mut out = w;
                 out.p = w.p + a * (acc_p / n - w.p);
                 out.rho = w.rho + a * (acc_rho / n - w.rho);

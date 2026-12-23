@@ -140,6 +140,7 @@ impl AxiSolver {
         let l1 = residual(&f1, &self.drive, self.t + dt, self.gamma);
         heun_update(&mut self.field, &u0, &l0, &l1, dt, self.gamma);
         regularize_axis(&mut self.field);
+        baffle_drag(&mut self.field, self.breech_z, self.muzzle_z, self.gamma, dt);
         damp_exterior_noise(&mut self.field, self.muzzle_z, self.gamma);
         apply_sponge(&mut self.field, dt);
         self.t += dt;
@@ -464,6 +465,55 @@ fn fill_ghosts(
     }
 }
 
+fn baffle_drag(field: &mut Field2D, breech_z: f64, muzzle_z: f64, gamma: f64, dt: f64) {
+    // Axisymmetric Euler has no turbulent baffle losses, so the bore core
+    // otherwise accelerates well past a real suppressed muzzle jet.
+    // A short-time momentum sink inside the can stands in for those losses.
+    let nz = field.nz;
+    let nr = field.nr;
+    for iz in 0..nz {
+        let z = field.z0 + (iz as f64 + 0.5) * field.dz;
+        if z < breech_z - 0.001 || z > muzzle_z + 0.008 {
+            continue;
+        }
+        for ir in 0..nr {
+            let id = field.idx(iz, ir);
+            if field.solid[id] || field.w[id].p < 500.0 {
+                continue;
+            }
+            let r = (ir as f64 + 0.5) * field.dr;
+            if r > 0.0165 {
+                continue;
+            }
+            let mut near_wall = false;
+            for dir in 0..4 {
+                let (jz, jr) = match dir {
+                    0 => (iz.saturating_sub(1), ir),
+                    1 => ((iz + 1).min(nz - 1), ir),
+                    2 => (iz, ir.saturating_sub(1)),
+                    _ => (iz, (ir + 1).min(nr - 1)),
+                };
+                if field.solid[field.idx(jz, jr)] {
+                    near_wall = true;
+                    break;
+                }
+            }
+            // Core still sees chamber recirculation losses, just weaker than the wall shear.
+            // Last stretch and the muzzle exit see the strongest unresolved losses.
+            let exit_boost = if z > muzzle_z - 0.028 { 2.35 } else { 1.0 };
+            let rate = exit_boost * if near_wall { 4550.0 } else { 3200.0 };
+            let damp = (-rate * dt).exp();
+            let w = &mut field.w[id];
+            let ke0 = 0.5 * w.rho * (w.u * w.u + w.v * w.v);
+            w.u *= damp;
+            w.v *= damp;
+            let ke1 = 0.5 * w.rho * (w.u * w.u + w.v * w.v);
+            // Put the dissipated kinetic energy back into internal energy.
+            w.p += (gamma - 1.0) * (ke0 - ke1);
+        }
+    }
+}
+
 fn regularize_axis(field: &mut Field2D) {
     if field.nr < 2 {
         return;
@@ -524,7 +574,7 @@ fn damp_exterior_noise(field: &mut Field2D, muzzle_z: f64, gamma: f64) {
             }
             // Mild Laplacian viscosity, only in low-Mach exterior air, so the
             // blast front stays sharp while checkerboard noise dies out.
-            let a = 0.045;
+            let a = 0.020;
             let mut out = w;
             out.p = w.p + a * (acc_p / n - w.p);
             out.rho = w.rho + a * (acc_rho / n - w.rho);
