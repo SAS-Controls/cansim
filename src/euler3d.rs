@@ -1,0 +1,466 @@
+//! Full 3D Cartesian immersed-boundary compressible Euler solver.
+
+use crate::ammo::BlastDrive;
+use crate::gas::{sound_speed, stabilize_si, Cons, Prim, P_AMB, RHO_AMB};
+use crate::mesh::Grid3;
+use crate::solver::{add_half, hllc_flux, reflect_wall, slope, Limiter, CFL};
+use rayon::prelude::*;
+
+#[derive(Clone, Debug)]
+pub struct Field3D {
+    pub nx: usize,
+    pub ny: usize,
+    pub nz: usize,
+    pub dx: f64,
+    pub origin: [f64; 3],
+    pub solid: Vec<bool>,
+    pub w: Vec<Prim>,
+}
+
+impl Field3D {
+    #[inline]
+    pub fn idx(&self, i: usize, j: usize, k: usize) -> usize {
+        (k * self.ny + j) * self.nx + i
+    }
+
+    pub fn from_grid(grid: &Grid3) -> Self {
+        let n = grid.nx * grid.ny * grid.nz;
+        Self {
+            nx: grid.nx,
+            ny: grid.ny,
+            nz: grid.nz,
+            dx: grid.dx as f64,
+            origin: [
+                grid.origin[0] as f64,
+                grid.origin[1] as f64,
+                grid.origin[2] as f64,
+            ],
+            solid: grid.solid.clone(),
+            w: vec![Prim::ambient(); n],
+        }
+    }
+
+    pub fn sample(&self, x: f64, y: f64, z: f64) -> Prim {
+        let i = (((x - self.origin[0]) / self.dx).floor() as isize).clamp(0, self.nx as isize - 1) as usize;
+        let j = (((y - self.origin[1]) / self.dx).floor() as isize).clamp(0, self.ny as isize - 1) as usize;
+        let k = (((z - self.origin[2]) / self.dx).floor() as isize).clamp(0, self.nz as isize - 1) as usize;
+        self.w[self.idx(i, j, k)]
+    }
+
+    pub fn any_bad(&self) -> bool {
+        self.w.iter().zip(self.solid.iter()).any(|(w, s)| {
+            !*s && (!w.rho.is_finite() || !w.p.is_finite() || w.rho <= 0.0 || w.p <= 0.0)
+        })
+    }
+}
+
+pub struct Euler3D {
+    pub field: Field3D,
+    pub gamma: f64,
+    pub drive: BlastDrive,
+    pub t: f64,
+    pub muzzle_z: f64,
+    pub breech_z: f64,
+    pub mic: [f64; 3],
+}
+
+impl Euler3D {
+    pub fn new(grid: &Grid3, drive: BlastDrive, muzzle_z: f64, breech_z: f64, mic: [f64; 3]) -> Self {
+        Self {
+            gamma: drive.gamma,
+            field: Field3D::from_grid(grid),
+            drive,
+            t: 0.0,
+            muzzle_z,
+            breech_z,
+            mic,
+        }
+    }
+
+    pub fn cfl_dt(&self) -> f64 {
+        let f = &self.field;
+        let dx = f.dx;
+        let mut max_s: f64 = 1e-9;
+        for (w, solid) in f.w.iter().zip(f.solid.iter()) {
+            if *solid {
+                continue;
+            }
+            let c = sound_speed(w.rho, w.p, self.gamma);
+            max_s = max_s.max((w.u.abs() + c) / dx);
+            max_s = max_s.max((w.v.abs() + c) / dx);
+            max_s = max_s.max((w.w.abs() + c) / dx);
+        }
+        CFL / max_s
+    }
+
+    pub fn step(&mut self, dt: f64) -> Result<(), String> {
+        let u0: Vec<Cons> = self.field.w.iter().map(|p| p.to_cons(self.gamma)).collect();
+        let l0 = residual3(&self.field, &self.drive, self.t, self.gamma);
+        let mut f1 = self.field.clone();
+        apply3(&mut f1, &u0, &l0, dt, self.gamma);
+        let l1 = residual3(&f1, &self.drive, self.t + dt, self.gamma);
+        heun3(&mut self.field, &u0, &l0, &l1, dt, self.gamma);
+        self.t += dt;
+        if self.field.any_bad() {
+            return Err("3D solver produced a non-physical state".into());
+        }
+        Ok(())
+    }
+
+    pub fn mic_pressure(&self) -> f64 {
+        self.field.sample(self.mic[0], self.mic[1], self.mic[2]).p
+    }
+
+    pub fn breech_pressure(&self) -> f64 {
+        self.field.sample(0.0, 0.0, self.breech_z + 0.002).p
+    }
+
+    pub fn muzzle_speed(&self) -> f64 {
+        let mut m: f64 = 0.0;
+        let r = 0.006;
+        for a in 0..8 {
+            let th = a as f64 * std::f64::consts::TAU / 8.0;
+            let w = self.field.sample(r * th.cos(), r * th.sin(), self.muzzle_z);
+            m = m.max(w.speed());
+        }
+        m.max(self.field.sample(0.0, 0.0, self.muzzle_z).speed())
+    }
+
+    /// Cutaway slice at y≈0, returning (nz, nx) pressure/etc via caller.
+    pub fn slice_dims(&self) -> (usize, usize) {
+        (self.field.nz, self.field.nx)
+    }
+}
+
+fn apply3(field: &mut Field3D, u0: &[Cons], l: &[Cons], dt: f64, gamma: f64) {
+    field.w.par_iter_mut().enumerate().for_each(|(i, w)| {
+        if field.solid[i] {
+            *w = Prim::ambient();
+            return;
+        }
+        let u = Cons {
+            rho: u0[i].rho + dt * l[i].rho,
+            rhou: u0[i].rhou + dt * l[i].rhou,
+            rhov: u0[i].rhov + dt * l[i].rhov,
+            rhow: u0[i].rhow + dt * l[i].rhow,
+            e: u0[i].e + dt * l[i].e,
+        };
+        *w = stabilize_si(u.to_prim(gamma), gamma);
+    });
+}
+
+fn heun3(field: &mut Field3D, u0: &[Cons], l0: &[Cons], l1: &[Cons], dt: f64, gamma: f64) {
+    field.w.par_iter_mut().enumerate().for_each(|(i, w)| {
+        if field.solid[i] {
+            *w = Prim::ambient();
+            return;
+        }
+        let u = Cons {
+            rho: 0.5 * (u0[i].rho + u0[i].rho + dt * l0[i].rho + dt * l1[i].rho),
+            rhou: 0.5 * (u0[i].rhou + u0[i].rhou + dt * l0[i].rhou + dt * l1[i].rhou),
+            rhov: 0.5 * (u0[i].rhov + u0[i].rhov + dt * l0[i].rhov + dt * l1[i].rhov),
+            rhow: 0.5 * (u0[i].rhow + u0[i].rhow + dt * l0[i].rhow + dt * l1[i].rhow),
+            e: 0.5 * (u0[i].e + u0[i].e + dt * l0[i].e + dt * l1[i].e),
+        };
+        *w = stabilize_si(u.to_prim(gamma), gamma);
+    });
+}
+
+fn residual3(field: &Field3D, drive: &BlastDrive, t: f64, gamma: f64) -> Vec<Cons> {
+    let nx = field.nx;
+    let ny = field.ny;
+    let nz = field.nz;
+    let dx = field.dx;
+    let n = nx * ny * nz;
+    let gx = nx + 4;
+    let gy = ny + 4;
+    let gz = nz + 4;
+    let gidx = |i: usize, j: usize, k: usize| (k * gy + j) * gx + i;
+
+    let mut g = vec![Prim::ambient(); gx * gy * gz];
+    let mut gs = vec![false; gx * gy * gz];
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let id = field.idx(i, j, k);
+                g[gidx(i + 2, j + 2, k + 2)] = field.w[id];
+                gs[gidx(i + 2, j + 2, k + 2)] = field.solid[id];
+            }
+        }
+    }
+    fill_ghosts3(&mut g, &gs, gx, gy, gz, drive, t, dx, field.origin);
+
+    let mut sx = vec![Prim::default(); g.len()];
+    let mut sy = vec![Prim::default(); g.len()];
+    let mut sz = vec![Prim::default(); g.len()];
+    // Slopes — serial is fine; residual fluxes dominate cost.
+    for k in 1..gz - 1 {
+        for j in 1..gy - 1 {
+            for i in 1..gx - 1 {
+                let c = g[gidx(i, j, k)];
+                sx[gidx(i, j, k)] = slope(g[gidx(i - 1, j, k)], c, g[gidx(i + 1, j, k)], Limiter::Minmod);
+                sy[gidx(i, j, k)] = slope(g[gidx(i, j - 1, k)], c, g[gidx(i, j + 1, k)], Limiter::Minmod);
+                sz[gidx(i, j, k)] = slope(g[gidx(i, j, k - 1)], c, g[gidx(i, j, k + 1)], Limiter::Minmod);
+            }
+        }
+    }
+
+    let mut l = vec![Cons::default(); n];
+    l.par_chunks_mut(nx).enumerate().for_each(|(jk, row)| {
+        let j = jk % ny;
+        let k = jk / ny;
+        for i in 0..nx {
+            let id = field.idx(i, j, k);
+            if field.solid[id] {
+                continue;
+            }
+            let ii = i + 2;
+            let jj = j + 2;
+            let kk = k + 2;
+            let fx_l = face_flux(&g, &gs, &sx, gidx, ii, jj, kk, ii + 1, jj, kk, 0, gamma);
+            let fx_r = face_flux(&g, &gs, &sx, gidx, ii + 1, jj, kk, ii, jj, kk, 0, gamma);
+            // Wait, face flux helper below uses left/right cells directly.
+            let _ = (fx_l, fx_r);
+            let fl = flux_between(&g, &gs, &sx, &sy, &sz, gidx, ii, jj, kk, ii - 1, jj, kk, 0, gamma);
+            let fr = flux_between(&g, &gs, &sx, &sy, &sz, gidx, ii, jj, kk, ii + 1, jj, kk, 0, gamma);
+            let fd = flux_between(&g, &gs, &sx, &sy, &sz, gidx, ii, jj, kk, ii, jj - 1, kk, 1, gamma);
+            let fu = flux_between(&g, &gs, &sx, &sy, &sz, gidx, ii, jj, kk, ii, jj + 1, kk, 1, gamma);
+            let fb = flux_between(&g, &gs, &sx, &sy, &sz, gidx, ii, jj, kk, ii, jj, kk - 1, 2, gamma);
+            let ft = flux_between(&g, &gs, &sx, &sy, &sz, gidx, ii, jj, kk, ii, jj, kk + 1, 2, gamma);
+            let inv = 1.0 / dx;
+            row[i] = Cons {
+                rho: -(fr.rho - fl.rho) * inv - (fu.rho - fd.rho) * inv - (ft.rho - fb.rho) * inv,
+                rhou: -(fr.rhou - fl.rhou) * inv - (fu.rhou - fd.rhou) * inv - (ft.rhou - fb.rhou) * inv,
+                rhov: -(fr.rhov - fl.rhov) * inv - (fu.rhov - fd.rhov) * inv - (ft.rhov - fb.rhov) * inv,
+                rhow: -(fr.rhow - fl.rhow) * inv - (fu.rhow - fd.rhow) * inv - (ft.rhow - fb.rhow) * inv,
+                e: -(fr.e - fl.e) * inv - (fu.e - fd.e) * inv - (ft.e - fb.e) * inv,
+            };
+        }
+    });
+    l
+}
+
+fn flux_between(
+    g: &[Prim],
+    gs: &[bool],
+    sx: &[Prim],
+    sy: &[Prim],
+    sz: &[Prim],
+    gidx: impl Fn(usize, usize, usize) -> usize,
+    i: usize,
+    j: usize,
+    k: usize,
+    ni: usize,
+    nj: usize,
+    nk: usize,
+    dir: usize,
+    gamma: f64,
+) -> Cons {
+    let id = gidx(i, j, k);
+    let nd = gidx(ni, nj, nk);
+    let slopes = match dir {
+        0 => sx,
+        1 => sy,
+        _ => sz,
+    };
+    // Determine which cell is on the minus side of the face.
+    let minus_is_self = match dir {
+        0 => ni > i,
+        1 => nj > j,
+        _ => nk > k,
+    };
+    let (il, jl, kl, ir, jr, kr) = if minus_is_self {
+        (i, j, k, ni, nj, nk)
+    } else {
+        (ni, nj, nk, i, j, k)
+    };
+    let idl = gidx(il, jl, kl);
+    let idr = gidx(ir, jr, kr);
+    let mut wl = add_half(g[idl], slopes[idl], 1.0);
+    let mut wr = add_half(g[idr], slopes[idr], -1.0);
+    let sl = gs[idl];
+    let sr = gs[idr];
+    if sl && !sr {
+        wl = reflect_wall(wr, dir);
+    } else if sr && !sl {
+        wr = reflect_wall(wl, dir);
+    } else if sl && sr {
+        return Cons::default();
+    }
+    let _ = (id, nd);
+    hllc_flux(wl, wr, gamma, dir)
+}
+
+fn face_flux(
+    _g: &[Prim],
+    _gs: &[bool],
+    _s: &[Prim],
+    _gidx: impl Fn(usize, usize, usize) -> usize,
+    _a: usize,
+    _b: usize,
+    _c: usize,
+    _d: usize,
+    _e: usize,
+    _f: usize,
+    _dir: usize,
+    _gamma: f64,
+) -> Cons {
+    Cons::default()
+}
+
+fn fill_ghosts3(
+    g: &mut [Prim],
+    gs: &[bool],
+    gx: usize,
+    gy: usize,
+    gz: usize,
+    drive: &BlastDrive,
+    t: f64,
+    dx: f64,
+    origin: [f64; 3],
+) {
+    let gidx = |i: usize, j: usize, k: usize| (k * gy + j) * gx + i;
+    let p_in = drive.pressure_at(t);
+    let t_in = drive.temperature_at(t);
+    let inlet = Prim {
+        rho: p_in / (crate::gas::R_AIR * t_in),
+        u: 0.0,
+        v: 0.0,
+        w: 0.0,
+        p: p_in,
+    };
+    // Copy / reflect / outflow on all six sides, two layers.
+    for layer in 0..2 {
+        for k in 0..gz {
+            for j in 0..gy {
+                // X faces
+                let inner_l = 2;
+                let inner_r = gx - 3;
+                let mut left = g[gidx(inner_l, j, k)];
+                let mut right = g[gidx(inner_r, j, k)];
+                if gs[gidx(inner_l, j, k)] {
+                    left = reflect_wall(left, 0);
+                } else {
+                    left = Prim::ambient();
+                }
+                if gs[gidx(inner_r, j, k)] {
+                    right = reflect_wall(right, 0);
+                } else {
+                    right.u *= 0.7;
+                    right.p = 0.7 * right.p + 0.3 * P_AMB;
+                    right.rho = 0.7 * right.rho + 0.3 * RHO_AMB;
+                }
+                g[gidx(1 - layer.min(1), j, k)] = left;
+                g[gidx(gx - 2 + layer.min(1), j, k)] = right;
+            }
+        }
+        for k in 0..gz {
+            for i in 0..gx {
+                let inner_l = 2;
+                let inner_r = gy - 3;
+                let mut left = g[gidx(i, inner_l, k)];
+                let mut right = g[gidx(i, inner_r, k)];
+                if gs[gidx(i, inner_l, k)] {
+                    left = reflect_wall(left, 1);
+                } else {
+                    left = Prim::ambient();
+                }
+                if gs[gidx(i, inner_r, k)] {
+                    right = reflect_wall(right, 1);
+                } else {
+                    right.v *= 0.7;
+                    right.p = 0.7 * right.p + 0.3 * P_AMB;
+                    right.rho = 0.7 * right.rho + 0.3 * RHO_AMB;
+                }
+                g[gidx(i, 1 - layer.min(1), k)] = left;
+                g[gidx(i, gy - 2 + layer.min(1), k)] = right;
+            }
+        }
+        for j in 0..gy {
+            for i in 0..gx {
+                // Z inlet / outlet. Blast pulse only inside the barrel bore.
+                let ii = i as isize - 2;
+                let jj = j as isize - 2;
+                let x = origin[0] + (ii as f64 + 0.5) * dx;
+                let y = origin[1] + (jj as f64 + 0.5) * dx;
+                let r = (x * x + y * y).sqrt();
+                let mut inlet_g = if gs[gidx(i, j, 2)] {
+                    reflect_wall(g[gidx(i, j, 2)], 2)
+                } else if r <= drive.bore_radius() + 0.75 * dx {
+                    inlet
+                } else {
+                    Prim::ambient()
+                };
+                inlet_g.w = 0.0;
+                g[gidx(i, j, 1 - layer.min(1))] = inlet_g;
+                let mut out = g[gidx(i, j, gz - 3)];
+                if gs[gidx(i, j, gz - 3)] {
+                    out = reflect_wall(out, 2);
+                } else {
+                    out.w *= 0.65;
+                    out.p = 0.65 * out.p + 0.35 * P_AMB;
+                    out.rho = 0.65 * out.rho + 0.35 * RHO_AMB;
+                }
+                g[gidx(i, j, gz - 2 + layer.min(1))] = out;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::Grid3;
+
+    #[test]
+    fn sod_like_3d_channel_stays_physical() {
+        let nx = 8;
+        let ny = 8;
+        let nz = 64;
+        let n = nx * ny * nz;
+        let mut solid = vec![false; n];
+        // Wall the transverse boundaries.
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    if i == 0 || j == 0 || i == nx - 1 || j == ny - 1 {
+                        solid[(k * ny + j) * nx + i] = true;
+                    }
+                }
+            }
+        }
+        let grid = Grid3 {
+            nx,
+            ny,
+            nz,
+            dx: 1.0 / nz as f32,
+            origin: [-0.05, -0.05, 0.0],
+            solid,
+        };
+        let mut drive = BlastDrive::from_preset(crate::ammo::AmmoPreset::Lr22Standard, 16.0);
+        drive.gamma = 1.4;
+        let mut solver = Euler3D::new(&grid, drive, 0.8, 0.0, [0.0, 0.0, 0.9]);
+        // Initialise a Sod discontinuity along Z.
+        for k in 0..nz {
+            let left = k < nz / 2;
+            for j in 1..ny - 1 {
+                for i in 1..nx - 1 {
+                    let id = solver.field.idx(i, j, k);
+                    solver.field.w[id] = if left {
+                        Prim { rho: 1.0, u: 0.0, v: 0.0, w: 0.0, p: 1.0 }
+                    } else {
+                        Prim { rho: 0.125, u: 0.0, v: 0.0, w: 0.0, p: 0.1 }
+                    };
+                }
+            }
+        }
+        for _ in 0..25 {
+            let dt = solver.cfl_dt();
+            solver.step(dt).expect("3d sod");
+        }
+        assert!(!solver.field.any_bad());
+        let mid_l = solver.field.w[solver.field.idx(4, 4, 8)].rho;
+        let mid_r = solver.field.w[solver.field.idx(4, 4, 56)].rho;
+        assert!(mid_l > mid_r, "left {mid_l} right {mid_r}");
+    }
+}

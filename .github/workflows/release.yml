@@ -1,0 +1,33 @@
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build portable CanSim.exe
+        run: cargo build --release
+      - name: Self-test
+        run: .\target\release\CanSim.exe --self-test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CanSim-windows-x86_64
+          path: target/release/CanSim.exe
+
+  linux-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install GUI build deps
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev
+      - name: Unit tests
+        run: cargo test --release
+      - name: Self-test
+        run: cargo run --release -- --self-test

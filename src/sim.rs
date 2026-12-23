@@ -1,0 +1,351 @@
+//! Simulation orchestration for 2D axisymmetric and 3D modes.
+
+use crate::ammo::{AmmoPreset, BlastDrive};
+use crate::axi::AxiSolver;
+use crate::euler3d::Euler3D;
+use crate::mesh::{
+    extract_cutaway, make_domain, preview_mask, voxelize, LoadedCan, OrientOptions, SliceMode,
+};
+use crate::metrics::{CompareDelta, Metrics, Trace};
+use crate::stl::load_stl;
+use crate::viz::CutawayFrame;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimMode {
+    Axisymmetric,
+    Full3D,
+}
+
+impl SimMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            SimMode::Axisymmetric => "2D Axisymmetric",
+            SimMode::Full3D => "Full 3D",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quality {
+    Fast,
+    Standard,
+    High,
+}
+
+impl Quality {
+    pub fn label(self) -> &'static str {
+        match self {
+            Quality::Fast => "Fast",
+            Quality::Standard => "Standard",
+            Quality::High => "High",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SimConfig {
+    pub mode: SimMode,
+    pub quality: Quality,
+    pub slice: SliceMode,
+    pub ammo: AmmoPreset,
+    pub barrel_in: f64,
+    pub custom: Option<BlastDrive>,
+    pub mic_distance_m: f64,
+    pub mic_angle_deg: f64,
+    pub orient: OrientOptions,
+    pub t_end_override: Option<f64>,
+    pub max_steps: Option<usize>,
+}
+
+impl Default for SimConfig {
+    fn default() -> Self {
+        Self {
+            mode: SimMode::Axisymmetric,
+            quality: Quality::Fast,
+            slice: SliceMode::AzimuthalAverage,
+            ammo: AmmoPreset::Lr22Standard,
+            barrel_in: 16.0,
+            custom: None,
+            mic_distance_m: 0.150,
+            mic_angle_deg: 90.0,
+            orient: OrientOptions::default(),
+            t_end_override: None,
+            max_steps: None,
+        }
+    }
+}
+
+impl SimConfig {
+    pub fn drive(&self) -> BlastDrive {
+        if self.ammo == AmmoPreset::Custom {
+            if let Some(c) = &self.custom {
+                return c.clone();
+            }
+        }
+        BlastDrive::from_preset(self.ammo, self.barrel_in)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SimResult {
+    pub name: String,
+    pub frames: Vec<CutawayFrame>,
+    pub preview: crate::mesh::Mask2D,
+    pub trace: Trace,
+    pub metrics: Metrics,
+    pub steps: usize,
+    pub t_end: f64,
+    pub wall_s: f64,
+    pub notes: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct CompareResult {
+    pub a: SimResult,
+    pub b: SimResult,
+    pub delta: CompareDelta,
+}
+
+pub struct Progress {
+    pub t: f64,
+    pub t_end: f64,
+    pub step: usize,
+    pub frame: Option<CutawayFrame>,
+    pub mic_p: f64,
+    pub breech_p: f64,
+}
+
+pub fn load_can(path: &Path, orient: &OrientOptions) -> Result<LoadedCan, String> {
+    let mesh = load_stl(path).map_err(|e| format!("STL read failed: {e}"))?;
+    Ok(LoadedCan::from_mesh(mesh, orient))
+}
+
+pub fn preview_can(can: &LoadedCan, cfg: &SimConfig) -> crate::mesh::Mask2D {
+    preview_mask(can, cfg.drive().bore_radius() as f32, cfg.slice)
+}
+
+fn dx_for(cfg: &SimConfig, can: &LoadedCan, r_max: f32, z_span: f32) -> f32 {
+    match (cfg.mode, cfg.quality) {
+        (SimMode::Axisymmetric, Quality::Fast) => 0.00085,
+        (SimMode::Axisymmetric, Quality::Standard) => 0.00062,
+        (SimMode::Axisymmetric, Quality::High) => 0.00048,
+        (SimMode::Full3D, q) => {
+            let budget = match q {
+                Quality::Fast => 140_000.0,
+                Quality::Standard => 280_000.0,
+                Quality::High => 520_000.0,
+            };
+            let vol = (2.0 * r_max) * (2.0 * r_max) * z_span;
+            let dx = (vol / budget).cbrt();
+            dx.clamp(0.0013, 0.0032)
+        }
+    }
+    .max(can.length / 900.0)
+}
+
+fn mic_zr(cfg: &SimConfig, muzzle_z: f64) -> (f64, f64) {
+    let ang = cfg.mic_angle_deg.to_radians();
+    let z = muzzle_z + cfg.mic_distance_m * ang.cos();
+    let r = (cfg.mic_distance_m * ang.sin()).abs().max(0.004);
+    (z, r)
+}
+
+pub fn run_simulation(
+    path: &Path,
+    cfg: &SimConfig,
+    stop: Arc<AtomicBool>,
+    mut on_progress: impl FnMut(Progress),
+) -> Result<SimResult, String> {
+    let t0 = Instant::now();
+    let can = load_can(path, &cfg.orient)?;
+    let drive = cfg.drive();
+    let preview = preview_can(&can, cfg);
+    let muzzle_z = can.bbox.max[2] as f64;
+    let breech_z = can.bbox.min[2] as f64;
+    let (mic_z, mic_r) = mic_zr(cfg, muzzle_z);
+    let stub = 0.018f32;
+    let exterior = ((mic_z as f32 - can.bbox.max[2]) + 0.030).max(0.055);
+    let r_can = can.od * 0.5 + 0.008;
+    let r_max = match cfg.mode {
+        SimMode::Axisymmetric => r_can.max(mic_r as f32 + 0.018),
+        SimMode::Full3D => (can.od * 0.5 + 0.028).min(mic_r as f32 + 0.012).max(can.od * 0.5 + 0.016),
+    };
+    // Voxelize only the can neighbourhood; 2D exterior air is padded afterwards.
+    let r_vox = match cfg.mode {
+        SimMode::Axisymmetric => r_can,
+        SimMode::Full3D => r_max,
+    };
+    let domain = make_domain(&can, stub, exterior, r_vox);
+    let z_span = domain.z1 - domain.z0;
+    let dx = dx_for(cfg, &can, r_max, z_span);
+    let grid = voxelize(&can, &domain, dx, drive.bore_radius() as f32);
+    let path_m = (can.length + stub + exterior) as f64;
+    let t_end = cfg.t_end_override.unwrap_or_else(|| drive.t_end(path_m));
+    let snap_every_t = t_end / 40.0;
+
+    let mut frames = Vec::new();
+    let mut trace = Trace::default();
+    let mut steps = 0usize;
+    let mut last_snap = -1.0;
+
+    match cfg.mode {
+        SimMode::Axisymmetric => {
+            let mut mask = extract_cutaway(&grid, cfg.slice);
+            let nr_need = ((r_max / dx).ceil() as usize).max(mask.nr);
+            mask = crate::mesh::extend_mask_radius(&mask, nr_need);
+            let mic_r = mic_r.min((mask.nr as f64 - 1.5) * mask.dr as f64);
+            let mut solver = AxiSolver::new(&mask, drive.clone(), muzzle_z, breech_z, mic_z, mic_r);
+            while solver.t < t_end {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Some(max) = cfg.max_steps {
+                    if steps >= max {
+                        break;
+                    }
+                }
+                let dt = solver.cfl_dt().min(t_end - solver.t).max(1e-12);
+                if dt < 1e-11 {
+                    return Err("axisymmetric CFL timestep collapsed".into());
+                }
+                solver.step(dt)?;
+                steps += 1;
+                if steps > 120_000 {
+                    return Err("axisymmetric step limit exceeded".into());
+                }
+                if steps % 4 == 0 {
+                    trace.push(
+                        solver.t,
+                        solver.mic_pressure(),
+                        solver.breech_pressure(),
+                        solver.muzzle_speed(),
+                    );
+                }
+                if solver.t - last_snap >= snap_every_t || solver.t >= t_end {
+                    let frame = CutawayFrame::from_axi(&solver.field, solver.gamma, solver.t);
+                    on_progress(Progress {
+                        t: solver.t,
+                        t_end,
+                        step: steps,
+                        frame: Some(frame.clone()),
+                        mic_p: solver.mic_pressure(),
+                        breech_p: solver.breech_pressure(),
+                    });
+                    frames.push(frame);
+                    last_snap = solver.t;
+                } else if steps % 20 == 0 {
+                    on_progress(Progress {
+                        t: solver.t,
+                        t_end,
+                        step: steps,
+                        frame: None,
+                        mic_p: solver.mic_pressure(),
+                        breech_p: solver.breech_pressure(),
+                    });
+                }
+            }
+        }
+        SimMode::Full3D => {
+            let mic_r = mic_r.min((r_max as f64) - 1.5 * dx as f64);
+            let mic_z = mic_z.min(domain.z1 as f64 - 1.5 * dx as f64);
+            let mic = [mic_r, 0.0, mic_z];
+            let mut solver = Euler3D::new(&grid, drive.clone(), muzzle_z, breech_z, mic);
+            while solver.t < t_end {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Some(max) = cfg.max_steps {
+                    if steps >= max {
+                        break;
+                    }
+                }
+                let dt = solver.cfl_dt().min(t_end - solver.t).max(1e-12);
+                if dt < 1e-11 {
+                    return Err("axisymmetric CFL timestep collapsed".into());
+                }
+                solver.step(dt)?;
+                steps += 1;
+                if steps > 120_000 {
+                    return Err("axisymmetric step limit exceeded".into());
+                }
+                if steps % 2 == 0 {
+                    trace.push(
+                        solver.t,
+                        solver.mic_pressure(),
+                        solver.breech_pressure(),
+                        solver.muzzle_speed(),
+                    );
+                }
+                if solver.t - last_snap >= snap_every_t || solver.t >= t_end {
+                    let frame = CutawayFrame::from_3d_slice(&solver.field, solver.gamma, solver.t);
+                    on_progress(Progress {
+                        t: solver.t,
+                        t_end,
+                        step: steps,
+                        frame: Some(frame.clone()),
+                        mic_p: solver.mic_pressure(),
+                        breech_p: solver.breech_pressure(),
+                    });
+                    frames.push(frame);
+                    last_snap = solver.t;
+                } else if steps % 8 == 0 {
+                    on_progress(Progress {
+                        t: solver.t,
+                        t_end,
+                        step: steps,
+                        frame: None,
+                        mic_p: solver.mic_pressure(),
+                        breech_p: solver.breech_pressure(),
+                    });
+                }
+            }
+        }
+    }
+
+    if trace.t.is_empty() {
+        return Err("simulation produced no samples".into());
+    }
+    let metrics = trace.metrics();
+    Ok(SimResult {
+        name: can.name,
+        frames,
+        preview,
+        trace,
+        metrics,
+        steps,
+        t_end,
+        wall_s: t0.elapsed().as_secs_f64(),
+        notes: format!(
+            "{} | {} | dx={:.2} mm | steps={} | t={:.2} ms",
+            cfg.mode.label(),
+            cfg.quality.label(),
+            dx * 1000.0,
+            steps,
+            t_end * 1000.0
+        ),
+    })
+}
+
+pub fn run_compare(
+    a: &Path,
+    b: &Path,
+    cfg: &SimConfig,
+    stop: Arc<AtomicBool>,
+    mut on_progress: impl FnMut(&str, Progress),
+) -> Result<CompareResult, String> {
+    let ra = run_simulation(a, cfg, stop.clone(), |p| on_progress("A", p))?;
+    let rb = run_simulation(b, cfg, stop, |p| on_progress("B", p))?;
+    let delta = CompareDelta::b_minus_a(&ra.metrics, &rb.metrics);
+    Ok(CompareResult { a: ra, b: rb, delta })
+}
+
+pub fn default_testdata() -> (PathBuf, PathBuf) {
+    (
+        PathBuf::from("testdata/V21_Slim_CF_30mm_180mm_9baffle_PRINT_threads_up.stl"),
+        PathBuf::from("testdata/V22_Scorpius_CF_30mm_180mm_PRINT_threads_up.stl"),
+    )
+}
