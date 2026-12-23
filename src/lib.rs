@@ -12,6 +12,7 @@ pub mod sim;
 pub mod solver;
 pub mod stl;
 pub mod viz;
+pub mod walls;
 
 pub use ammo::{AmmoPreset, BlastDrive};
 pub use mesh::{LoadedCan, OrientOptions, SliceMode};

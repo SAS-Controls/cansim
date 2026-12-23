@@ -2,6 +2,7 @@
 
 use crate::gas::{sound_speed, Prim, GAMMA_AIR, P_AMB};
 use image::{Rgb, RgbImage};
+use rayon::prelude::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColorMap {
@@ -79,6 +80,7 @@ pub struct SceneOverlay {
     pub wave_t: Vec<f64>,
     pub wave_p: Vec<f64>,
     pub min_width: u32,
+    pub wall: Option<std::sync::Arc<crate::walls::WallOverlay>>,
 }
 
 impl Default for SceneOverlay {
@@ -90,6 +92,7 @@ impl Default for SceneOverlay {
             wave_t: Vec::new(),
             wave_p: Vec::new(),
             min_width: 960,
+            wall: None,
         }
     }
 }
@@ -254,14 +257,31 @@ pub fn render_scene(
     let cbar_w = 96u32;
     let wave_h = if overlay.wave_t.len() > 1 { 92u32 } else { 18u32 };
     let pad_b = 28u32 + wave_h;
-    let inner_w = frame.nz as u32;
-    let inner_h = rows as u32;
-    let mut scale = 1u32;
-    while pad_l + inner_w * scale + cbar_w + 16 < overlay.min_width.max(640) && scale < 6 {
-        scale += 1;
-    }
-    let field_w = inner_w * scale;
-    let field_h = inner_h * scale;
+    let crisp = overlay.wall.is_some();
+    let (field_w, field_h, scale, pitch) = if crisp {
+        let z_span = frame.nz as f32 * frame.dz;
+        let r_span = nr as f32 * frame.dr;
+        // Match the STL wall mask so a 1 px edge is not skipped by a coarser display pitch.
+        let pitch = overlay
+            .wall
+            .as_ref()
+            .map(|w| w.dz)
+            .unwrap_or(0.00008)
+            .max(1e-6);
+        let field_w = ((z_span / pitch).round() as u32).clamp(480, 4800);
+        let pitch = z_span / field_w as f32;
+        let rows_f = if mirror { 2.0 } else { 1.0 };
+        let field_h = ((rows_f * r_span / pitch).round() as u32).max(8);
+        (field_w, field_h, 1u32, pitch)
+    } else {
+        let inner_w = frame.nz as u32;
+        let inner_h = rows as u32;
+        let mut scale = 1u32;
+        while pad_l + inner_w * scale + cbar_w + 16 < overlay.min_width.max(640) && scale < 6 {
+            scale += 1;
+        }
+        (inner_w * scale, inner_h * scale, scale, frame.dz / scale.max(1) as f32)
+    };
     let w = pad_l + field_w + cbar_w + 18;
     let h = pad_t + field_h + pad_b;
     let mut img = RgbImage::from_pixel(w.max(1), h.max(1), Rgb([0x14, 0x14, 0x14]));
@@ -270,15 +290,22 @@ pub fn render_scene(
     let gmax = frame.max_grad_rho();
     let (lo, hi) = legend_range(frame, cmap, v_ref);
 
-    for iz in 0..frame.nz {
-        for ir in 0..nr {
-            let id = frame.idx(iz, ir);
-            let color = if frame.solid[id] {
-                solid_color(frame, iz, ir, nr)
-            } else {
-                cell_color(frame, iz, ir, cmap, v_ref, gmax, lo, hi)
-            };
-            paint_cell(&mut img, pad_l, pad_t, iz, ir, nr, scale, mirror, color);
+    if let Some(wall) = overlay.wall.as_ref() {
+        paint_crisp_field(
+            &mut img, frame, wall, cmap, mirror, nr, pad_l, pad_t, field_w, field_h, pitch, v_ref,
+            gmax, lo, hi,
+        );
+    } else {
+        for iz in 0..frame.nz {
+            for ir in 0..nr {
+                let id = frame.idx(iz, ir);
+                let color = if frame.solid[id] {
+                    solid_color(frame, iz, ir, nr)
+                } else {
+                    cell_color(frame, iz, ir, cmap, v_ref, gmax, lo, hi)
+                };
+                paint_cell(&mut img, pad_l, pad_t, iz, ir, nr, scale, mirror, color);
+            }
         }
     }
 
@@ -287,11 +314,25 @@ pub fn render_scene(
         let iz = ((overlay.mic_z - frame.z0) / frame.dz).round() as i32;
         let ir = (overlay.mic_r / frame.dr).round() as i32;
         if iz >= 0 && (iz as usize) < frame.nz && ir >= 0 && (ir as usize) < nr {
-            let x = pad_l + iz as u32 * scale + scale / 2;
-            let y_up = pad_t + (nr as u32 - 1 - ir as u32) * scale + scale / 2;
+            let x = if crisp {
+                pad_l + (((overlay.mic_z - frame.z0) / pitch).round() as i32).max(0) as u32
+            } else {
+                pad_l + iz as u32 * scale + scale / 2
+            };
+            let y_up = if crisp {
+                let r_span = nr as f32 * frame.dr;
+                pad_t + (((r_span - overlay.mic_r) / pitch).round() as i32).max(0) as u32
+            } else {
+                pad_t + (nr as u32 - 1 - ir as u32) * scale + scale / 2
+            };
             crosshair(&mut img, x, y_up, Rgb([0xE8, 0x72, 0x2A]));
             if mirror {
-                let y_dn = pad_t + (nr as u32 + ir as u32) * scale + scale / 2;
+                let y_dn = if crisp {
+                    let r_span = nr as f32 * frame.dr;
+                    pad_t + (((r_span + overlay.mic_r) / pitch).round() as i32).max(0) as u32
+                } else {
+                    pad_t + (nr as u32 + ir as u32) * scale + scale / 2
+                };
                 crosshair(&mut img, x, y_dn, Rgb([0xE8, 0x72, 0x2A]));
             }
         }
@@ -314,7 +355,11 @@ pub fn render_scene(
 
     // Scale bar: 20 mm.
     let bar_mm = 20.0f32;
-    let bar_px = ((bar_mm / 1000.0) / frame.dz * scale as f32).round() as u32;
+    let bar_px = if crisp {
+        ((bar_mm / 1000.0) / pitch).round() as u32
+    } else {
+        ((bar_mm / 1000.0) / frame.dz * scale as f32).round() as u32
+    };
     let bx = pad_l + 8;
     let by = pad_t + field_h - 14;
     fill_rect(&mut img, bx, by, bar_px.max(8), 3, Rgb([0xEA, 0xEA, 0xEA]));
@@ -480,6 +525,196 @@ fn modulate_schlieren(base: Rgb<u8>, sch: f32) -> Rgb<u8> {
 
 fn mix(a: f32, b: f32, t: f32) -> f32 {
     (a * (1.0 - t) + b * t).clamp(0.0, 255.0)
+}
+
+fn paint_crisp_field(
+    img: &mut RgbImage,
+    frame: &CutawayFrame,
+    wall: &crate::walls::WallOverlay,
+    cmap: ColorMap,
+    mirror: bool,
+    nr: usize,
+    pad_l: u32,
+    pad_t: u32,
+    field_w: u32,
+    field_h: u32,
+    pitch: f32,
+    v_ref: f32,
+    gmax: f32,
+    lo: f32,
+    hi: f32,
+) {
+    let r_span = nr as f32 * frame.dr;
+    let rows = if mirror { 2.0 * r_span } else { r_span };
+    let mut field = vec![Rgb([0x14, 0x14, 0x14]); (field_w * field_h) as usize];
+    field
+        .par_chunks_mut(field_w as usize)
+        .enumerate()
+        .for_each(|(py, row)| {
+            let y_m = (py as f32 + 0.5) * pitch;
+            if y_m > rows {
+                return;
+            }
+            let r = if mirror {
+                if y_m <= r_span {
+                    r_span - y_m
+                } else {
+                    y_m - r_span
+                }
+            } else {
+                r_span - y_m
+            };
+            for (px, slot) in row.iter_mut().enumerate() {
+                let z = frame.z0 + (px as f32 + 0.5) * pitch;
+                *slot = wall_pixel(wall, frame, z, r, pitch, nr, cmap, v_ref, gmax, lo, hi);
+            }
+        });
+    for py in 0..field_h {
+        for px in 0..field_w {
+            let x = pad_l + px;
+            let y = pad_t + py;
+            if x < img.width() && y < img.height() {
+                img.put_pixel(x, y, field[(py * field_w + px) as usize]);
+            }
+        }
+    }
+}
+
+fn wall_pixel(
+    wall: &crate::walls::WallOverlay,
+    frame: &CutawayFrame,
+    z: f32,
+    r: f32,
+    pitch: f32,
+    nr: usize,
+    cmap: ColorMap,
+    v_ref: f32,
+    gmax: f32,
+    lo: f32,
+    hi: f32,
+) -> Rgb<u8> {
+    // 2x2 coverage so baffle cones stay smooth when the mask and the pixel grid differ.
+    let mut solid_n = 0u32;
+    let mut edge_n = 0u32;
+    let step = pitch * 0.25;
+    for oy in [-step, step] {
+        for ox in [-step, step] {
+            let zz = z + ox;
+            let rr = (r + oy).abs();
+            if wall.sample(zz, rr) {
+                solid_n += 1;
+                if wall_edge_at(wall, zz, rr, pitch) {
+                    edge_n += 1;
+                }
+            }
+        }
+    }
+    let fluid = if let Some((iz, ir)) = fluid_sample(frame, z, r, nr) {
+        cell_color(frame, iz, ir, cmap, v_ref, gmax, lo, hi)
+    } else {
+        Rgb([0x14, 0x14, 0x14])
+    };
+    if solid_n == 0 {
+        return fluid;
+    }
+    let metal = if edge_n > 0 {
+        Rgb([0xD5, 0xDE, 0xE6])
+    } else {
+        Rgb([0x3A, 0x40, 0x48])
+    };
+    if solid_n == 4 {
+        metal
+    } else {
+        let t = solid_n as f32 / 4.0;
+        Rgb([
+            mix(fluid[0] as f32, metal[0] as f32, t) as u8,
+            mix(fluid[1] as f32, metal[1] as f32, t) as u8,
+            mix(fluid[2] as f32, metal[2] as f32, t) as u8,
+        ])
+    }
+}
+
+fn wall_edge_at(wall: &crate::walls::WallOverlay, z: f32, r: f32, pitch: f32) -> bool {
+    if !wall.sample(z, r) {
+        return false;
+    }
+    let d = pitch.max(wall.dz);
+    !wall.sample(z - d, r)
+        || !wall.sample(z + d, r)
+        || !wall.sample(z, (r - d).max(0.0))
+        || !wall.sample(z, r + d)
+}
+
+fn fluid_sample(frame: &CutawayFrame, z: f32, r: f32, nr: usize) -> Option<(usize, usize)> {
+    let iz = (((z - frame.z0) / frame.dz).floor() as isize).clamp(0, frame.nz as isize - 1) as usize;
+    let ir = ((r / frame.dr).floor() as isize).clamp(0, nr as isize - 1) as usize;
+    if !frame.solid[frame.idx(iz, ir)] {
+        return Some((iz, ir));
+    }
+    // Coarse solid cells can cover fluid that the STL mask opens. Borrow the
+    // nearest fluid sample so the crisp wall is not sitting on a stair-step.
+    for rad in 1..=3isize {
+        for dz in -rad..=rad {
+            for dr in -rad..=rad {
+                let jz = iz as isize + dz;
+                let jr = ir as isize + dr;
+                if jz < 0 || jr < 0 || jz >= frame.nz as isize || jr >= nr as isize {
+                    continue;
+                }
+                let (jz, jr) = (jz as usize, jr as usize);
+                if !frame.solid[frame.idx(jz, jr)] {
+                    return Some((jz, jr));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn frame_from_mask(mask: &crate::mesh::Mask2D) -> CutawayFrame {
+    let n = mask.nz * mask.nr;
+    CutawayFrame {
+        nz: mask.nz,
+        nr: mask.nr,
+        z0: mask.z0,
+        dz: mask.dz,
+        dr: mask.dr,
+        solid: mask.solid.clone(),
+        rho: vec![1.225; n],
+        p: vec![101325.0; n],
+        u: vec![0.0; n],
+        v: vec![0.0; n],
+        speed: vec![0.0; n],
+        mach: vec![0.0; n],
+        temp: vec![288.0; n],
+        t: 0.0,
+    }
+}
+
+pub fn render_wall_preview(wall: &crate::walls::WallOverlay) -> RgbImage {
+    let pitch = wall.dz;
+    let w = ((wall.nz as f32) ).ceil() as u32;
+    let h = (wall.nr as u32) * 2;
+    let mut img = RgbImage::from_pixel(w.max(1), h.max(1), Rgb([0x14, 0x14, 0x14]));
+    let r_span = wall.nr as f32 * wall.dr;
+    for py in 0..h {
+        let y_m = (py as f32 + 0.5) * pitch;
+        let r = if y_m <= r_span { r_span - y_m } else { y_m - r_span };
+        for px in 0..w {
+            let z = wall.z0 + (px as f32 + 0.5) * wall.dz;
+            let color = if wall.sample(z, r) {
+                if wall.edge(z, r) {
+                    Rgb([0xD5, 0xDE, 0xE6])
+                } else {
+                    Rgb([0x3A, 0x40, 0x48])
+                }
+            } else {
+                Rgb([0x14, 0x2A, 0x3C])
+            };
+            img.put_pixel(px, py, color);
+        }
+    }
+    img
 }
 
 fn solid_color(frame: &CutawayFrame, iz: usize, ir: usize, nr: usize) -> Rgb<u8> {

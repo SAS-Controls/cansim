@@ -9,7 +9,7 @@ use crate::sim::{
 };
 use crate::solver::Sod1D;
 use crate::axi::axi_blast_conservation;
-use crate::viz::{draw_text, render_mask_preview, render_scene, ColorMap, SceneOverlay};
+use crate::viz::{draw_text, render_scene, ColorMap, SceneOverlay};
 use image::{Rgb, RgbImage};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -42,6 +42,21 @@ pub fn run_cli(args: &[String]) -> i32 {
                 Ok(()) => 0,
                 Err(e) => {
                     eprintln!("e2e failed: {e}");
+                    1
+                }
+            }
+        }
+        Some("--crisp-preview") => {
+            let out = args
+                .iter()
+                .position(|a| a == "--out")
+                .and_then(|i| args.get(i + 1))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/opt/cursor/artifacts/crisp_walls_preview.png"));
+            match crisp_preview(&out) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("{e}");
                     1
                 }
             }
@@ -179,8 +194,13 @@ fn dump_result(result: &crate::sim::SimResult, out: &Path) -> Result<(), String>
         let img = render_scene(last, ColorMap::OpenFoamPro, true, &overlay);
         save_png(&img, &out.join("cutaway.png")).map_err(|e| e.to_string())?;
     }
-    save_png_sequence(&result.frames, ColorMap::OpenFoamPro, &out.join("frames"))
-        .map_err(|e| e.to_string())?;
+    save_png_sequence(
+        &result.frames,
+        ColorMap::OpenFoamPro,
+        &out.join("frames"),
+        result.wall.clone(),
+    )
+    .map_err(|e| e.to_string())?;
     save_gif_with_trace(
         &result.frames,
         ColorMap::OpenFoamPro,
@@ -189,6 +209,8 @@ fn dump_result(result: &crate::sim::SimResult, out: &Path) -> Result<(), String>
         result.mic_z as f32,
         result.mic_r as f32,
         &result.name,
+        result.wall.clone(),
+        |_, _| {},
     )
     .map_err(|e| e.to_string())?;
     Ok(())
@@ -202,6 +224,7 @@ fn scene_overlay(result: &crate::sim::SimResult, title: &str) -> SceneOverlay {
         wave_t: result.trace.t.clone(),
         wave_p: result.trace.p_mic.clone(),
         min_width: 1400,
+        wall: result.wall.clone(),
     }
 }
 
@@ -244,8 +267,18 @@ pub fn e2e(out: &Path) -> Result<(), String> {
             can.bbox.min[2],
             can.bbox.max[2]
         );
-        let preview = preview_can(&can, &SimConfig::default());
-        let img = render_mask_preview(&preview, 2);
+        let cfg = SimConfig::default();
+        let preview = preview_can(&can, &cfg);
+        let wall = std::sync::Arc::new(crate::walls::build_wall_overlay(
+            &can,
+            cfg.slice,
+            cfg.drive().bore_radius() as f32,
+        ));
+        let frame = crate::viz::frame_from_mask(&preview);
+        let mut overlay = SceneOverlay::default();
+        overlay.title = format!("{}  cutaway", can.name);
+        overlay.wall = Some(wall);
+        let img = render_scene(&frame, ColorMap::OpenFoamPro, true, &overlay);
         let tag = if can.name.contains("V21") { "v21" } else { "v22" };
         save_png(&img, &out.join(format!("{tag}_preview.png"))).map_err(|e| e.to_string())?;
     }
@@ -286,6 +319,8 @@ pub fn e2e(out: &Path) -> Result<(), String> {
         cmp.b.mic_z as f32,
         cmp.b.mic_r as f32,
         "V22 Scorpius  OpenFOAM Pro",
+        cmp.b.wall.clone(),
+        |_, _| {},
     )
     .map_err(|e| e.to_string())?;
     save_csv(&cmp.a.trace, &out.join("v21_waveform.csv")).map_err(|e| e.to_string())?;
@@ -372,6 +407,71 @@ fn compose_compare_preview(a: &crate::sim::SimResult, b: &crate::sim::SimResult)
     img
 }
 
+fn crisp_preview(out: &Path) -> Result<(), String> {
+    let (v21, _) = default_testdata();
+    if !v21.exists() {
+        return Err("testdata STLs missing".into());
+    }
+    let mut cfg = SimConfig::default();
+    cfg.mode = SimMode::Axisymmetric;
+    cfg.quality = Quality::Fast;
+    cfg.ammo = AmmoPreset::Lr22Standard;
+    cfg.slice = SliceMode::OpenClip;
+    cfg.t_end_override = Some(0.00020);
+    let stop = Arc::new(AtomicBool::new(false));
+    let result = run_simulation(&v21, &cfg, stop, |_| {})?;
+    let frame = result
+        .frames
+        .iter()
+        .min_by(|a, b| {
+            (a.t - 0.00013)
+                .abs()
+                .partial_cmp(&(b.t - 0.00013).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .cloned()
+        .ok_or("no frames")?;
+    let mut coarse = scene_overlay(&result, "CAN A   Fast 0.50 mm grid");
+    coarse.wall = None;
+    coarse.min_width = 1100;
+    let mut crisp = scene_overlay(&result, "CAN A   CAD wall overlay");
+    crisp.min_width = 1100;
+    let before_raw = render_scene(&frame, ColorMap::OpenFoamPro, true, &coarse);
+    let after = render_scene(&frame, ColorMap::OpenFoamPro, true, &crisp);
+    let before = scale_nearest(&before_raw, after.width());
+    let can = load_can(&v21, &cfg.orient)?;
+    let preview_mask = preview_can(&can, &cfg);
+    let preview_frame = crate::viz::frame_from_mask(&preview_mask);
+    let mut preview_ov = SceneOverlay::default();
+    preview_ov.title = "Cutaway preview   CAD walls".into();
+    preview_ov.wall = result.wall.clone();
+    let preview = render_scene(&preview_frame, ColorMap::OpenFoamPro, true, &preview_ov);
+
+    let w = before.width().max(after.width()).max(preview.width()) + 24;
+    let h = before.height() + after.height() + preview.height() + 56;
+    let mut img = RgbImage::from_pixel(w, h, Rgb([0x1E, 0x1E, 0x1E]));
+    draw_text(
+        &mut img,
+        16,
+        10,
+        "CanSim  coarse Fast walls vs crisp STL overlay",
+        Rgb([0xEA, 0xEA, 0xEA]),
+        2,
+    );
+    let mut y = 36;
+    blit(&mut img, &before, 12, y);
+    y += before.height() + 8;
+    blit(&mut img, &after, 12, y);
+    y += after.height() + 8;
+    blit(&mut img, &preview, 12, y);
+    if let Some(dir) = out.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    save_png(&img, out).map_err(|e| e.to_string())?;
+    println!("wrote {}", out.display());
+    Ok(())
+}
+
 fn dummy_frame(mask: &crate::mesh::Mask2D) -> crate::viz::CutawayFrame {
     let n = mask.nz * mask.nr;
     crate::viz::CutawayFrame {
@@ -390,6 +490,20 @@ fn dummy_frame(mask: &crate::mesh::Mask2D) -> crate::viz::CutawayFrame {
         temp: vec![288.0; n],
         t: 0.0,
     }
+}
+
+fn scale_nearest(src: &RgbImage, width: u32) -> RgbImage {
+    let width = width.max(1);
+    let height = ((src.height() as f32) * (width as f32) / (src.width().max(1) as f32)).round() as u32;
+    let mut out = RgbImage::new(width, height.max(1));
+    for y in 0..out.height() {
+        let sy = (y as u64 * src.height() as u64 / out.height() as u64) as u32;
+        for x in 0..out.width() {
+            let sx = (x as u64 * src.width() as u64 / out.width() as u64) as u32;
+            out.put_pixel(x, y, *src.get_pixel(sx.min(src.width() - 1), sy.min(src.height() - 1)));
+        }
+    }
+    out
 }
 
 fn blit(dst: &mut RgbImage, src: &RgbImage, x0: u32, y0: u32) {

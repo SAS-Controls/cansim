@@ -103,6 +103,8 @@ pub struct SimResult {
     pub notes: String,
     pub mic_z: f64,
     pub mic_r: f64,
+    /// High-resolution STL wall mask for display. Solver grid is unchanged.
+    pub wall: Option<std::sync::Arc<crate::walls::WallOverlay>>,
 }
 
 #[derive(Clone, Debug)]
@@ -343,6 +345,16 @@ pub fn run_simulation(
         return Err("simulation produced no samples".into());
     }
     let metrics = trace.metrics();
+    // Display mask only. Built after the solve so the CFD grid and step loop stay unchanged.
+    let wall = if cfg.mode == SimMode::Axisymmetric {
+        Some(std::sync::Arc::new(crate::walls::build_wall_overlay(
+            &can,
+            cfg.slice,
+            drive.bore_radius() as f32,
+        )))
+    } else {
+        None
+    };
     Ok(SimResult {
         name: can.name,
         frames,
@@ -362,6 +374,7 @@ pub fn run_simulation(
         ),
         mic_z,
         mic_r,
+        wall,
     })
 }
 

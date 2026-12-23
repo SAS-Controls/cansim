@@ -1,14 +1,15 @@
 //! Native egui desktop interface with an industrial dark engineering theme.
 
 use cansim::ammo::{AmmoPreset, BlastDrive};
-use cansim::export::{save_csv, save_gif_with_trace, save_png, save_png_sequence};
+use cansim::export::{save_compare_gif, save_csv, save_gif_with_trace, save_png};
 use cansim::mesh::{LoadedCan, OrientOptions, SliceMode};
 use cansim::metrics::{CompareDelta, Metrics};
 use cansim::sim::{
     load_can, preview_can, run_compare, run_simulation, Progress, Quality, SimConfig, SimMode,
     SimResult,
 };
-use cansim::viz::{render_mask_preview, render_scene, ColorMap, CutawayFrame, SceneOverlay};
+use cansim::viz::{frame_from_mask, render_mask_preview, render_scene, ColorMap, CutawayFrame, SceneOverlay};
+use cansim::walls::{build_wall_overlay, WallOverlay};
 use eframe::egui::{
     self, Color32, ColorImage, FontFamily, FontId, Frame, Margin, RichText, Rounding, Stroke,
     TextureHandle, TextureOptions, Vec2,
@@ -41,6 +42,19 @@ enum WorkerMsg {
     Progress { #[allow(dead_code)] slot: char, p: Progress },
     DoneA(Result<SimResult, String>),
     DoneCompare(Result<(SimResult, SimResult, CompareDelta), String>),
+}
+
+enum ExportMsg {
+    Progress { done: usize, total: usize },
+    Done(Result<PathBuf, String>),
+}
+
+enum WallMsg {
+    Ready {
+        sig: String,
+        a: Option<Arc<WallOverlay>>,
+        b: Option<Arc<WallOverlay>>,
+    },
 }
 
 pub struct CanSimApp {
@@ -80,7 +94,19 @@ pub struct CanSimApp {
     last_tick: Instant,
     preview_tex: Option<TextureHandle>,
     view_tex: Option<TextureHandle>,
+    view_b_tex: Option<TextureHandle>,
     preview_dirty: bool,
+    wall_a: Option<Arc<WallOverlay>>,
+    wall_b: Option<Arc<WallOverlay>>,
+    wall_sig: String,
+    wall_rx: Option<Receiver<WallMsg>>,
+    export_rx: Option<Receiver<ExportMsg>>,
+    exporting: bool,
+    export_done: usize,
+    export_total: usize,
+    saved_path: Option<String>,
+    view_stamp: String,
+    view_b_stamp: String,
 }
 
 impl Default for CanSimApp {
@@ -122,7 +148,19 @@ impl Default for CanSimApp {
             last_tick: Instant::now(),
             preview_tex: None,
             view_tex: None,
+            view_b_tex: None,
             preview_dirty: true,
+            wall_a: None,
+            wall_b: None,
+            wall_sig: String::new(),
+            wall_rx: None,
+            export_rx: None,
+            exporting: false,
+            export_done: 0,
+            export_total: 0,
+            saved_path: None,
+            view_stamp: String::new(),
+            view_b_stamp: String::new(),
         }
     }
 }
@@ -158,6 +196,278 @@ impl CanSimApp {
             });
         }
         cfg
+    }
+
+    fn wall_signature(&self) -> String {
+        format!(
+            "{:?}|{:?}|{:.5}|{}|{:?}|{}|{}",
+            self.path_a,
+            self.path_b,
+            self.config().drive().bore_radius(),
+            self.slice.label(),
+            self.axis_override,
+            self.flip,
+            self.mode.label(),
+        )
+    }
+
+    fn refresh_walls(&mut self) {
+        let sig = self.wall_signature();
+        if sig == self.wall_sig && (self.wall_a.is_some() || self.can_a.is_none()) {
+            return;
+        }
+        if self.wall_rx.is_some() && sig == self.wall_sig {
+            return;
+        }
+        self.wall_sig = sig.clone();
+        self.wall_a = None;
+        self.wall_b = None;
+        self.preview_dirty = true;
+        self.view_stamp.clear();
+        self.view_b_stamp.clear();
+        if self.mode != SimMode::Axisymmetric {
+            self.wall_rx = None;
+            return;
+        }
+        let Some(can_a) = self.can_a.clone() else {
+            self.wall_rx = None;
+            return;
+        };
+        let can_b = if self.compare { self.can_b.clone() } else { None };
+        let slice = self.slice;
+        let bore = self.config().drive().bore_radius() as f32;
+        let (tx, rx) = mpsc::channel();
+        self.wall_rx = Some(rx);
+        thread::spawn(move || {
+            let a = Some(Arc::new(build_wall_overlay(&can_a, slice, bore)));
+            let b = can_b.map(|c| Arc::new(build_wall_overlay(&c, slice, bore)));
+            let _ = tx.send(WallMsg::Ready { sig, a, b });
+        });
+    }
+
+    fn poll_walls(&mut self) {
+        let Some(rx) = &self.wall_rx else { return };
+        if let Ok(WallMsg::Ready { sig, a, b }) = rx.try_recv() {
+            if sig == self.wall_sig {
+                self.wall_a = a;
+                self.wall_b = b;
+                self.preview_dirty = true;
+                self.view_stamp.clear();
+                self.view_b_stamp.clear();
+            }
+            self.wall_rx = None;
+        }
+    }
+
+    fn poll_export(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.export_rx else { return };
+        let mut finished = false;
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                ExportMsg::Progress { done, total } => {
+                    self.export_done = done;
+                    self.export_total = total;
+                }
+                ExportMsg::Done(res) => {
+                    match res {
+                        Ok(path) => {
+                            self.saved_path = Some(path.display().to_string());
+                            self.status = format!("Saved to {}", path.display());
+                        }
+                        Err(e) => self.status = format!("Export failed: {e}"),
+                    }
+                    finished = true;
+                }
+            }
+        }
+        if finished {
+            self.exporting = false;
+            self.export_rx = None;
+        } else if self.exporting {
+            ctx.request_repaint();
+        }
+    }
+
+    fn has_frames(&self) -> bool {
+        self.result_a
+            .as_ref()
+            .map(|r| !r.frames.is_empty())
+            .unwrap_or(false)
+    }
+
+    fn export_stem(&self) -> String {
+        let raw = self
+            .can_a
+            .as_ref()
+            .map(|c| c.name.as_str())
+            .or_else(|| self.result_a.as_ref().map(|r| r.name.as_str()))
+            .unwrap_or("cansim");
+        let mut stem: String = raw
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        if stem.is_empty() {
+            stem = "cansim".into();
+        }
+        if self.result_b.is_some() {
+            let b = self
+                .can_b
+                .as_ref()
+                .map(|c| c.name.as_str())
+                .unwrap_or("can_b");
+            let bstem: String = b
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            format!("{stem}_vs_{bstem}")
+        } else {
+            stem
+        }
+    }
+
+    fn begin_export_gif(&mut self) {
+        if self.exporting || !self.has_frames() {
+            return;
+        }
+        let default = format!("{}_blast.gif", self.export_stem());
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("GIF", &["gif"])
+            .set_file_name(&default)
+            .save_file()
+        else {
+            return;
+        };
+        let Some(result) = self.result_a.clone() else {
+            return;
+        };
+        let result_b = self.result_b.clone();
+        let cmap = self.cmap;
+        let wall_a = result.wall.clone().or_else(|| self.wall_a.clone());
+        let wall_b = result_b
+            .as_ref()
+            .and_then(|r| r.wall.clone())
+            .or_else(|| self.wall_b.clone());
+        let (tx, rx) = mpsc::channel();
+        self.export_rx = Some(rx);
+        self.exporting = true;
+        self.export_done = 0;
+        self.export_total = 0;
+        self.saved_path = None;
+        self.status = "Exporting GIF...".into();
+        thread::spawn(move || {
+            let tx_prog = tx.clone();
+            let outcome = if let Some(b) = result_b {
+                save_compare_gif(
+                    &result.frames,
+                    &b.frames,
+                    cmap,
+                    &path,
+                    &result.trace,
+                    &b.trace,
+                    (result.mic_z as f32, result.mic_r as f32),
+                    (b.mic_z as f32, b.mic_r as f32),
+                    wall_a,
+                    wall_b,
+                    |done, total| {
+                        let _ = tx_prog.send(ExportMsg::Progress { done, total });
+                    },
+                )
+            } else {
+                save_gif_with_trace(
+                    &result.frames,
+                    cmap,
+                    &path,
+                    Some(&result.trace),
+                    result.mic_z as f32,
+                    result.mic_r as f32,
+                    &result.name,
+                    wall_a,
+                    |done, total| {
+                        let _ = tx_prog.send(ExportMsg::Progress { done, total });
+                    },
+                )
+            };
+            let _ = tx.send(ExportMsg::Done(
+                outcome.map(|_| path).map_err(|e| e.to_string()),
+            ));
+        });
+    }
+
+    fn export_png_dialog(&mut self) {
+        if !self.has_frames() {
+            return;
+        }
+        let default = format!("{}_cutaway.png", self.export_stem());
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("PNG", &["png"])
+            .set_file_name(&default)
+            .save_file()
+        else {
+            return;
+        };
+        let Some(frame) = self.current_frame().cloned() else {
+            return;
+        };
+        let mut overlay = self.overlay_for(if self.result_b.is_some() { "Can A" } else { "CanSim" });
+        let img = render_scene(&frame, self.cmap, true, &overlay);
+        let saved = if let Some(rb) = &self.result_b {
+            if let Some(fb) = rb.frames.get(self.frame_idx.min(rb.frames.len().saturating_sub(1))) {
+                overlay = self.overlay_for("Can B");
+                overlay.wave_t = rb.trace.t.clone();
+                overlay.wave_p = rb.trace.p_mic.clone();
+                overlay.mic_z = rb.mic_z as f32;
+                overlay.mic_r = rb.mic_r as f32;
+                overlay.wall = rb.wall.clone().or_else(|| self.wall_b.clone());
+                let img_b = render_scene(fb, self.cmap, true, &overlay);
+                let stacked = stack_png(&img, &img_b);
+                save_png(&stacked, &path)
+            } else {
+                save_png(&img, &path)
+            }
+        } else {
+            save_png(&img, &path)
+        };
+        match saved {
+            Ok(()) => {
+                self.saved_path = Some(path.display().to_string());
+                self.status = format!("Saved to {}", path.display());
+            }
+            Err(e) => self.status = format!("Export failed: {e}"),
+        }
+    }
+
+    fn export_csv_dialog(&mut self) {
+        if !self.has_frames() {
+            return;
+        }
+        let default = format!("{}_waveform.csv", self.export_stem());
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("CSV", &["csv"])
+            .set_file_name(&default)
+            .save_file()
+        else {
+            return;
+        };
+        let Some(result) = &self.result_a else { return };
+        match save_csv(&result.trace, &path) {
+            Ok(()) => {
+                self.saved_path = Some(path.display().to_string());
+                self.status = format!("Saved to {}", path.display());
+            }
+            Err(e) => self.status = format!("Export failed: {e}"),
+        }
     }
 
     fn reload_cans(&mut self) {
@@ -317,6 +627,17 @@ impl CanSimApp {
         } else {
             (f32::NAN, f32::NAN, Vec::new(), Vec::new())
         };
+        let wall = if title.contains('B') {
+            self.result_b
+                .as_ref()
+                .and_then(|r| r.wall.clone())
+                .or_else(|| self.wall_b.clone())
+        } else {
+            self.result_a
+                .as_ref()
+                .and_then(|r| r.wall.clone())
+                .or_else(|| self.wall_a.clone())
+        };
         SceneOverlay {
             title: title.to_string(),
             mic_z,
@@ -324,6 +645,7 @@ impl CanSimApp {
             wave_t,
             wave_p,
             min_width: 960,
+            wall,
         }
     }
 
@@ -333,8 +655,26 @@ impl CanSimApp {
         for p in img.pixels() {
             pixels.push(egui::Color32::from_rgb(p[0], p[1], p[2]));
         }
-        ctx.load_texture(name, ColorImage { size, pixels }, TextureOptions::LINEAR)
+        ctx.load_texture(name, ColorImage { size, pixels }, TextureOptions::NEAREST)
     }
+}
+
+fn stack_png(a: &image::RgbImage, b: &image::RgbImage) -> image::RgbImage {
+    let w = a.width().max(b.width());
+    let h = a.height() + b.height() + 8;
+    let mut img = image::RgbImage::from_pixel(w, h, image::Rgb([0x14, 0x14, 0x14]));
+    for y in 0..a.height() {
+        for x in 0..a.width() {
+            img.put_pixel(x, y, *a.get_pixel(x, y));
+        }
+    }
+    let y0 = a.height() + 8;
+    for y in 0..b.height() {
+        for x in 0..b.width() {
+            img.put_pixel(x, y0 + y, *b.get_pixel(x, y));
+        }
+    }
+    img
 }
 
 fn apply_theme(ctx: &egui::Context) {
@@ -384,7 +724,12 @@ fn card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
         .fill(BG_CARD)
         .stroke(Stroke::new(1.0_f32, BORDER))
         .rounding(Rounding::same(8.0))
-        .inner_margin(Margin::same(12.0))
+        .inner_margin(Margin {
+            left: 12.0,
+            right: 12.0,
+            top: 12.0,
+            bottom: 16.0,
+        })
         .show(ui, |ui| {
             ui.label(
                 RichText::new(title.to_uppercase())
@@ -433,6 +778,12 @@ impl eframe::App for CanSimApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         apply_theme(ctx);
         self.poll_worker(ctx);
+        self.poll_walls();
+        self.poll_export(ctx);
+        self.refresh_walls();
+        if self.wall_rx.is_some() {
+            ctx.request_repaint();
+        }
 
         ctx.input(|i| {
             if let Some(f) = i.raw.dropped_files.first() {
@@ -589,7 +940,10 @@ impl eframe::App for CanSimApp {
                                 ui.selectable_value(&mut self.quality, q, q.label());
                             }
                         });
+                        ui.spacing_mut().interact_size.y = 24.0;
+                        ui.spacing_mut().button_padding.y = 5.0;
                         ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.y = 8.0;
                             for s in [
                                 SliceMode::OpenClip,
                                 SliceMode::Angle0,
@@ -599,9 +953,11 @@ impl eframe::App for CanSimApp {
                                 if ui.selectable_label(self.slice == s, s.label()).clicked() {
                                     self.slice = s;
                                     self.preview_dirty = true;
+                                    self.wall_sig.clear();
                                 }
                             }
                         });
+                        ui.add_space(6.0);
                     });
 
                     card(ui, "Virtual Mic", |ui| {
@@ -666,33 +1022,15 @@ impl eframe::App for CanSimApp {
                             .strong(),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if let Some(r) = &self.result_a {
+                        if self.result_a.is_some() {
                             if ghost_button(ui, "CSV").clicked() {
-                                let _ = save_csv(&r.trace, &PathBuf::from("cansim_waveform.csv"));
+                                self.export_csv_dialog();
                             }
                             if ghost_button(ui, "GIF").clicked() {
-                                let _ = save_gif_with_trace(
-                                    &r.frames,
-                                    self.cmap,
-                                    &PathBuf::from("cansim_blast.gif"),
-                                    Some(&r.trace),
-                                    r.mic_z as f32,
-                                    r.mic_r as f32,
-                                    "CanSim",
-                                );
-                            }
-                            if ghost_button(ui, "PNG seq").clicked() {
-                                let _ = save_png_sequence(
-                                    &r.frames,
-                                    self.cmap,
-                                    &PathBuf::from("cansim_frames"),
-                                );
+                                self.begin_export_gif();
                             }
                             if ghost_button(ui, "PNG").clicked() {
-                                if let Some(f) = r.frames.get(self.frame_idx) {
-                                    let img = render_scene(f, self.cmap, true, &self.overlay_for("CanSim"));
-                                    let _ = save_png(&img, &PathBuf::from("cansim_cutaway.png"));
-                                }
+                                self.export_png_dialog();
                             }
                         }
                     });
@@ -778,16 +1116,59 @@ impl eframe::App for CanSimApp {
                                 ui.add(egui::Slider::new(&mut self.frame_idx, 0..=max).text("Timeline"));
                             }
                         });
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let ready = self.has_frames() && !self.exporting;
+                            ui.add_enabled_ui(ready, |ui| {
+                                if accent_button(ui, "Export GIF").clicked() {
+                                    self.begin_export_gif();
+                                }
+                                if ghost_button(ui, "Export Frame (PNG)").clicked() {
+                                    self.export_png_dialog();
+                                }
+                                if ghost_button(ui, "Export CSV").clicked() {
+                                    self.export_csv_dialog();
+                                }
+                            });
+                            if self.exporting {
+                                let label = if self.export_total > 0 {
+                                    format!(
+                                        "Exporting GIF...  {}/{}",
+                                        self.export_done, self.export_total
+                                    )
+                                } else {
+                                    "Exporting GIF...".into()
+                                };
+                                ui.label(RichText::new(label).color(ORANGE).strong());
+                            } else if let Some(path) = &self.saved_path {
+                                status_pill(ui, &format!("Saved to {path}"), STATUS_GOOD);
+                            }
+                        });
                     });
                 ui.add_space(8.0);
 
                 if self.preview_dirty {
                     if let Some(can) = &self.can_a {
-                        let mask = preview_can(can, &self.config());
-                        let img = render_mask_preview(&mask, 2);
-                        self.preview_tex = Some(Self::texture_from_rgb(ctx, "preview", &img));
+                        if self.mode == SimMode::Axisymmetric && self.wall_a.is_none() {
+                            // Wait for the STL wall mask so the preview does not flash stair-stepped cells.
+                            self.preview_tex = None;
+                        } else {
+                            let mask = preview_can(can, &self.config());
+                            let img = if let Some(wall) = &self.wall_a {
+                                let frame = frame_from_mask(&mask);
+                                let mut overlay = SceneOverlay::default();
+                                overlay.title = "Cutaway preview".into();
+                                overlay.wall = Some(wall.clone());
+                                render_scene(&frame, ColorMap::OpenFoamPro, true, &overlay)
+                            } else {
+                                render_mask_preview(&mask, 2)
+                            };
+                            self.preview_tex = Some(Self::texture_from_rgb(ctx, "preview", &img));
+                            self.preview_dirty = false;
+                        }
+                    } else {
+                        self.preview_dirty = false;
                     }
-                    self.preview_dirty = false;
                 }
 
                 Frame::none()
@@ -803,17 +1184,34 @@ impl eframe::App for CanSimApp {
                                 )
                                 .color(TEXT_SECONDARY),
                             );
+                            if self.wall_rx.is_some() && self.wall_a.is_none() {
+                                ui.label(
+                                    RichText::new("Building CAD wall overlay...")
+                                        .color(TEXT_SECONDARY),
+                                );
+                            }
                             if let Some(tex) = &self.preview_tex {
                                 show_fitted_image(ui, tex);
                             }
                         } else if let Some(frame) = self.current_frame().cloned() {
-                            let img = render_scene(
-                                &frame,
-                                self.cmap,
-                                true,
-                                &self.overlay_for("Can A"),
+                            let stamp = format!(
+                                "{}|{}|{:.6}|{}|{}",
+                                self.frame_idx,
+                                self.cmap.label(),
+                                frame.t,
+                                self.wall_a.is_some(),
+                                self.result_a.as_ref().and_then(|r| r.wall.as_ref()).is_some()
                             );
-                            self.view_tex = Some(Self::texture_from_rgb(ctx, "view", &img));
+                            if self.view_stamp != stamp || self.view_tex.is_none() {
+                                let img = render_scene(
+                                    &frame,
+                                    self.cmap,
+                                    true,
+                                    &self.overlay_for("Can A"),
+                                );
+                                self.view_tex = Some(Self::texture_from_rgb(ctx, "view", &img));
+                                self.view_stamp = stamp;
+                            }
                             if let Some(tex) = &self.view_tex {
                                 show_fitted_image(ui, tex);
                             }
@@ -821,14 +1219,27 @@ impl eframe::App for CanSimApp {
                                 if let Some(fb) =
                                     rb.frames.get(self.frame_idx.min(rb.frames.len().saturating_sub(1)))
                                 {
-                                    let mut ov = self.overlay_for("Can B");
-                                    ov.wave_t = rb.trace.t.clone();
-                                    ov.wave_p = rb.trace.p_mic.clone();
-                                    ov.mic_z = rb.mic_z as f32;
-                                    ov.mic_r = rb.mic_r as f32;
-                                    let img_b = render_scene(fb, self.cmap, true, &ov);
-                                    let tex_b = Self::texture_from_rgb(ctx, "viewb", &img_b);
-                                    show_fitted_image(ui, &tex_b);
+                                    let stamp_b = format!(
+                                        "b|{}|{}|{:.6}|{}",
+                                        self.frame_idx,
+                                        self.cmap.label(),
+                                        fb.t,
+                                        rb.wall.is_some()
+                                    );
+                                    if self.view_b_stamp != stamp_b || self.view_b_tex.is_none() {
+                                        let mut ov = self.overlay_for("Can B");
+                                        ov.wave_t = rb.trace.t.clone();
+                                        ov.wave_p = rb.trace.p_mic.clone();
+                                        ov.mic_z = rb.mic_z as f32;
+                                        ov.mic_r = rb.mic_r as f32;
+                                        let img_b = render_scene(fb, self.cmap, true, &ov);
+                                        self.view_b_tex =
+                                            Some(Self::texture_from_rgb(ctx, "viewb", &img_b));
+                                        self.view_b_stamp = stamp_b;
+                                    }
+                                    if let Some(tex_b) = &self.view_b_tex {
+                                        show_fitted_image(ui, tex_b);
+                                    }
                                 }
                             }
                         }

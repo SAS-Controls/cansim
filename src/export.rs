@@ -2,21 +2,31 @@
 
 use crate::metrics::Trace;
 use crate::viz::{render_scene, ColorMap, CutawayFrame, SceneOverlay};
+use crate::walls::WallOverlay;
 use image::codecs::gif::{GifEncoder, Repeat};
-use image::{Delay, Frame, RgbImage};
+use image::{Delay, Frame, Rgb, RgbImage};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 pub fn save_png(img: &RgbImage, path: &Path) -> io::Result<()> {
     if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+        if !dir.as_os_str().is_empty() {
+            fs::create_dir_all(dir)?;
+        }
     }
     img.save(path)
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e))
 }
 
-fn overlay_for(frame: &CutawayFrame, title: &str, min_width: u32) -> SceneOverlay {
+fn overlay_for(
+    frame: &CutawayFrame,
+    title: &str,
+    min_width: u32,
+    wall: Option<Arc<WallOverlay>>,
+) -> SceneOverlay {
+    let _ = frame;
     SceneOverlay {
         title: title.to_string(),
         mic_z: f32::NAN,
@@ -24,27 +34,36 @@ fn overlay_for(frame: &CutawayFrame, title: &str, min_width: u32) -> SceneOverla
         wave_t: Vec::new(),
         wave_p: Vec::new(),
         min_width,
-    }
-    .with_time(frame)
-}
-
-impl SceneOverlay {
-    fn with_time(self, _frame: &CutawayFrame) -> Self {
-        self
+        wall,
     }
 }
 
-pub fn save_png_sequence(frames: &[CutawayFrame], cmap: ColorMap, dir: &Path) -> io::Result<()> {
+pub fn save_png_sequence(
+    frames: &[CutawayFrame],
+    cmap: ColorMap,
+    dir: &Path,
+    wall: Option<Arc<WallOverlay>>,
+) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     for (i, f) in frames.iter().enumerate() {
-        let img = render_scene(f, cmap, true, &overlay_for(f, cmap.label(), 960));
+        let img = render_scene(f, cmap, true, &overlay_for(f, cmap.label(), 960, wall.clone()));
         save_png(&img, &dir.join(format!("frame_{i:04}.png")))?;
     }
     Ok(())
 }
 
 pub fn save_gif(frames: &[CutawayFrame], cmap: ColorMap, path: &Path) -> io::Result<()> {
-    save_gif_with_trace(frames, cmap, path, None, f32::NAN, f32::NAN, "CanSim")
+    save_gif_with_trace(
+        frames,
+        cmap,
+        path,
+        None,
+        f32::NAN,
+        f32::NAN,
+        "CanSim",
+        None,
+        |_, _| {},
+    )
 }
 
 pub fn save_gif_with_trace(
@@ -55,12 +74,16 @@ pub fn save_gif_with_trace(
     mic_z: f32,
     mic_r: f32,
     title: &str,
+    wall: Option<Arc<WallOverlay>>,
+    mut progress: impl FnMut(usize, usize),
 ) -> io::Result<()> {
     if frames.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no frames"));
     }
     if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+        if !dir.as_os_str().is_empty() {
+            fs::create_dir_all(dir)?;
+        }
     }
     let file = File::create(path)?;
     let mut enc = GifEncoder::new(file);
@@ -69,7 +92,9 @@ pub fn save_gif_with_trace(
     // Target ~28 FPS playback of the recorded transient.
     let target = 96usize;
     let step = (frames.len() / target).max(1);
-    for f in frames.iter().step_by(step) {
+    let picked: Vec<&CutawayFrame> = frames.iter().step_by(step).collect();
+    let total = picked.len().max(1);
+    for (i, f) in picked.iter().enumerate() {
         let overlay = SceneOverlay {
             title: title.to_string(),
             mic_z,
@@ -77,19 +102,114 @@ pub fn save_gif_with_trace(
             wave_t: trace.map(|t| t.t.clone()).unwrap_or_default(),
             wave_p: trace.map(|t| t.p_mic.clone()).unwrap_or_default(),
             min_width: 960,
+            wall: wall.clone(),
         };
         let rgb = render_scene(f, cmap, true, &overlay);
         let rgba = image::DynamicImage::ImageRgb8(rgb).into_rgba8();
         let frame = Frame::from_parts(rgba, 0, 0, Delay::from_numer_denom_ms(36, 1));
         enc.encode_frame(frame)
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        progress(i + 1, total);
     }
     Ok(())
 }
 
+/// Stack Can A over Can B for a compare-mode animation.
+pub fn save_compare_gif(
+    frames_a: &[CutawayFrame],
+    frames_b: &[CutawayFrame],
+    cmap: ColorMap,
+    path: &Path,
+    trace_a: &Trace,
+    trace_b: &Trace,
+    mic_a: (f32, f32),
+    mic_b: (f32, f32),
+    wall_a: Option<Arc<WallOverlay>>,
+    wall_b: Option<Arc<WallOverlay>>,
+    mut progress: impl FnMut(usize, usize),
+) -> io::Result<()> {
+    if frames_a.is_empty() || frames_b.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "no frames"));
+    }
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            fs::create_dir_all(dir)?;
+        }
+    }
+    let file = File::create(path)?;
+    let mut enc = GifEncoder::new(file);
+    enc.set_repeat(Repeat::Infinite)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    let n = frames_a.len().min(frames_b.len());
+    let target = 96usize;
+    let step = (n / target).max(1);
+    let indices: Vec<usize> = (0..n).step_by(step).collect();
+    let total = indices.len().max(1);
+    for (k, &i) in indices.iter().enumerate() {
+        let ia = render_scene(
+            &frames_a[i],
+            cmap,
+            true,
+            &SceneOverlay {
+                title: "Can A".into(),
+                mic_z: mic_a.0,
+                mic_r: mic_a.1,
+                wave_t: trace_a.t.clone(),
+                wave_p: trace_a.p_mic.clone(),
+                min_width: 960,
+                wall: wall_a.clone(),
+            },
+        );
+        let ib = render_scene(
+            &frames_b[i.min(frames_b.len() - 1)],
+            cmap,
+            true,
+            &SceneOverlay {
+                title: "Can B".into(),
+                mic_z: mic_b.0,
+                mic_r: mic_b.1,
+                wave_t: trace_b.t.clone(),
+                wave_p: trace_b.p_mic.clone(),
+                min_width: 960,
+                wall: wall_b.clone(),
+            },
+        );
+        let rgb = stack_vertical(&ia, &ib);
+        let rgba = image::DynamicImage::ImageRgb8(rgb).into_rgba8();
+        let frame = Frame::from_parts(rgba, 0, 0, Delay::from_numer_denom_ms(36, 1));
+        enc.encode_frame(frame)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        progress(k + 1, total);
+    }
+    Ok(())
+}
+
+fn stack_vertical(a: &RgbImage, b: &RgbImage) -> RgbImage {
+    let w = a.width().max(b.width());
+    let h = a.height() + b.height() + 8;
+    let mut img = RgbImage::from_pixel(w, h, Rgb([0x14, 0x14, 0x14]));
+    blit(&mut img, a, 0, 0);
+    blit(&mut img, b, 0, a.height() + 8);
+    img
+}
+
+fn blit(dst: &mut RgbImage, src: &RgbImage, x0: u32, y0: u32) {
+    for y in 0..src.height() {
+        for x in 0..src.width() {
+            let xd = x0 + x;
+            let yd = y0 + y;
+            if xd < dst.width() && yd < dst.height() {
+                dst.put_pixel(xd, yd, *src.get_pixel(x, y));
+            }
+        }
+    }
+}
+
 pub fn save_csv(trace: &Trace, path: &Path) -> io::Result<()> {
     if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+        if !dir.as_os_str().is_empty() {
+            fs::create_dir_all(dir)?;
+        }
     }
     let mut f = File::create(path)?;
     writeln!(f, "t_s,p_mic_Pa,dp_mic_Pa,p_breech_Pa,v_exit_m_s")?;
