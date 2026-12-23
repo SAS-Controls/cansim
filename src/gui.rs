@@ -804,12 +804,7 @@ impl eframe::App for CanSimApp {
                                 .color(TEXT_SECONDARY),
                             );
                             if let Some(tex) = &self.preview_tex {
-                                let avail = ui.available_size();
-                                ui.add(
-                                    egui::Image::new(tex)
-                                        .max_size(avail)
-                                        .maintain_aspect_ratio(true),
-                                );
+                                show_fitted_image(ui, tex);
                             }
                         } else if let Some(frame) = self.current_frame().cloned() {
                             let img = render_scene(
@@ -820,12 +815,7 @@ impl eframe::App for CanSimApp {
                             );
                             self.view_tex = Some(Self::texture_from_rgb(ctx, "view", &img));
                             if let Some(tex) = &self.view_tex {
-                                let avail = ui.available_size();
-                                ui.add(
-                                    egui::Image::new(tex)
-                                        .max_size(avail)
-                                        .maintain_aspect_ratio(true),
-                                );
+                                show_fitted_image(ui, tex);
                             }
                             if let Some(rb) = &self.result_b {
                                 if let Some(fb) =
@@ -838,18 +828,26 @@ impl eframe::App for CanSimApp {
                                     ov.mic_r = rb.mic_r as f32;
                                     let img_b = render_scene(fb, self.cmap, true, &ov);
                                     let tex_b = Self::texture_from_rgb(ctx, "viewb", &img_b);
-                                    let avail = ui.available_size();
-                                    ui.add(
-                                        egui::Image::new(&tex_b)
-                                            .max_size(avail)
-                                            .maintain_aspect_ratio(true),
-                                    );
+                                    show_fitted_image(ui, &tex_b);
                                 }
                             }
                         }
                     });
             });
     }
+}
+
+fn show_fitted_image(ui: &mut egui::Ui, tex: &TextureHandle) {
+    let avail = ui.available_size();
+    let size = tex.size_vec2();
+    let scale = (avail.x / size.x.max(1.0))
+        .min(avail.y / size.y.max(1.0))
+        .clamp(0.2, 4.0);
+    ui.add(
+        egui::Image::new(tex)
+            .fit_to_exact_size(size * scale)
+            .maintain_aspect_ratio(true),
+    );
 }
 
 fn metrics_ui(ui: &mut egui::Ui, title: &str, m: &Metrics) {
