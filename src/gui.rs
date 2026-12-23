@@ -124,6 +124,7 @@ pub struct CanSimApp {
     view_stamp: String,
     view_b_stamp: String,
     theme_ready: bool,
+    help_open: bool,
 }
 
 impl Default for CanSimApp {
@@ -181,6 +182,7 @@ impl Default for CanSimApp {
             view_stamp: String::new(),
             view_b_stamp: String::new(),
             theme_ready: false,
+            help_open: false,
         }
     }
 }
@@ -953,6 +955,9 @@ impl eframe::App for CanSimApp {
         if ctx.input(|i| !i.raw.dropped_files.is_empty()) {
             self.invalidate_preview();
         }
+        if self.help_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.help_open = false;
+        }
 
         if self.play {
             if let Some(r) = &self.result_a {
@@ -994,6 +999,12 @@ impl eframe::App for CanSimApp {
                             status_pill(ui, "IDLE", TEXT_MUTED);
                         }
                         ui.label(RichText::new(&self.status).size(12.0).color(TEXT_PRIMARY));
+                        if ghost_button(ui, "? Help")
+                            .on_hover_text("Open the CanSim Help and Settings Guide. Esc closes it.")
+                            .clicked()
+                        {
+                            self.help_open = true;
+                        }
                     });
                 });
             });
@@ -1006,10 +1017,16 @@ impl eframe::App for CanSimApp {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     card(ui, "Geometry", |ui| {
                         ui.horizontal(|ui| {
-                            if accent_button(ui, "Browse A").clicked() {
+                            if accent_button(ui, "Browse A")
+                                .on_hover_text("Load the primary suppressor STL. CanSim orients the breech to the left and the muzzle to the right.")
+                                .clicked()
+                            {
                                 self.browse(false);
                             }
-                            if ghost_button(ui, "Browse B").clicked() {
+                            if ghost_button(ui, "Browse B")
+                                .on_hover_text("Load a second suppressor STL and turn on Compare A vs B so both cans can be screened side by side.")
+                                .clicked()
+                            {
                                 self.compare = true;
                                 self.browse(true);
                             }
@@ -1021,7 +1038,8 @@ impl eframe::App for CanSimApp {
                                     .color(TEXT_SECONDARY),
                             );
                         }
-                        ui.checkbox(&mut self.compare, "Compare A vs B");
+                        ui.checkbox(&mut self.compare, "Compare A vs B")
+                            .on_hover_text("Show Can A and Can B together. Use the same ammo, barrel, mic distance, and mic angle so the relative dB difference is meaningful.");
                         if self.compare {
                             if let Some(p) = &self.path_b {
                                 ui.label(
@@ -1034,19 +1052,30 @@ impl eframe::App for CanSimApp {
                                 );
                             }
                         }
-                        if ghost_button(ui, "Flip Breech / Muzzle").clicked() {
+                        if ghost_button(ui, "Flip Breech / Muzzle")
+                            .on_hover_text("Swap the ends if the cutaway shows the muzzle on the left. The blast must enter at the breech and exit at the muzzle.")
+                            .clicked()
+                        {
                             self.flip = !self.flip;
                             self.invalidate_preview();
                         }
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Axis").color(TEXT_SECONDARY).size(11.0));
-                            if ui.selectable_label(self.axis_override.is_none(), "Auto").clicked() {
+                            ui.label(RichText::new("Axis").color(TEXT_SECONDARY).size(11.0))
+                                .on_hover_text("Choose which STL axis is the bore. Auto uses the longest bounding-box axis.");
+                            if ui
+                                .selectable_label(self.axis_override.is_none(), "Auto")
+                                .on_hover_text("Detect the bore axis automatically from the longest STL dimension.")
+                                .clicked()
+                            {
                                 self.axis_override = None;
                                 self.invalidate_preview();
                             }
                             for (i, name) in [(0, "X"), (1, "Y"), (2, "Z")] {
                                 if ui
                                     .selectable_label(self.axis_override == Some(i), name)
+                                    .on_hover_text(format!(
+                                        "Force the suppressor bore to follow the STL {name} axis."
+                                    ))
                                     .clicked()
                                 {
                                     self.axis_override = Some(i);
@@ -1064,25 +1093,37 @@ impl eframe::App for CanSimApp {
                                 for a in AmmoPreset::ALL {
                                     ui.selectable_value(&mut self.ammo, a, a.label());
                                 }
-                            });
-                        ui.add(egui::Slider::new(&mut self.barrel_in, 3.0..=20.0).text("Barrel in"));
+                            })
+                            .response
+                            .on_hover_text("Sets a realistic muzzle uncorking pressure, propellant gas temperature, and blowdown decay for the selected cartridge.");
+                        ui.add(egui::Slider::new(&mut self.barrel_in, 3.0..=20.0).text("Barrel in"))
+                            .on_hover_text("Shorter barrel: higher uncorking pressure and a sharper blast. Longer barrel: lower uncorking pressure as the gas has more time to expand.");
                         if self.ammo == AmmoPreset::Custom {
-                            ui.add(egui::Slider::new(&mut self.custom_p_bar, 2.0..=600.0).text("Peak bar"));
-                            ui.add(egui::Slider::new(&mut self.custom_t, 400.0..=3200.0).text("Gas T K"));
-                            ui.add(egui::Slider::new(&mut self.custom_tau_ms, 0.4..=3.0).text("tau ms"));
-                            ui.add(egui::Slider::new(&mut self.custom_bore_mm, 4.0..=12.0).text("Bore mm"));
+                            ui.add(egui::Slider::new(&mut self.custom_p_bar, 2.0..=600.0).text("Peak bar"))
+                                .on_hover_text("Custom muzzle uncorking pressure in bar.");
+                            ui.add(egui::Slider::new(&mut self.custom_t, 400.0..=3200.0).text("Gas T K"))
+                                .on_hover_text("Custom propellant gas temperature in kelvin.");
+                            ui.add(egui::Slider::new(&mut self.custom_tau_ms, 0.4..=3.0).text("tau ms"))
+                                .on_hover_text("Custom blowdown decay time. Smaller tau makes the pressure drop faster.");
+                            ui.add(egui::Slider::new(&mut self.custom_bore_mm, 4.0..=12.0).text("Bore mm"))
+                                .on_hover_text("Custom bore diameter used for the barrel stub and preview.");
                         }
                     });
 
                     card(ui, "Solver", |ui| {
                         ui.horizontal(|ui| {
-                            ui.selectable_value(&mut self.mode, SimMode::Axisymmetric, "2D Axi");
-                            ui.selectable_value(&mut self.mode, SimMode::Full3D, "3D");
+                            ui.selectable_value(&mut self.mode, SimMode::Axisymmetric, "2D Axi")
+                                .on_hover_text("Fast high-resolution 2D axisymmetric slice. Best for screening baffle count, cone angle, spacing, and blast-chamber volume.");
+                            ui.selectable_value(&mut self.mode, SimMode::Full3D, "3D")
+                                .on_hover_text("Full 3D voxel solver. Captures asymmetric single-side clips, round ports, and helical lattices at a coarser resolution.");
                         });
                         ui.horizontal(|ui| {
-                            for q in [Quality::Fast, Quality::Standard, Quality::High] {
-                                ui.selectable_value(&mut self.quality, q, q.label());
-                            }
+                            ui.selectable_value(&mut self.quality, Quality::Fast, Quality::Fast.label())
+                                .on_hover_text("2D grid cell size 0.50 mm. Fastest screening run. Crisp CAD walls still render.");
+                            ui.selectable_value(&mut self.quality, Quality::Standard, Quality::Standard.label())
+                                .on_hover_text("2D grid cell size 0.35 mm. Default balance of speed and blast detail. Crisp CAD walls still render.");
+                            ui.selectable_value(&mut self.quality, Quality::High, Quality::High.label())
+                                .on_hover_text("2D grid cell size 0.25 mm. Finest 2D mesh. Crisp CAD walls still render.");
                         });
                         ui.spacing_mut().interact_size.y = 24.0;
                         ui.spacing_mut().button_padding.y = 5.0;
@@ -1094,7 +1135,17 @@ impl eframe::App for CanSimApp {
                                 SliceMode::Angle90,
                                 SliceMode::AzimuthalAverage,
                             ] {
-                                if ui.selectable_label(self.slice == s, s.label()).clicked() {
+                                let tip = match s {
+                                    SliceMode::OpenClip => "Keeps clips, ports, and lattice passages open in the 2D cutaway.",
+                                    SliceMode::Angle0 => "Literal flat X-Z cut through the suppressor.",
+                                    SliceMode::Angle90 => "Literal flat Y-Z cut through the suppressor.",
+                                    SliceMode::AzimuthalAverage => "360 degree circumferential average of the solid wall.",
+                                };
+                                if ui
+                                    .selectable_label(self.slice == s, s.label())
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                {
                                     self.slice = s;
                                     self.invalidate_preview();
                                 }
@@ -1104,13 +1155,18 @@ impl eframe::App for CanSimApp {
                     });
 
                     card(ui, "Virtual Mic", |ui| {
-                        ui.add(egui::Slider::new(&mut self.mic_mm, 30.0..=300.0).text("Distance mm"));
-                        ui.add(egui::Slider::new(&mut self.mic_deg, 0.0..=90.0).text("Angle deg"));
+                        ui.add(egui::Slider::new(&mut self.mic_mm, 30.0..=300.0).text("Distance mm"))
+                            .on_hover_text("Distance from the muzzle exit to the exterior probe. Keep this identical when comparing two cans.");
+                        ui.add(egui::Slider::new(&mut self.mic_deg, 0.0..=90.0).text("Angle deg"))
+                            .on_hover_text("0 deg is straight downrange in the jet. 90 deg is beside the muzzle and is the default. Angles past 90 deg would face back toward the shooter's ear.");
                     });
 
                     ui.horizontal(|ui| {
                         if !self.running {
-                            if accent_button(ui, "Run").clicked() {
+                            if accent_button(ui, "Run")
+                                .on_hover_text("Build the mesh and run the muzzle-blast solve for the loaded STL, ammo, and mic settings.")
+                                .clicked()
+                            {
                                 self.start_run();
                             }
                         } else if ui
@@ -1166,13 +1222,22 @@ impl eframe::App for CanSimApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if self.result_a.is_some() {
-                            if ghost_button(ui, "CSV").clicked() {
+                            if ghost_button(ui, "CSV")
+                                .on_hover_text("Save the virtual-mic overpressure waveform as a CSV.")
+                                .clicked()
+                            {
                                 self.export_csv_dialog();
                             }
-                            if ghost_button(ui, "GIF").clicked() {
+                            if ghost_button(ui, "GIF")
+                                .on_hover_text("Export the current view as an animated GIF.")
+                                .clicked()
+                            {
                                 self.begin_export_gif();
                             }
-                            if ghost_button(ui, "PNG").clicked() {
+                            if ghost_button(ui, "PNG")
+                                .on_hover_text("Save the current cutaway frame as a PNG.")
+                                .clicked()
+                            {
                                 self.export_png_dialog();
                             }
                         }
@@ -1230,47 +1295,71 @@ impl eframe::App for CanSimApp {
                     .inner_margin(Margin::same(8.0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            if accent_button(ui, if self.play { "Pause" } else { "Play" }).clicked() {
+                            if accent_button(ui, if self.play { "Pause" } else { "Play" })
+                                .on_hover_text("Play or pause the saved blast frames after a run.")
+                                .clicked()
+                            {
                                 self.play = !self.play;
                                 self.last_tick = Instant::now();
                             }
-                            if ghost_button(ui, "<").clicked() {
+                            if ghost_button(ui, "<")
+                                .on_hover_text("Step back one frame.")
+                                .clicked()
+                            {
                                 self.play = false;
                                 self.frame_idx = self.frame_idx.saturating_sub(1);
                             }
-                            if ghost_button(ui, ">").clicked() {
+                            if ghost_button(ui, ">")
+                                .on_hover_text("Step forward one frame.")
+                                .clicked()
+                            {
                                 self.play = false;
                                 if let Some(r) = &self.result_a {
                                     self.frame_idx =
                                         (self.frame_idx + 1).min(r.frames.len().saturating_sub(1));
                                 }
                             }
-                            ui.checkbox(&mut self.loop_play, "Loop");
-                            ui.add(egui::Slider::new(&mut self.play_speed, 0.25..=4.0).text("Speed"));
+                            ui.checkbox(&mut self.loop_play, "Loop")
+                                .on_hover_text("Restart playback from the first frame when the timeline ends.");
+                            ui.add(egui::Slider::new(&mut self.play_speed, 0.25..=4.0).text("Speed"))
+                                .on_hover_text("Playback speed multiplier.");
                             egui::ComboBox::from_id_salt("cmap")
                                 .selected_text(self.cmap.label())
                                 .width(280.0)
                                 .show_ui(ui, |ui| {
                                     for c in ColorMap::ALL {
-                                        ui.selectable_value(&mut self.cmap, c, c.label());
+                                        ui.selectable_value(&mut self.cmap, c, c.label())
+                                            .on_hover_text(colormap_tip(c));
                                     }
-                                });
+                                })
+                                .response
+                                .on_hover_text(colormap_tip(self.cmap));
                             if let Some(r) = &self.result_a {
                                 let max = r.frames.len().saturating_sub(1);
-                                ui.add(egui::Slider::new(&mut self.frame_idx, 0..=max).text("Timeline"));
+                                ui.add(egui::Slider::new(&mut self.frame_idx, 0..=max).text("Timeline"))
+                                    .on_hover_text("Scrub through the saved blast frames.");
                             }
                         });
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
                             let ready = self.has_frames() && !self.exporting;
                             ui.add_enabled_ui(ready, |ui| {
-                                if accent_button(ui, "Export GIF").clicked() {
+                                if accent_button(ui, "Export GIF")
+                                    .on_hover_text("Export the current view as an animated GIF, including Compare and 3-Panel layouts.")
+                                    .clicked()
+                                {
                                     self.begin_export_gif();
                                 }
-                                if ghost_button(ui, "Export Frame (PNG)").clicked() {
+                                if ghost_button(ui, "Export Frame (PNG)")
+                                    .on_hover_text("Save the current cutaway frame as a PNG.")
+                                    .clicked()
+                                {
                                     self.export_png_dialog();
                                 }
-                                if ghost_button(ui, "Export CSV").clicked() {
+                                if ghost_button(ui, "Export CSV")
+                                    .on_hover_text("Save the virtual-mic overpressure waveform as a CSV.")
+                                    .clicked()
+                                {
                                     self.export_csv_dialog();
                                 }
                             });
@@ -1448,6 +1537,40 @@ impl eframe::App for CanSimApp {
                     });
             });
 
+        if self.help_open {
+            let mut open = self.help_open;
+            egui::Window::new("CanSim Help & Settings Guide")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(640.0)
+                .default_height(560.0)
+                .frame(
+                    Frame::none()
+                        .fill(BG_MEDIUM)
+                        .stroke(Stroke::new(1.0_f32, BORDER))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::same(14.0)),
+                )
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            help_guide(ui);
+                            ui.add_space(8.0);
+                            if ghost_button(ui, "Close")
+                                .on_hover_text("Close this guide. Esc also closes it.")
+                                .clicked()
+                            {
+                                self.help_open = false;
+                            }
+                        });
+                });
+            if !open {
+                self.help_open = false;
+            }
+        }
+
         // Path, slice, flip, and compare can change after the first refresh.
         // Start the background job in this same frame so a file dialog does not
         // leave the preview stale until the next mouse move.
@@ -1468,6 +1591,128 @@ impl eframe::App for CanSimApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(40));
         }
     }
+}
+
+fn colormap_tip(cmap: ColorMap) -> &'static str {
+    match cmap {
+        ColorMap::OpenFoamPro => {
+            "OpenFOAM Pro: gas speed in m/s with a Turbo colormap and light Schlieren edge contrast."
+        }
+        ColorMap::ThreePanel => {
+            "3-Panel: synced Pressure, Velocity, and Numerical Schlieren stacked in one view."
+        }
+        ColorMap::LogOverpressure | ColorMap::Pressure => {
+            "Pressure: blast overpressure on a log scale so the muzzle pulse and the weaker far field both stay visible."
+        }
+        ColorMap::Velocity => "Velocity: local gas speed in m/s.",
+        ColorMap::Schlieren => {
+            "Numerical Schlieren: density-gradient magnitude, the same kind of picture a shadowgraph records."
+        }
+        ColorMap::Mach => "Mach: local gas speed divided by the local sound speed.",
+        ColorMap::Temperature => "Temperature: gas temperature in kelvin.",
+        ColorMap::Overpressure => "Overpressure: signed pressure change from ambient, in bar.",
+    }
+}
+
+fn help_heading(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(8.0);
+    ui.label(RichText::new(title).size(15.0).color(TEXT_PRIMARY).strong());
+    ui.add_space(4.0);
+}
+
+fn help_body(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).size(13.0).color(TEXT_SECONDARY));
+}
+
+fn help_guide(ui: &mut egui::Ui) {
+    ui.label(
+        RichText::new("CanSim Help & Settings Guide")
+            .size(18.0)
+            .color(TEXT_PRIMARY)
+            .strong(),
+    );
+    help_body(
+        ui,
+        "Hover any control for a short explanation. This guide covers the same settings in shooter language.",
+    );
+
+    help_heading(ui, "Quick Start");
+    help_body(
+        ui,
+        "1. Load a suppressor STL with Browse A. Confirm the breech is on the left and the muzzle is on the right. Use Flip Breech / Muzzle or Axis if the cutaway is reversed.",
+    );
+    help_body(
+        ui,
+        "2. Pick the ammo preset and barrel length. Those set the muzzle uncorking pressure, gas temperature, and blowdown.",
+    );
+    help_body(
+        ui,
+        "3. Leave the virtual mic at the same distance and angle for every can you want to compare, then click Run.",
+    );
+    help_body(
+        ui,
+        "4. After the solve, play the frames, switch views, and export a GIF, PNG, or CSV. Load STL B and enable Compare A vs B to screen two designs together.",
+    );
+
+    help_heading(ui, "Solver Modes");
+    help_body(
+        ui,
+        "2D Axi is a fast high-resolution axisymmetric slice. Use it to screen baffle count, cone angle, spacing, and blast-chamber volume.",
+    );
+    help_body(
+        ui,
+        "3D is the full voxel solver. It captures asymmetric single-side clips, round ports, and helical lattices, at a coarser resolution than 2D Axi.",
+    );
+    help_body(
+        ui,
+        "Fast, Standard, and High set the 2D grid cell size to 0.50 mm, 0.35 mm, and 0.25 mm. Crisp CAD walls render in all three.",
+    );
+    help_body(
+        ui,
+        "Open clips keeps clips, ports, and lattice passages open in the 2D cutaway. Slice 0 deg and Slice 90 deg are literal flat X-Z and Y-Z cuts. Azimuthal average is a 360 degree circumferential average of the solid wall.",
+    );
+
+    help_heading(ui, "Virtual Mic Placement");
+    help_body(
+        ui,
+        "Distance mm is the range from the muzzle exit to the exterior probe. Keep it identical between cans.",
+    );
+    help_body(
+        ui,
+        "Angle deg: 0 deg is straight downrange in the jet, 90 deg is beside the muzzle and is the default, and angles past 90 deg face back toward the shooter's ear. The control currently runs from 0 to 90 deg, so 90 deg is the side-of-muzzle reading.",
+    );
+
+    help_heading(ui, "Reading the Views");
+    help_body(
+        ui,
+        "OpenFOAM Pro shows gas speed in m/s with a Turbo colormap and light Schlieren edge contrast.",
+    );
+    help_body(
+        ui,
+        "3-Panel stacks synced Pressure, Velocity, and Numerical Schlieren in one view, with the mic waveform underneath.",
+    );
+    help_body(
+        ui,
+        "Pressure views show blast overpressure. Log Pressure keeps both the sharp muzzle pulse and the weaker far field readable. Velocity is gas speed. Numerical Schlieren is the density-gradient picture, similar to a shadowgraph. Mach and Temperature show local Mach number and gas temperature.",
+    );
+
+    help_heading(ui, "Reading the Metrics");
+    help_body(
+        ui,
+        "Positive Peak Overpressure +OP is the highest pressure above ambient at the mic, reported in pascals and dB SPL.",
+    );
+    help_body(
+        ui,
+        "Total Swing is the full pressure excursion, the largest absolute change from ambient, including the negative phase.",
+    );
+    help_body(
+        ui,
+        "Exit Jet m/s is the peak gas speed leaving the muzzle. Breech Backpressure Impulse is the pressure-time load at the breech, in Pa.s, with the peak breech pressure beside it.",
+    );
+    help_body(
+        ui,
+        "Absolute dB numbers move with ammo, barrel, mic distance, and mic angle. The relative delta dB between two cans, run with the same settings, is the most reliable comparison.",
+    );
 }
 
 fn show_fitted_image(ui: &mut egui::Ui, tex: &TextureHandle) {
