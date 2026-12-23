@@ -945,11 +945,25 @@ fn waveform_ui(ui: &mut egui::Ui, t: &[f64], p: &[f64], play_t: f64, color: Colo
     );
 }
 
+fn app_icon() -> egui::IconData {
+    let bytes = include_bytes!("../assets/cansim_256.png");
+    let img = image::load_from_memory(bytes)
+        .expect("CanSim icon")
+        .into_rgba8();
+    let (width, height) = img.dimensions();
+    egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    }
+}
+
 pub fn run_gui() -> eframe::Result<()> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 920.0])
-            .with_title("CanSim"),
+            .with_title("CanSim")
+            .with_icon(app_icon()),
         ..Default::default()
     };
     eframe::run_native(
