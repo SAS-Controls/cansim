@@ -4,16 +4,19 @@
 //! mesh axis center, so baffle cones and threads draw as CAD edges instead of
 //! voxel stairs or an azimuthal smear.
 
-use crate::mesh::{plane_angle_for, LoadedCan, SliceMode};
+use crate::mesh::{clamp_slice_angle_deg, plane_angle_for, LoadedCan, SliceMode};
 use crate::stl::Tri;
 use rayon::prelude::*;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 const PITCH: f32 = 0.00008;
 const STUB: f32 = 0.020;
-/// Bridge slice-segment endpoints closer than this so a microscopic STL seam
-/// cannot leak the exterior flood or break a closed loop. 0.05 mm.
-const LOOP_GAP: f32 = 0.00005;
+/// Weld slice-segment endpoints closer than this so a microscopic STL seam
+/// cannot split one wall into two crossings. 0.05 mm, enough for a 0.02 mm gap
+/// and fine enough to keep thread teeth apart.
+const SNAP_GAP: f32 = 0.00005;
+/// Vertices closer than this to the cutting plane count as on-plane.
+const PLANE_EPS: f32 = 1.0e-7;
 
 #[derive(Clone, Debug)]
 pub struct WallOverlay {
@@ -23,6 +26,8 @@ pub struct WallOverlay {
     pub nz: usize,
     pub nr: usize,
     pub solid: Vec<bool>,
+    /// Raster of every plane-triangle segment. Empty after a `.cansim` load.
+    pub outline: Vec<bool>,
 }
 
 impl WallOverlay {
@@ -47,7 +52,27 @@ impl WallOverlay {
         self.solid[self.idx(iz, ir)]
     }
 
+    pub fn outline_hit(&self, z: f32, r: f32) -> bool {
+        if self.outline.len() != self.solid.len() {
+            return false;
+        }
+        let r = r.abs();
+        let iz = ((z - self.z0) / self.dz).floor() as i32;
+        let ir = (r / self.dr).floor() as i32;
+        if iz < 0 || ir < 0 {
+            return false;
+        }
+        let (iz, ir) = (iz as usize, ir as usize);
+        if iz >= self.nz || ir >= self.nr {
+            return false;
+        }
+        self.outline[self.idx(iz, ir)]
+    }
+
     pub fn edge(&self, z: f32, r: f32) -> bool {
+        if self.outline_hit(z, r) {
+            return true;
+        }
         if !self.sample(z, r) {
             return false;
         }
@@ -58,6 +83,13 @@ impl WallOverlay {
             || !self.sample(z, r - dr)
             || !self.sample(z, (r + dr).max(0.0))
     }
+}
+
+/// Slice-plane normal and in-plane radial axis. Both stay orthogonal to +Z.
+pub fn slice_plane_axes(angle_deg: f32) -> ([f32; 3], [f32; 3]) {
+    let th = clamp_slice_angle_deg(angle_deg).to_radians();
+    let (ct, st) = (th.cos(), th.sin());
+    ([-st, ct, 0.0], [ct, st, 0.0])
 }
 
 pub fn build_wall_overlay(can: &LoadedCan, mode: SliceMode, bore_r: f32) -> WallOverlay {
@@ -90,6 +122,7 @@ pub fn build_wall_overlay_angled(
     let nz = (((z1 - z0) / dz).ceil() as usize).max(8);
     let nr = ((r_max / dr).ceil() as usize).max(8);
     let mut solid = vec![false; nz * nr];
+    let mut outline = vec![false; nz * nr];
 
     match mode {
         SliceMode::AzimuthalAverage => {
@@ -101,7 +134,7 @@ pub fn build_wall_overlay_angled(
         // 0° is the X-Z plane and 90° is the Y-Z plane.
         SliceMode::Angle0 | SliceMode::Angle90 | SliceMode::OpenClip => {
             let angle = plane_angle_for(mode, angle_deg);
-            fill_plane_slice_angle(can, angle, z0, dz, dr, nz, nr, &mut solid);
+            fill_plane_slice_angle(can, angle, z0, dz, dr, nz, nr, &mut solid, &mut outline);
         }
     }
     paint_stub(can, bore_r, insert_m, z0, dz, dr, nz, nr, &mut solid);
@@ -116,6 +149,7 @@ pub fn build_wall_overlay_angled(
         nz,
         nr,
         solid,
+        outline,
     }
 }
 
@@ -205,12 +239,13 @@ fn fill_plane_slice_angle(
     nz: usize,
     nr: usize,
     solid: &mut [bool],
+    outline: &mut [bool],
 ) {
     // Slice the true bbox/axis center. STLs are often stored in the positive
     // octant, so the plane is not the world origin.
     let (cx, cy) = axis_center(can);
-    let th = angle_deg.to_radians();
-    let (ct, st) = (th.cos(), th.sin());
+    let (_n, u) = slice_plane_axes(angle_deg);
+    let (ct, st) = (u[0], u[1]);
     let mut segs: Vec<([f32; 2], [f32; 2])> = Vec::new();
     for t in &can.tris {
         if let Some((a, b)) = tri_plane_segment_angle(t, cx, cy, ct, st) {
@@ -220,31 +255,12 @@ fn fill_plane_slice_angle(
         }
     }
 
-    let loops = chain_closed_loops(&segs, LOOP_GAP);
-    let mut fill = vec![false; nz * nr];
-    fill_even_odd(&loops, z0, dz, dr, nz, nr, &mut fill);
-
-    let mut barrier = vec![false; nz * nr];
+    // Keep every unique segment. Loop closure is never a keep/discard test.
+    let segs = dedup_slice_segments(&segs, SNAP_GAP);
     for (a, b) in &segs {
-        raster_slice_segment(&mut barrier, nz, nr, z0, dz, dr, *a, *b);
+        raster_slice_segment(outline, nz, nr, z0, dz, dr, *a, *b);
     }
-
-    // flooded[i] is true where the exterior flood cannot reach.
-    let mut flooded = vec![false; nz * nr];
-    flood_slice_air(&barrier, nz, nr, &mut flooded);
-    if loops.is_empty() {
-        // No closed contour: fall back to the sealed-barrier flood.
-        solid.copy_from_slice(&flooded);
-        return;
-    }
-    // Polygon fill is the metal. Cells the exterior flood reaches stay air,
-    // so a microscopic seam cannot leave the bore solid. Barrier stamps are
-    // not painted solid by themselves, so a stray segment cannot draw a
-    // hairline across the muzzle.
-    for i in 0..solid.len() {
-        let exterior_air = !flooded[i];
-        solid[i] = fill[i] && !exterior_air;
-    }
+    fill_scanline_segments(&segs, z0, dz, dr, nz, nr, solid);
 }
 
 /// Keep the +radial half of the center plane. Folding the opposite half onto
@@ -315,12 +331,15 @@ fn dist2(a: [f32; 2], b: [f32; 2]) -> f32 {
     dz * dz + dr * dr
 }
 
-fn chain_closed_loops(segs: &[([f32; 2], [f32; 2])], gap: f32) -> Vec<Vec<[f32; 2]>> {
+/// Weld nearby endpoints and drop duplicate undirected segments.
+/// Coincident triangle edges stay in the slice; they are never chained away.
+fn dedup_slice_segments(segs: &[([f32; 2], [f32; 2])], gap: f32) -> Vec<([f32; 2], [f32; 2])> {
     let gap2 = gap * gap;
     let cell = gap.max(1.0e-6);
     let mut pts: Vec<[f32; 2]> = Vec::new();
     let mut bins: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
-    let mut edges: Vec<(usize, usize)> = Vec::new();
+    let mut seen: HashSet<(usize, usize)> = HashSet::new();
+    let mut out = Vec::with_capacity(segs.len());
 
     let key = |p: [f32; 2]| -> (i32, i32) {
         ((p[0] / cell).floor() as i32, (p[1] / cell).floor() as i32)
@@ -348,68 +367,20 @@ fn chain_closed_loops(segs: &[([f32; 2], [f32; 2])], gap: f32) -> Vec<Vec<[f32; 
     for (a, b) in segs {
         let ia = intern(*a, &mut pts, &mut bins);
         let ib = intern(*b, &mut pts, &mut bins);
-        if ia != ib {
-            edges.push((ia, ib));
-        }
-    }
-
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); pts.len()];
-    for (ei, (a, b)) in edges.iter().enumerate() {
-        adj[*a].push(ei);
-        adj[*b].push(ei);
-    }
-    let mut used = vec![false; edges.len()];
-    let mut loops = Vec::new();
-    for start in 0..edges.len() {
-        if used[start] {
+        if ia == ib {
             continue;
         }
-        used[start] = true;
-        let (mut prev, mut cur) = edges[start];
-        let origin = prev;
-        let mut poly = vec![pts[prev], pts[cur]];
-        let mut closed = false;
-        for _ in 0..edges.len() {
-            if cur == origin {
-                closed = true;
-                break;
-            }
-            let mut next_edge = None;
-            for &ei in &adj[cur] {
-                if used[ei] {
-                    continue;
-                }
-                let (a, b) = edges[ei];
-                let nxt = if a == cur { b } else { a };
-                if nxt == prev && adj[cur].len() > 1 {
-                    continue;
-                }
-                next_edge = Some((ei, nxt));
-                break;
-            }
-            let Some((ei, nxt)) = next_edge else {
-                break;
-            };
-            used[ei] = true;
-            prev = cur;
-            cur = nxt;
-            poly.push(pts[cur]);
-        }
-        if cur == origin {
-            closed = true;
-        }
-        if closed && poly.len() >= 4 {
-            if poly.first() == poly.last() {
-                poly.pop();
-            }
-            loops.push(poly);
+        let edge = if ia < ib { (ia, ib) } else { (ib, ia) };
+        if seen.insert(edge) {
+            out.push((pts[ia], pts[ib]));
         }
     }
-    loops
+    out
 }
 
-fn fill_even_odd(
-    loops: &[Vec<[f32; 2]>],
+/// Even-odd fill from the raw slice segments. No loop chaining.
+fn fill_scanline_segments(
+    segs: &[([f32; 2], [f32; 2])],
     z0: f32,
     dz: f32,
     dr: f32,
@@ -417,17 +388,8 @@ fn fill_even_odd(
     nr: usize,
     fill: &mut [bool],
 ) {
-    let mut edges: Vec<([f32; 2], [f32; 2])> = Vec::new();
-    for lp in loops {
-        if lp.len() < 3 {
-            continue;
-        }
-        for i in 0..lp.len() {
-            edges.push((lp[i], lp[(i + 1) % lp.len()]));
-        }
-    }
     let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); nz];
-    for (ei, (a, b)) in edges.iter().enumerate() {
+    for (ei, (a, b)) in segs.iter().enumerate() {
         let zmin = a[0].min(b[0]);
         let zmax = a[0].max(b[0]);
         let i0 = (((zmin - z0) / dz).floor() as i32 - 1).clamp(0, nz as i32 - 1) as usize;
@@ -436,19 +398,31 @@ fn fill_even_odd(
             bucket.push(ei);
         }
     }
+
+    let mut odd = vec![false; nz];
+    let mut hits: Vec<f32> = Vec::new();
     for iz in 0..nz {
         let z = z0 + (iz as f32 + 0.5) * dz;
-        let mut hits: Vec<f32> = Vec::new();
+        hits.clear();
         for &ei in &buckets[iz] {
-            let (a, b) = edges[ei];
+            let (a, b) = segs[ei];
             let (za, ra) = (a[0], a[1]);
             let (zb, rb) = (b[0], b[1]);
-            if (za <= z && zb > z) || (zb <= z && za > z) {
-                let u = (z - za) / (zb - za);
-                hits.push(ra + u * (rb - ra));
+            // Half-open: a shared vertex belongs to exactly one of the two edges.
+            if (za <= z) != (zb <= z) {
+                let denom = zb - za;
+                if denom.abs() < 1.0e-20 {
+                    continue;
+                }
+                let u = (z - za) / denom;
+                let r = ra + u * (rb - ra);
+                if r > 1.0e-7 {
+                    hits.push(r);
+                }
             }
         }
         hits.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        odd[iz] = hits.len() % 2 == 1;
         let mut hi = 0usize;
         let mut inside = false;
         for ir in 0..nr {
@@ -458,6 +432,32 @@ fn fill_even_odd(
                 hi += 1;
             }
             fill[iz * nr + ir] = inside;
+        }
+        // r = 0 is the bore axis and r past the last cell is exterior: both air.
+        fill[iz * nr] = false;
+        if nr > 0 {
+            fill[iz * nr + (nr - 1)] = false;
+        }
+    }
+
+    // A 0.02 mm seam can land on one pixel row and leave an odd crossing count.
+    // Copy that row from the neighbouring rows so the outer shell cannot leak.
+    if nz >= 3 {
+        let snapshot = fill.to_vec();
+        for iz in 1..nz - 1 {
+            if !odd[iz] {
+                continue;
+            }
+            let src = if !odd[iz - 1] {
+                iz - 1
+            } else if !odd[iz + 1] {
+                iz + 1
+            } else {
+                iz - 1
+            };
+            let dst = iz * nr;
+            let from = src * nr;
+            fill[dst..dst + nr].copy_from_slice(&snapshot[from..from + nr]);
         }
     }
 }
@@ -489,45 +489,6 @@ fn stamp_barrier(
     }
 }
 
-fn flood_slice_air(barrier: &[bool], nz: usize, nr: usize, solid: &mut [bool]) {
-    let mut air = vec![false; nz * nr];
-    let mut q = VecDeque::new();
-    let seed = |iz: usize, ir: usize, air: &mut [bool], q: &mut VecDeque<(usize, usize)>| {
-        let id = iz * nr + ir;
-        if !barrier[id] && !air[id] {
-            air[id] = true;
-            q.push_back((iz, ir));
-        }
-    };
-    for iz in 0..nz {
-        seed(iz, 0, &mut air, &mut q);
-        seed(iz, nr - 1, &mut air, &mut q);
-    }
-    for ir in 0..nr {
-        seed(0, ir, &mut air, &mut q);
-        seed(nz - 1, ir, &mut air, &mut q);
-    }
-    let neigh = [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)];
-    while let Some((iz, ir)) = q.pop_front() {
-        for (dz, dr) in neigh {
-            let jz = iz as i32 + dz;
-            let jr = ir as i32 + dr;
-            if jz < 0 || jr < 0 || jz >= nz as i32 || jr >= nr as i32 {
-                continue;
-            }
-            let (jz, jr) = (jz as usize, jr as usize);
-            let id = jz * nr + jr;
-            if !barrier[id] && !air[id] {
-                air[id] = true;
-                q.push_back((jz, jr));
-            }
-        }
-    }
-    for i in 0..solid.len() {
-        solid[i] = !air[i];
-    }
-}
-
 /// Intersect a triangle with the plane through `(cx, cy)` whose radial axis is
 /// `(cos, sin)`. Returns the segment as `[z, radial]`.
 fn tri_plane_segment_angle(
@@ -540,34 +501,61 @@ fn tri_plane_segment_angle(
     let pts = [t.a, t.b, t.c];
     let signed = |p: [f32; 3]| -(p[0] - cx) * st + (p[1] - cy) * ct;
     let radial = |p: [f32; 3]| (p[0] - cx) * ct + (p[1] - cy) * st;
-    let mut hits: Vec<[f32; 2]> = Vec::with_capacity(2);
-    for i in 0..3 {
-        let p = pts[i];
-        let q = pts[(i + 1) % 3];
-        let dp = signed(p);
-        let dq = signed(q);
-        // Half-open: the shared vertex is owned by exactly one of the two edges.
-        if (dp < 0.0) == (dq < 0.0) {
-            continue;
-        }
-        let u = if (dq - dp).abs() < 1e-20 {
-            0.0
-        } else {
-            dp / (dp - dq)
-        };
-        let z = p[2] + u * (q[2] - p[2]);
-        let hit = [
-            p[0] + u * (q[0] - p[0]),
-            p[1] + u * (q[1] - p[1]),
-            z,
-        ];
-        hits.push([z, radial(hit)]);
-    }
-    if hits.len() != 2 {
+    let d = [signed(pts[0]), signed(pts[1]), signed(pts[2])];
+    let on = |v: f32| v.abs() <= PLANE_EPS;
+    if on(d[0]) && on(d[1]) && on(d[2]) {
+        // Coplanar faces are bounded by neighbouring cuts. Skipping them
+        // avoids painting the triangle interior as a filled plate.
         return None;
     }
-    // Orient the segment with the triangle walk so winding has a consistent sign.
-    Some((hits[0], hits[1]))
+
+    let mut hits: Vec<[f32; 2]> = Vec::with_capacity(3);
+    let push_hit = |hits: &mut Vec<[f32; 2]>, p: [f32; 3]| {
+        let h = [p[2], radial(p)];
+        if hits.iter().all(|q| dist2(*q, h) > 1.0e-16) {
+            hits.push(h);
+        }
+    };
+    for i in 0..3 {
+        if on(d[i]) {
+            push_hit(&mut hits, pts[i]);
+        }
+    }
+    for i in 0..3 {
+        let j = (i + 1) % 3;
+        if on(d[i]) || on(d[j]) {
+            continue;
+        }
+        if (d[i] < 0.0) == (d[j] < 0.0) {
+            continue;
+        }
+        let u = d[i] / (d[i] - d[j]);
+        let hit = [
+            pts[i][0] + u * (pts[j][0] - pts[i][0]),
+            pts[i][1] + u * (pts[j][1] - pts[i][1]),
+            pts[i][2] + u * (pts[j][2] - pts[i][2]),
+        ];
+        push_hit(&mut hits, hit);
+    }
+    if hits.len() < 2 {
+        return None;
+    }
+    if hits.len() == 2 {
+        return Some((hits[0], hits[1]));
+    }
+    // Three hits: keep the longest chord so a grazing vertex cannot drop the wall.
+    let mut best = (hits[0], hits[1]);
+    let mut best_d = dist2(hits[0], hits[1]);
+    for i in 0..hits.len() {
+        for j in (i + 1)..hits.len() {
+            let d2 = dist2(hits[i], hits[j]);
+            if d2 > best_d {
+                best_d = d2;
+                best = (hits[i], hits[j]);
+            }
+        }
+    }
+    Some(best)
 }
 
 fn repair_slice_polarity(
@@ -1052,6 +1040,239 @@ pub fn self_test_six_hole_slice() -> Result<(), String> {
     Ok(())
 }
 
+/// Off-origin hollow suppressor with a 0.02 mm outer-wall seam and a T-junction.
+///
+/// The mesh sits in `[0..50, 0..50, 0..168]` mm, matching a millimetre CAD export
+/// that is not centered on the world origin.
+pub fn synthetic_open_seam_suppressor() -> LoadedCan {
+    use crate::stl::{BBox, Tri};
+    let cx = 0.025f32;
+    let cy = 0.025f32;
+    let r_out = 0.025f32;
+    let r_in = 0.019f32;
+    let r_hole = 0.004f32;
+    let length = 0.168f32;
+    let n_theta = 48usize;
+    let n_z = 84usize;
+    let seam_z0 = 0.08000f32;
+    let seam_z1 = 0.08002f32;
+    let t_band_z0 = 0.100f32;
+    let t_band_z1 = 0.104f32;
+
+    let inner_r = |z: f32| -> f32 {
+        if z < 0.003 || z > length - 0.003 {
+            return r_hole;
+        }
+        for &zc in &[0.055f32, 0.090, 0.125] {
+            if (z - zc).abs() <= 0.0014 {
+                return r_hole;
+            }
+        }
+        r_in
+    };
+
+    let mut tris = Vec::new();
+    let pt = |r: f32, th: f32, z: f32| [cx + r * th.cos(), cy + r * th.sin(), z];
+    let push_quad = |tris: &mut Vec<Tri>, a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]| {
+        tris.push(Tri {
+            n: [0.0, 0.0, 1.0],
+            a,
+            b,
+            c,
+        });
+        tris.push(Tri {
+            n: [0.0, 0.0, 1.0],
+            a,
+            b: c,
+            c: d,
+        });
+    };
+
+    let emit_outer_band = |tris: &mut Vec<Tri>, z0: f32, z1: f32, theta: usize, t_junction: bool| {
+        for it in 0..theta {
+            let t0 = std::f32::consts::TAU * it as f32 / theta as f32;
+            let t1 = std::f32::consts::TAU * (it + 1) as f32 / theta as f32;
+            if t_junction {
+                let tm = 0.5 * (t0 + t1);
+                // Mid-edge vertex on the lower ring: a T-junction against the
+                // neighbouring band that only stores the coarse endpoints.
+                tris.push(Tri {
+                    n: [0.0, 0.0, 1.0],
+                    a: pt(r_out, t0, z0),
+                    b: pt(r_out, tm, z0),
+                    c: pt(r_out, t0, z1),
+                });
+                tris.push(Tri {
+                    n: [0.0, 0.0, 1.0],
+                    a: pt(r_out, tm, z0),
+                    b: pt(r_out, t1, z0),
+                    c: pt(r_out, t1, z1),
+                });
+                tris.push(Tri {
+                    n: [0.0, 0.0, 1.0],
+                    a: pt(r_out, tm, z0),
+                    b: pt(r_out, t1, z1),
+                    c: pt(r_out, t0, z1),
+                });
+            } else {
+                push_quad(
+                    tris,
+                    pt(r_out, t0, z0),
+                    pt(r_out, t1, z0),
+                    pt(r_out, t1, z1),
+                    pt(r_out, t0, z1),
+                );
+            }
+        }
+    };
+
+    // Outer wall, with a 0.02 mm circumferential seam and one T-junction band.
+    for iz in 0..n_z {
+        let z0 = length * iz as f32 / n_z as f32;
+        let z1 = length * (iz + 1) as f32 / n_z as f32;
+        // Inner wall stays continuous so the seam is an outer-shell defect only.
+        for it in 0..n_theta {
+            let t0 = std::f32::consts::TAU * it as f32 / n_theta as f32;
+            let t1 = std::f32::consts::TAU * (it + 1) as f32 / n_theta as f32;
+            let i00 = inner_r(z0);
+            let i10 = inner_r(z0);
+            let i01 = inner_r(z1);
+            let i11 = inner_r(z1);
+            push_quad(
+                &mut tris,
+                pt(i00, t0, z0),
+                pt(i01, t0, z1),
+                pt(i11, t1, z1),
+                pt(i10, t1, z0),
+            );
+        }
+        if z1 <= seam_z0 || z0 >= seam_z1 {
+            let t_junction = z0 + 1.0e-6 >= t_band_z0 && z1 <= t_band_z1 + 1.0e-6;
+            emit_outer_band(&mut tris, z0, z1, n_theta, t_junction);
+        } else if z0 < seam_z0 {
+            emit_outer_band(&mut tris, z0, seam_z0, n_theta, false);
+            if z1 > seam_z1 {
+                emit_outer_band(&mut tris, seam_z1, z1, n_theta, false);
+            }
+        } else if z1 > seam_z1 {
+            emit_outer_band(&mut tris, seam_z1, z1, n_theta, false);
+        }
+    }
+
+    for it in 0..n_theta {
+        let t0 = std::f32::consts::TAU * it as f32 / n_theta as f32;
+        let t1 = std::f32::consts::TAU * (it + 1) as f32 / n_theta as f32;
+        let i0 = inner_r(0.0);
+        let i1 = inner_r(0.0);
+        push_quad(
+            &mut tris,
+            pt(i0, t0, 0.0),
+            pt(r_out, t0, 0.0),
+            pt(r_out, t1, 0.0),
+            pt(i1, t1, 0.0),
+        );
+        let j0 = inner_r(length);
+        let j1 = inner_r(length);
+        push_quad(
+            &mut tris,
+            pt(j0, t0, length),
+            pt(j1, t1, length),
+            pt(r_out, t1, length),
+            pt(r_out, t0, length),
+        );
+    }
+
+    let mut bb = BBox::empty();
+    for t in &tris {
+        bb.include(t.a);
+        bb.include(t.b);
+        bb.include(t.c);
+    }
+    LoadedCan {
+        name: "open-seam-suppressor".into(),
+        tris,
+        bbox: bb,
+        length,
+        od: r_out * 2.0,
+        axis_index: 2,
+        breech_at_input_max: false,
+        flipped_by_user: false,
+    }
+}
+
+fn outer_shell_hits(wall: &WallOverlay, z: f32, r_out: f32) -> usize {
+    let mut hits = 0usize;
+    let mut r = (r_out * 0.72).max(0.0);
+    while r <= r_out + 0.0008 {
+        if wall.sample(z, r) {
+            hits += 1;
+        }
+        r += wall.dr;
+    }
+    hits
+}
+
+fn outline_hits(wall: &WallOverlay, z: f32, r_out: f32) -> usize {
+    let mut hits = 0usize;
+    let mut r = (r_out * 0.72).max(0.0);
+    while r <= r_out + 0.0012 {
+        if wall.outline_hit(z, r) || wall.edge(z, r) {
+            hits += 1;
+        }
+        r += wall.dr;
+    }
+    hits
+}
+
+/// Open seam + T-junction: outer shell, bore air, and exterior air at every angle.
+pub fn self_test_open_seam_slice() -> Result<(), String> {
+    let can = synthetic_open_seam_suppressor();
+    if (can.bbox.min[0] - 0.0).abs() > 1.0e-4
+        || (can.bbox.max[0] - 0.050).abs() > 1.0e-4
+        || (can.bbox.min[1] - 0.0).abs() > 1.0e-4
+        || (can.bbox.max[1] - 0.050).abs() > 1.0e-4
+        || (can.bbox.max[2] - 0.168).abs() > 1.0e-3
+    {
+        return Err("open-seam fixture left the [0..50, 0..50, 0..168] mm box".into());
+    }
+    let z = 0.072;
+    let r_out = can.od * 0.5;
+    let mut area0 = 0usize;
+    for angle in [0.0f32, 30.0, 60.0, 80.0, 90.0] {
+        let wall = build_wall_overlay_angled(&can, SliceMode::Angle0, 0.0028, 0.012, angle);
+        let area = wall.solid.iter().filter(|s| **s).count();
+        if angle == 0.0 {
+            area0 = area;
+        }
+        if wall.sample(z, 0.0004) {
+            return Err(format!("{angle:.0}° bore inverted to solid"));
+        }
+        if wall.sample(z, r_out + 0.0022) {
+            return Err(format!("{angle:.0}° exterior inverted to solid"));
+        }
+        if outer_shell_hits(&wall, z, r_out) == 0 {
+            return Err(format!("{angle:.0}° outer shell vanished"));
+        }
+        if outline_hits(&wall, z, r_out) == 0 {
+            return Err(format!("{angle:.0}° white outline vanished"));
+        }
+        if area0 > 0 && area * 10 < area0 * 7 {
+            return Err(format!(
+                "{angle:.0}° outer shell area collapsed ({area} vs {area0} at 0°)"
+            ));
+        }
+        // Seated thread seal stays aligned with the bore at every slice angle.
+        let z_seal = can.bbox.min[2] + 0.006;
+        if wall.sample(z_seal, 0.0012) {
+            return Err(format!("{angle:.0}° seated barrel bore closed"));
+        }
+        if !wall.sample(z_seal, 0.0080) {
+            return Err(format!("{angle:.0}° seated thread seal leaked"));
+        }
+    }
+    Ok(())
+}
+
 /// Fast polarity check: chamber and bore stay air, the tube wall stays solid.
 pub fn self_test_cutaway_polarity() -> Result<(), String> {
     let can = synthetic_suppressor();
@@ -1410,6 +1631,88 @@ mod tests {
                 wall.sample(z, r_hole),
                 "{angle}° should land on solid wall between holes"
             );
+        }
+    }
+
+    #[test]
+    fn slice_plane_axes_stay_centered_and_orthogonal() {
+        let can = synthetic_open_seam_suppressor();
+        let c = can.bbox.center();
+        assert!((c[0] - 0.025).abs() < 1.0e-5);
+        assert!((c[1] - 0.025).abs() < 1.0e-5);
+        for deg in 0..360 {
+            let angle = deg as f32;
+            let (n, u) = slice_plane_axes(angle);
+            let n_len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            let u_len = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+            assert!((n_len - 1.0).abs() < 1.0e-5, "{angle}° normal length");
+            assert!((u_len - 1.0).abs() < 1.0e-5, "{angle}° radial length");
+            assert!(n[2].abs() < 1.0e-6, "{angle}° normal must stay orthogonal to Z");
+            assert!(u[2].abs() < 1.0e-6, "{angle}° radial axis must stay orthogonal to Z");
+            let ndotu = n[0] * u[0] + n[1] * u[1] + n[2] * u[2];
+            assert!(ndotu.abs() < 1.0e-5, "{angle}° normal and radial axis must be orthogonal");
+            // Plane through the true bbox center: signed distance of (cx, cy, z) is 0.
+            let signed = n[0] * (c[0] - c[0]) + n[1] * (c[1] - c[1]);
+            assert!(signed.abs() < 1.0e-7, "{angle}° plane missed the bbox center");
+            let on_axis = [c[0] + 0.010 * u[0], c[1] + 0.010 * u[1], c[2]];
+            let plane_d = n[0] * (on_axis[0] - c[0]) + n[1] * (on_axis[1] - c[1]);
+            assert!(
+                plane_d.abs() < 1.0e-6,
+                "{angle}° radial sample left the cutting plane"
+            );
+        }
+    }
+
+    #[test]
+    fn open_seam_suppressor_keeps_shell_at_rotated_angles() {
+        self_test_open_seam_slice().expect("open-seam rotated slice");
+    }
+
+    #[test]
+    fn testdata_rotated_slices_keep_outer_shell() {
+        for name in [
+            "testdata/V21_Slim_CF_30mm_180mm_9baffle_PRINT_threads_up.stl",
+            "testdata/V22_Scorpius_CF_30mm_180mm_PRINT_threads_up.stl",
+        ] {
+            let path = Path::new(name);
+            if !path.exists() {
+                continue;
+            }
+            let mesh = load_stl(path).unwrap();
+            let can = LoadedCan::from_mesh(mesh, &OrientOptions::default());
+            let z = can.bbox.min[2] + 0.55 * can.length;
+            let mut area0 = 0usize;
+            for angle in [0.0f32, 30.0, 60.0, 80.0, 90.0] {
+                let wall = build_wall_overlay_angled(&can, SliceMode::Angle0, 0.0028, 0.0, angle);
+                let area = wall.solid.iter().filter(|s| **s).count();
+                if angle == 0.0 {
+                    area0 = area;
+                }
+                assert!(
+                    !wall.sample(z, 0.0004),
+                    "{} {angle:.0}° bore should stay air",
+                    can.name
+                );
+                assert!(
+                    !wall.sample(z, can.od * 0.5 + 0.002),
+                    "{} {angle:.0}° exterior should stay air",
+                    can.name
+                );
+                let mut outer = false;
+                let mut r = can.od * 0.30;
+                while r < can.od * 0.52 {
+                    if wall.sample(z, r) {
+                        outer = true;
+                    }
+                    r += wall.dr;
+                }
+                assert!(outer, "{} {angle:.0}° outer shell vanished", can.name);
+                assert!(
+                    area * 10 >= area0 * 6,
+                    "{} {angle:.0}° solid area {area} collapsed vs {area0} at 0°",
+                    can.name
+                );
+            }
         }
     }
 }

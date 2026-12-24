@@ -1207,11 +1207,18 @@ fn display_pixel(
     };
     // Most pixels sit in open fluid. Only spend the 2x2 wall coverage near metal.
     let rr = r.abs();
+    if wall.outline_hit(z, rr) {
+        return Rgb([0xD5, 0xDE, 0xE6]);
+    }
     if !wall.sample(z, rr)
         && !wall.sample(z - pitch, rr)
         && !wall.sample(z + pitch, rr)
         && !wall.sample(z, (rr - pitch).max(0.0))
         && !wall.sample(z, rr + pitch)
+        && !wall.outline_hit(z - pitch, rr)
+        && !wall.outline_hit(z + pitch, rr)
+        && !wall.outline_hit(z, (rr - pitch).max(0.0))
+        && !wall.outline_hit(z, rr + pitch)
     {
         return fluid;
     }
@@ -1426,6 +1433,9 @@ fn fluid_cell(
 }
 
 fn wall_edge_at(wall: &crate::walls::WallOverlay, z: f32, r: f32, pitch: f32) -> bool {
+    if wall.outline_hit(z, r) {
+        return true;
+    }
     if !wall.sample(z, r) {
         return false;
     }
@@ -1576,12 +1586,10 @@ pub fn render_wall_preview(wall: &crate::walls::WallOverlay) -> RgbImage {
         };
         for px in 0..w {
             let z = wall.z0 + (px as f32 + 0.5) * wall.dz;
-            let color = if wall.sample(z, r) {
-                if wall.edge(z, r) {
-                    Rgb([0xD5, 0xDE, 0xE6])
-                } else {
-                    Rgb([0x3A, 0x40, 0x48])
-                }
+            let color = if wall.outline_hit(z, r) || wall.edge(z, r) {
+                Rgb([0xD5, 0xDE, 0xE6])
+            } else if wall.sample(z, r) {
+                Rgb([0x3A, 0x40, 0x48])
             } else {
                 Rgb([0x14, 0x2A, 0x3C])
             };
@@ -2458,6 +2466,7 @@ mod tests {
                 }
                 solid
             },
+            outline: Vec::new(),
         };
         let frame = frame_from_wall(&wall);
         assert!(frame.nz >= 8 && frame.nr >= 8);

@@ -163,6 +163,7 @@ fn self_test() -> Result<(), String> {
     self_test_mp4()?;
     crate::walls::self_test_cutaway_polarity()?;
     crate::walls::self_test_six_hole_slice()?;
+    crate::walls::self_test_open_seam_slice()?;
     crate::session::self_test_session()?;
     Ok(())
 }
