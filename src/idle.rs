@@ -17,6 +17,7 @@ pub struct PreviewCacheKey {
     pub slice: String,
     pub bore_um: i32,
     pub axisymmetric: bool,
+    pub insert_um: i32,
 }
 
 impl PreviewCacheKey {
@@ -27,6 +28,7 @@ impl PreviewCacheKey {
         slice: impl Into<String>,
         bore_m: f32,
         axisymmetric: bool,
+        insert_m: f32,
     ) -> Self {
         Self {
             path: path.into(),
@@ -35,6 +37,7 @@ impl PreviewCacheKey {
             slice: slice.into(),
             bore_um: (bore_m * 1.0e6).round() as i32,
             axisymmetric,
+            insert_um: (insert_m * 1.0e6).round() as i32,
         }
     }
 
@@ -89,6 +92,7 @@ mod tests {
             "Open clips",
             0.0028,
             true,
+            0.0,
         )
     }
 

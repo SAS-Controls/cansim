@@ -235,6 +235,192 @@ pub fn make_domain(can: &LoadedCan, stub: f32, exterior_z: f32, r_max: f32) -> D
     }
 }
 
+/// Longest rear thread engagement CanSim will seat the stub barrel into.
+pub const BARREL_INSERT_MAX_M: f32 = 0.035;
+
+pub fn clamp_barrel_insert_m(insert_m: f32) -> f32 {
+    if !insert_m.is_finite() {
+        return 0.0;
+    }
+    insert_m.clamp(0.0, BARREL_INSERT_MAX_M)
+}
+
+/// Axial station of the barrel muzzle after the stub is seated in the threads.
+pub fn barrel_muzzle_z(can: &LoadedCan, insert_m: f32) -> f32 {
+    can.bbox.min[2] + clamp_barrel_insert_m(insert_m)
+}
+
+/// Resolve a run setting. Negative means auto-detect from the STL.
+pub fn resolve_barrel_insert_m(can: &LoadedCan, requested_m: f64) -> f32 {
+    if requested_m < 0.0 {
+        detect_barrel_insert_m(can)
+    } else {
+        clamp_barrel_insert_m(requested_m as f32)
+    }
+}
+
+/// Scan forward from the breech face and return the thread-socket depth.
+///
+/// The tight socket opens outward into the blast chamber. The returned depth is
+/// the distance from the rear face to that step, capped at 35 mm. A can with no
+/// clear step returns 0 so a flush adapter stays available.
+pub fn detect_barrel_insert_m(can: &LoadedCan) -> f32 {
+    let z_breech = can.bbox.min[2];
+    let cx = 0.5 * (can.bbox.min[0] + can.bbox.max[0]);
+    let cy = 0.5 * (can.bbox.min[1] + can.bbox.max[1]);
+    let dz = 0.00035f32;
+    let z_limit = (z_breech + BARREL_INSERT_MAX_M).min(can.bbox.max[2] - 0.006);
+    if z_limit <= z_breech + 0.004 {
+        return 0.0;
+    }
+    let mut samples: Vec<(f32, f32)> = Vec::new();
+    let mut z = z_breech + 0.0008;
+    while z <= z_limit {
+        if let Some(r) = opening_radius(can, cx, cy, z) {
+            samples.push((z, r));
+        }
+        z += dz;
+    }
+    if samples.len() < 8 {
+        return 0.0;
+    }
+    // Socket radius from the first few millimetres, skipping a breech chamfer.
+    let socket_band: Vec<f32> = samples
+        .iter()
+        .filter(|(zz, _)| *zz >= z_breech + 0.0015 && *zz <= z_breech + 0.008)
+        .map(|(_, r)| *r)
+        .collect();
+    if socket_band.len() < 3 {
+        return 0.0;
+    }
+    let socket = median(&socket_band);
+    if socket < 0.002 || socket > can.od * 0.42 {
+        return 0.0;
+    }
+    let jump = (socket * 0.16).max(0.0011);
+    let need = 0.0014f32;
+    let mut run = 0.0f32;
+    let mut step_z = None;
+    for (zz, r) in &samples {
+        if *zz < z_breech + 0.003 {
+            continue;
+        }
+        if *r >= socket + jump {
+            run += dz;
+            if run >= need {
+                step_z = Some(*zz - run + dz);
+                break;
+            }
+        } else {
+            run = 0.0;
+        }
+    }
+    let Some(step) = step_z else {
+        return 0.0;
+    };
+    clamp_barrel_insert_m(step - z_breech)
+}
+
+fn median(values: &[f32]) -> f32 {
+    let mut v = values.to_vec();
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    v[v.len() / 2]
+}
+
+fn opening_radius(can: &LoadedCan, cx: f32, cy: f32, z: f32) -> Option<f32> {
+    let mut hits = Vec::new();
+    for k in 0..8 {
+        let th = (k as f32) * std::f32::consts::TAU / 8.0;
+        let dir = [th.cos(), th.sin(), 0.0];
+        if let Some(r) = ray_radius(&can.tris, [cx, cy, z], dir, can.od) {
+            hits.push(r);
+        }
+    }
+    if hits.len() < 4 {
+        None
+    } else {
+        Some(median(&hits))
+    }
+}
+
+fn ray_radius(tris: &[Tri], origin: [f32; 3], dir: [f32; 3], od: f32) -> Option<f32> {
+    let mut best = od;
+    let mut hit = false;
+    for t in tris {
+        if let Some(dist) = ray_triangle(origin, dir, t) {
+            if dist > 0.00015 && dist < best {
+                best = dist;
+                hit = true;
+            }
+        }
+    }
+    hit.then_some(best)
+}
+
+fn ray_triangle(origin: [f32; 3], dir: [f32; 3], t: &Tri) -> Option<f32> {
+    let eps = 1e-8;
+    let e1 = sub(t.b, t.a);
+    let e2 = sub(t.c, t.a);
+    let p = cross(dir, e2);
+    let det = dot(e1, p);
+    if det.abs() < eps {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let s = sub(origin, t.a);
+    let u = dot(s, p) * inv;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = cross(s, e1);
+    let v = dot(dir, q) * inv;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let dist = dot(e2, q) * inv;
+    (dist > eps).then_some(dist)
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// Fill the thread socket with the stub barrel so gas cannot leak out the rear mount.
+///
+/// The bore stays open through `z_breech + insert_m`. Outside that bore, cells
+/// inside the can radius become solid, sealing the barrel OD into the thread wall.
+pub fn seat_barrel_insert(grid: &mut Grid3, can: &LoadedCan, bore_r: f32, insert_m: f32) {
+    let insert = clamp_barrel_insert_m(insert_m);
+    if insert <= 0.0 {
+        return;
+    }
+    let z_muzzle = barrel_muzzle_z(can, insert);
+    let seal_r = can.od * 0.5;
+    for k in 0..grid.nz {
+        let z = grid.origin[2] + (k as f32 + 0.5) * grid.dx;
+        if z >= z_muzzle {
+            continue;
+        }
+        for j in 0..grid.ny {
+            let y = grid.origin[1] + (j as f32 + 0.5) * grid.dx;
+            for i in 0..grid.nx {
+                let x = grid.origin[0] + (i as f32 + 0.5) * grid.dx;
+                let r = (x * x + y * y).sqrt();
+                let id = grid.idx(i, j, k);
+                if r <= bore_r {
+                    grid.solid[id] = false;
+                } else if r <= seal_r {
+                    grid.solid[id] = true;
+                }
+            }
+        }
+    }
+}
+
 pub fn voxelize(can: &LoadedCan, domain: &Domain, dx: f32, bore_r: f32) -> Grid3 {
     let nx = (((domain.x1 - domain.x0) / dx).ceil() as usize).max(4);
     let ny = (((domain.y1 - domain.y0) / dx).ceil() as usize).max(4);
@@ -533,10 +719,15 @@ pub fn extend_mask_radius(mask: &Mask2D, nr_new: usize) -> Mask2D {
 }
 
 pub fn preview_mask(can: &LoadedCan, bore_r: f32, mode: SliceMode) -> Mask2D {
+    preview_mask_seated(can, bore_r, mode, 0.0)
+}
+
+pub fn preview_mask_seated(can: &LoadedCan, bore_r: f32, mode: SliceMode, insert_m: f32) -> Mask2D {
     let r_max = can.od * 0.5 + 0.008;
     let domain = make_domain(can, 0.012, 0.020, r_max);
     let dx = (can.length / 420.0).clamp(0.00032, 0.00070);
-    let grid = voxelize(can, &domain, dx, bore_r);
+    let mut grid = voxelize(can, &domain, dx, bore_r);
+    seat_barrel_insert(&mut grid, can, bore_r, insert_m);
     extract_cutaway(&grid, mode)
 }
 
@@ -700,5 +891,204 @@ mod tests {
                 "dx={dx}: outside the tube must be air"
             );
         }
+    }
+
+    fn threaded_socket_can(depth: f32) -> LoadedCan {
+        let r_out = 0.015f32;
+        let r_socket = 0.0065f32;
+        let r_chamber = 0.012f32;
+        let length = 0.080f32;
+        let mut tris = Vec::new();
+        let segs = 24usize;
+        let cyl = |r: f32, th: f32, z: f32| [r * th.cos(), r * th.sin(), z];
+        let push_quad = |tris: &mut Vec<Tri>, a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]| {
+            tris.push(Tri {
+                n: [0.0, 0.0, 1.0],
+                a,
+                b,
+                c,
+            });
+            tris.push(Tri {
+                n: [0.0, 0.0, 1.0],
+                a,
+                b: c,
+                c: d,
+            });
+        };
+        for i in 0..segs {
+            let t0 = i as f32 * std::f32::consts::TAU / segs as f32;
+            let t1 = (i + 1) as f32 * std::f32::consts::TAU / segs as f32;
+            // Outer tube.
+            push_quad(
+                &mut tris,
+                cyl(r_out, t0, 0.0),
+                cyl(r_out, t1, 0.0),
+                cyl(r_out, t1, length),
+                cyl(r_out, t0, length),
+            );
+            // Thread socket, then the wider blast chamber.
+            push_quad(
+                &mut tris,
+                cyl(r_socket, t0, 0.0),
+                cyl(r_socket, t0, depth),
+                cyl(r_socket, t1, depth),
+                cyl(r_socket, t1, 0.0),
+            );
+            push_quad(
+                &mut tris,
+                cyl(r_chamber, t0, depth),
+                cyl(r_chamber, t0, length),
+                cyl(r_chamber, t1, length),
+                cyl(r_chamber, t1, depth),
+            );
+            // Rear face, chamber step, and muzzle face.
+            push_quad(
+                &mut tris,
+                cyl(r_socket, t0, 0.0),
+                cyl(r_out, t0, 0.0),
+                cyl(r_out, t1, 0.0),
+                cyl(r_socket, t1, 0.0),
+            );
+            push_quad(
+                &mut tris,
+                cyl(r_socket, t0, depth),
+                cyl(r_chamber, t0, depth),
+                cyl(r_chamber, t1, depth),
+                cyl(r_socket, t1, depth),
+            );
+            push_quad(
+                &mut tris,
+                cyl(r_chamber, t0, length),
+                cyl(r_out, t0, length),
+                cyl(r_out, t1, length),
+                cyl(r_chamber, t1, length),
+            );
+        }
+        LoadedCan {
+            name: "threaded-socket".into(),
+            tris,
+            bbox: BBox {
+                min: [-r_out, -r_out, 0.0],
+                max: [r_out, r_out, length],
+            },
+            length,
+            od: r_out * 2.0,
+            axis_index: 2,
+            breech_at_input_max: false,
+            flipped_by_user: false,
+        }
+    }
+
+    #[test]
+    fn threaded_socket_depth_is_detected_from_the_bore_step() {
+        let can = threaded_socket_can(0.019);
+        let insert = detect_barrel_insert_m(&can);
+        assert!(
+            (insert - 0.019).abs() < 0.0015,
+            "expected about 19 mm thread depth, got {:.2} mm",
+            insert * 1000.0
+        );
+        let path = Path::new("testdata/V21_Slim_CF_30mm_180mm_9baffle_PRINT_threads_up.stl");
+        if path.exists() {
+            let mesh = load_stl(path).unwrap();
+            let v21 = LoadedCan::from_mesh(mesh, &OrientOptions::default());
+            let v21_insert = detect_barrel_insert_m(&v21);
+            assert!(
+                (0.012..0.028).contains(&v21_insert),
+                "V21 thread depth should land near the blast-chamber step, got {:.2} mm",
+                v21_insert * 1000.0
+            );
+        }
+    }
+
+    #[test]
+    fn seated_stub_seals_the_rear_thread_socket() {
+        let can = threaded_socket_can(0.019);
+        let bore = 0.0028f32;
+        let r_max = can.od * 0.5 + 0.012;
+        let domain = make_domain(&can, 0.012, 0.020, r_max);
+        let dx = 0.0008;
+        let mut open = voxelize(&can, &domain, dx, bore);
+        let mut seated = open.clone();
+        seat_barrel_insert(&mut seated, &can, bore, 0.019);
+        let z = 0.010;
+        assert!(
+            !open.sample_solid(0.0045, 0.0, z),
+            "unseated thread socket should stay open beside the bore"
+        );
+        assert!(
+            seated.sample_solid(0.0045, 0.0, z),
+            "seated barrel must fill the socket between the bore and the thread wall"
+        );
+        assert!(
+            !seated.sample_solid(0.0010, 0.0, z),
+            "barrel bore must stay open through the seated threads"
+        );
+        assert!(
+            !seated.sample_solid(0.0080, 0.0, 0.030),
+            "blast chamber must stay open past the barrel muzzle"
+        );
+        // No fluid bridge from the rear exterior into the socket annulus.
+        let mut leak = false;
+        for k in 0..seated.nz {
+            let zz = seated.origin[2] + (k as f32 + 0.5) * seated.dx;
+            if zz < -0.001 || zz > 0.018 {
+                continue;
+            }
+            for j in 0..seated.ny {
+                for i in 0..seated.nx {
+                    let c = seated.center(i, j, k);
+                    let r = (c[0] * c[0] + c[1] * c[1]).sqrt();
+                    if r > bore + dx && r < 0.0062 && !seated.solid[seated.idx(i, j, k)] {
+                        leak = true;
+                    }
+                }
+            }
+        }
+        assert!(!leak, "rear mount seam still has a fluid gap");
+        let _ = &mut open;
+    }
+
+    #[test]
+    fn bullet_and_blowdown_start_at_the_seated_barrel_muzzle() {
+        let can = threaded_socket_can(0.019);
+        let bore = 0.0028f32;
+        let insert = 0.019f32;
+        let r_max = can.od * 0.5 + 0.012;
+        let domain = make_domain(&can, 0.016, 0.020, r_max);
+        let dx = 0.0008;
+        let mut grid = voxelize(&can, &domain, dx, bore);
+        seat_barrel_insert(&mut grid, &can, bore, insert);
+        let mask = extract_cutaway(&grid, SliceMode::Angle0);
+        let breech = barrel_muzzle_z(&can, insert) as f64;
+        let drive = crate::ammo::BlastDrive::from_preset(crate::ammo::AmmoPreset::Lr22Standard, 16.0);
+        let mut solver = crate::axi::AxiSolver::new(
+            &mask,
+            drive.clone(),
+            can.bbox.max[2] as f64,
+            breech,
+            0.12,
+            0.035,
+        );
+        let bullet = crate::bullet::spec_for(&drive);
+        solver.enable_bullet(bullet);
+        assert!(
+            (solver.bullet_nose_z - breech).abs() < 1e-9,
+            "bullet nose must start at the barrel muzzle"
+        );
+        assert!(
+            (breech - 0.019).abs() < 1e-6,
+            "barrel muzzle must sit at the end of the threads"
+        );
+        solver.prime_inlet();
+        let sample = |z: f64, r: f64| solver.field.sample(z, r).p;
+        assert!(
+            sample(-0.004, 0.0) > 120_000.0,
+            "barrel bore behind the bullet must carry the blowdown"
+        );
+        assert!(
+            sample(0.024, 0.0) < 110_000.0,
+            "blast chamber must not be primed inside the threads"
+        );
     }
 }

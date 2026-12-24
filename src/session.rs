@@ -16,7 +16,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"CANSIM01";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
+const VERSION_BULLET: u32 = 2;
 const VERSION_LEGACY: u32 = 1;
 const MAX_DECOMPRESSED: u64 = 768 * 1024 * 1024;
 const MAX_FRAMES: usize = 512;
@@ -43,6 +44,8 @@ pub struct SavedCan {
     pub axis_index: usize,
     pub breech_at_input_max: bool,
     pub flipped_by_user: bool,
+    /// Thread engagement used for this can, in metres. Older sessions store 0.
+    pub barrel_insert_m: f32,
     pub result: SimResult,
 }
 
@@ -58,6 +61,7 @@ impl SavedCan {
                 axis_index: can.axis_index,
                 breech_at_input_max: can.breech_at_input_max,
                 flipped_by_user: can.flipped_by_user,
+                barrel_insert_m: 0.0,
                 result: result.clone(),
             }
         } else {
@@ -70,6 +74,7 @@ impl SavedCan {
                 axis_index: 2,
                 breech_at_input_max: false,
                 flipped_by_user: false,
+                barrel_insert_m: 0.0,
                 result: result.clone(),
             }
         }
@@ -122,7 +127,7 @@ pub fn load_session(path: &Path) -> Result<SavedSession, String> {
     dec.read_exact(&mut ver)
         .map_err(|_| "This CanSim session is truncated.".to_string())?;
     let version = u32::from_le_bytes(ver);
-    if version != VERSION && version != VERSION_LEGACY {
+    if version != VERSION && version != VERSION_BULLET && version != VERSION_LEGACY {
         return Err(format!(
             "This CanSim session uses format {version}, and this build reads format {VERSION}."
         ));
@@ -177,6 +182,9 @@ fn assert_same(a: &SavedSession, b: &SavedSession) -> Result<(), String> {
     }
     if a.config.simulate_bullet != b.config.simulate_bullet {
         return Err("session bullet toggle changed".into());
+    }
+    if (a.a.barrel_insert_m - b.a.barrel_insert_m).abs() > 1e-6 {
+        return Err("session thread depth changed".into());
     }
     if a.a.result.frames[0].bullet_x_mm() != b.a.result.frames[0].bullet_x_mm() {
         return Err("session bullet position changed".into());
@@ -292,6 +300,7 @@ fn synthetic_can(name: &str, spl: f64, wall_r: f32) -> SavedCan {
         axis_index: 2,
         breech_at_input_max: false,
         flipped_by_user: false,
+        barrel_insert_m: 0.0,
         result,
     }
 }
@@ -313,20 +322,29 @@ fn write_session(out: &mut Vec<u8>, session: &SavedSession) -> Result<(), String
         write_f64(out, d.breech_impulse_pa_s);
         write_f64(out, d.exit_jet_peak_mps);
     }
+    write_f32(out, session.a.barrel_insert_m.clamp(0.0, crate::mesh::BARREL_INSERT_MAX_M));
+    if session.compare {
+        let insert_b = session
+            .b
+            .as_ref()
+            .map(|can| can.barrel_insert_m)
+            .unwrap_or(0.0);
+        write_f32(out, insert_b.clamp(0.0, crate::mesh::BARREL_INSERT_MAX_M));
+    }
     Ok(())
 }
 
 fn read_session(raw: &[u8], version: u32) -> Result<SavedSession, String> {
     let mut cur = Cursor { raw, pos: 0 };
     let mut config = read_config(&mut cur)?;
-    if version >= VERSION {
+    if version >= VERSION_BULLET {
         config.simulate_bullet = cur.u8()? != 0;
     } else {
         // v0.2.10 and v0.2.11 sessions were gas-only.
         config.simulate_bullet = false;
     }
     let compare = cur.u8()? != 0;
-    let a = read_can(&mut cur, version)?;
+    let mut a = read_can(&mut cur, version)?;
     let (b, delta) = if compare {
         let b = read_can(&mut cur, version)?;
         let delta = CompareDelta {
@@ -339,6 +357,26 @@ fn read_session(raw: &[u8], version: u32) -> Result<SavedSession, String> {
     } else {
         (None, None)
     };
+    let mut b = b;
+    if version >= VERSION {
+        a.barrel_insert_m = cur.f32()?.clamp(0.0, crate::mesh::BARREL_INSERT_MAX_M);
+        if let Some(can_b) = b.as_mut() {
+            can_b.barrel_insert_m = cur.f32()?.clamp(0.0, crate::mesh::BARREL_INSERT_MAX_M);
+        }
+        config.barrel_insert_m = a.barrel_insert_m as f64;
+        config.barrel_insert_b_m = b
+            .as_ref()
+            .map(|can| can.barrel_insert_m as f64)
+            .unwrap_or(0.0);
+    } else {
+        // v0.2.10 through v0.2.14 seated the stub flush on the rear face.
+        a.barrel_insert_m = 0.0;
+        if let Some(can_b) = b.as_mut() {
+            can_b.barrel_insert_m = 0.0;
+        }
+        config.barrel_insert_m = 0.0;
+        config.barrel_insert_b_m = 0.0;
+    }
     if cur.pos != raw.len() {
         return Err("This CanSim session has trailing data.".into());
     }
@@ -432,6 +470,8 @@ fn read_config(cur: &mut Cursor<'_>) -> Result<SimConfig, String> {
         t_end_override: None,
         max_steps: None,
         simulate_bullet: false,
+        barrel_insert_m: 0.0,
+        barrel_insert_b_m: 0.0,
     })
 }
 
@@ -467,6 +507,7 @@ fn read_can(cur: &mut Cursor<'_>, version: u32) -> Result<SavedCan, String> {
         axis_index: cur.u8()? as usize,
         breech_at_input_max: cur.u8()? != 0,
         flipped_by_user: cur.u8()? != 0,
+        barrel_insert_m: 0.0,
         result: read_result(cur, version)?,
     })
 }
@@ -709,7 +750,7 @@ fn read_frame(cur: &mut Cursor<'_>, version: u32) -> Result<crate::viz::CutawayF
         bullet_len_m: 0.0,
         bullet_radius_m: 0.0,
     };
-    if version >= VERSION && cur.u8()? != 0 {
+    if version >= VERSION_BULLET && cur.u8()? != 0 {
         let nose_mm = cur.f32()?;
         let len_mm = cur.f32()?;
         let dia_mm = cur.f32()?;
@@ -915,6 +956,31 @@ mod tests {
     #[test]
     fn save_load_roundtrip_keeps_single_and_compare_runs() {
         self_test_session().expect("session roundtrip");
+    }
+
+    #[test]
+    fn thread_depth_roundtrip_and_legacy_default() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("cansim_selftest_thread.cansim");
+        let mut session = synthetic_session(true);
+        session.a.barrel_insert_m = 0.019;
+        if let Some(b) = session.b.as_mut() {
+            b.barrel_insert_m = 0.016;
+        }
+        save_session(&path, &session).expect("save thread depth");
+        let loaded = load_session(&path).expect("load thread depth");
+        assert!((loaded.a.barrel_insert_m - 0.019).abs() < 1e-6);
+        assert!((loaded.b.as_ref().unwrap().barrel_insert_m - 0.016).abs() < 1e-6);
+        assert!((loaded.config.barrel_insert_m - 0.019).abs() < 1e-6);
+        assert!((loaded.config.barrel_insert_b_m - 0.016).abs() < 1e-6);
+
+        let legacy = dir.join("cansim_selftest_thread_legacy.cansim");
+        save_legacy_v1(&legacy, &synthetic_session(false)).expect("save legacy");
+        let old = load_session(&legacy).expect("load legacy");
+        assert_eq!(old.a.barrel_insert_m, 0.0);
+        assert_eq!(old.config.barrel_insert_m, 0.0);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&legacy);
     }
 
     #[test]

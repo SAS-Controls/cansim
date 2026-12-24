@@ -19,6 +19,7 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 - **2D axisymmetric** solver for fast screening of baffle count, cone angle, spacing, and blast-chamber volume
 - **Full 3D** voxel solver for clips, ports, and lattices
 - **Simulate bullet**, on by default, with a copper bullet silhouette in the cutaway, 3-Panel, Compare, and exports. Gas-only remains available for older-run comparison
+- **Thread depth** seats the stub barrel inside the rear thread socket, so the blast chamber and bullet start at the barrel muzzle instead of the rear face
 - Cutaway modes: **Open clips**, **Slice 0°**, **Slice 90°**, and **Azimuthal average**
 - Cutaway Preview, **Open clips**, **Slice 0°**, and **Slice 90°** draw one flat cut through the true axis center, so threads, baffle throats, and the muzzle bore stay sharp on off-origin STLs
 - Single-can cutaway fills a widescreen window without stretching millimetres. The mic waveform spans the full viewport under the image
@@ -157,6 +158,7 @@ Both files are stored threads-up (`Z = 180` breech, `Z = 0` muzzle). CanSim flip
 
 ## Changelog
 
+- **v0.2.15** — The stub barrel seats inside the rear threads. Thread depth is measured from the STL, shown in Ballistics, and saved in `.cansim` files. Older sessions reopen with a flush rear face.
 - **v0.2.14** — Single-can view fills the widescreen pane. The cutaway keeps a 1:1 millimetre scale, unused far-field sky is cropped while the tube, mic, and plume stay in frame, and the mic waveform spans the full viewport width.
 - **v0.2.13** — Cutaway Preview, Open clips, Slice 0°, and Slice 90° use one flat slice through the true axis center. Thread teeth, baffle throats, and the muzzle bore stay open and sharp, including on STLs that are not centered at the origin.
 - **v0.2.12** — Moving bullet physics, on by default. The bullet plugs baffle bores, pushes a precursor wave, and is drawn as a copper silhouette. Gas-only remains available with **Simulate bullet** unchecked. `.cansim` files store the bullet toggle and nose position, and older sessions still open.

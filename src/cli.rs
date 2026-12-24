@@ -328,10 +328,12 @@ pub fn e2e(out: &Path) -> Result<(), String> {
         );
         let cfg = SimConfig::default();
         let preview = preview_can(&can, &cfg);
-        let wall = std::sync::Arc::new(crate::walls::build_wall_overlay(
+        let insert = crate::mesh::resolve_barrel_insert_m(&can, cfg.barrel_insert_m);
+        let wall = std::sync::Arc::new(crate::walls::build_wall_overlay_seated(
             &can,
             cfg.slice,
             cfg.drive().bore_radius() as f32,
+            insert,
         ));
         let frame = crate::viz::frame_from_mask(&preview);
         let mut overlay = SceneOverlay::default();

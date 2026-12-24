@@ -61,6 +61,15 @@ impl WallOverlay {
 }
 
 pub fn build_wall_overlay(can: &LoadedCan, mode: SliceMode, bore_r: f32) -> WallOverlay {
+    build_wall_overlay_seated(can, mode, bore_r, 0.0)
+}
+
+pub fn build_wall_overlay_seated(
+    can: &LoadedCan,
+    mode: SliceMode,
+    bore_r: f32,
+    insert_m: f32,
+) -> WallOverlay {
     let z0 = can.bbox.min[2] - STUB;
     let z1 = can.bbox.max[2] + 0.004;
     let r_max = can.od * 0.5 + 0.003;
@@ -83,7 +92,7 @@ pub fn build_wall_overlay(can: &LoadedCan, mode: SliceMode, bore_r: f32) -> Wall
             close_mask(&mut solid, nz, nr, 2);
         }
     }
-    paint_stub(can, bore_r, z0, dz, dr, nz, nr, &mut solid);
+    paint_stub(can, bore_r, insert_m, z0, dz, dr, nz, nr, &mut solid);
     // Exterior air is the polarity anchor. A dropped slice hit must never leave
     // the chamber solid and the outer wall empty.
     repair_slice_polarity(can, z0, dz, dr, nz, nr, &mut solid);
@@ -137,6 +146,7 @@ fn morph(src: &[bool], nz: usize, nr: usize, rad: i32, dilate: bool) -> Vec<bool
 fn paint_stub(
     can: &LoadedCan,
     bore_r: f32,
+    insert_m: f32,
     z0: f32,
     dz: f32,
     dr: f32,
@@ -145,15 +155,26 @@ fn paint_stub(
     solid: &mut [bool],
 ) {
     let breech = can.bbox.min[2];
+    let insert = crate::mesh::clamp_barrel_insert_m(insert_m);
+    let z_muzzle = breech + insert;
     let outer = can.od * 0.55;
+    let seal_r = can.od * 0.5;
     for iz in 0..nz {
         let z = z0 + (iz as f32 + 0.5) * dz;
-        if z >= breech {
+        if z >= z_muzzle {
             continue;
         }
         for ir in 0..nr {
             let r = (ir as f32 + 0.5) * dr;
-            solid[iz * nr + ir] = r > bore_r && r < outer;
+            if z < breech {
+                solid[iz * nr + ir] = r > bore_r && r < outer;
+            } else if r <= bore_r {
+                // Barrel bore stays open through the seated thread socket.
+                solid[iz * nr + ir] = false;
+            } else if r <= seal_r {
+                // Solid barrel wall fills the socket out into the thread root.
+                solid[iz * nr + ir] = true;
+            }
         }
     }
 }

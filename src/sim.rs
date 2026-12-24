@@ -4,7 +4,7 @@ use crate::ammo::{AmmoPreset, BlastDrive};
 use crate::axi::AxiSolver;
 use crate::euler3d::Euler3D;
 use crate::mesh::{
-    extract_cutaway, make_domain, preview_mask, voxelize, LoadedCan, OrientOptions, SliceMode,
+    extract_cutaway, make_domain, voxelize, LoadedCan, OrientOptions, SliceMode,
 };
 use crate::metrics::{CompareDelta, Metrics, Trace};
 use crate::stl::load_stl;
@@ -61,6 +61,11 @@ pub struct SimConfig {
     pub max_steps: Option<usize>,
     /// Rigid bullet that plugs the bore. On by default.
     pub simulate_bullet: bool,
+    /// Thread engagement in metres. Negative means auto-detect from the STL.
+    /// Zero seats the stub flush on the rear face.
+    pub barrel_insert_m: f64,
+    /// Can B thread engagement in Compare. Negative means auto-detect.
+    pub barrel_insert_b_m: f64,
 }
 
 impl Default for SimConfig {
@@ -78,6 +83,8 @@ impl Default for SimConfig {
             t_end_override: None,
             max_steps: None,
             simulate_bullet: true,
+            barrel_insert_m: -1.0,
+            barrel_insert_b_m: -1.0,
         }
     }
 }
@@ -132,7 +139,8 @@ pub fn load_can(path: &Path, orient: &OrientOptions) -> Result<LoadedCan, String
 }
 
 pub fn preview_can(can: &LoadedCan, cfg: &SimConfig) -> crate::mesh::Mask2D {
-    preview_mask(can, cfg.drive().bore_radius() as f32, cfg.slice)
+    let insert = crate::mesh::resolve_barrel_insert_m(can, cfg.barrel_insert_m);
+    crate::mesh::preview_mask_seated(can, cfg.drive().bore_radius() as f32, cfg.slice, insert)
 }
 
 /// Slice used for the crisp display wall. 3D fluid frames are a midplane cut,
@@ -186,7 +194,9 @@ pub fn run_simulation(
     let drive = cfg.drive();
     let preview = preview_can(&can, cfg);
     let muzzle_z = can.bbox.max[2] as f64;
-    let breech_z = can.bbox.min[2] as f64;
+    let insert_m = crate::mesh::resolve_barrel_insert_m(&can, cfg.barrel_insert_m);
+    // Barrel muzzle, blast-chamber inlet, and bullet start sit at the end of the threads.
+    let breech_z = crate::mesh::barrel_muzzle_z(&can, insert_m) as f64;
     let (mic_z, mic_r) = mic_zr(cfg, muzzle_z);
     let bullet = crate::bullet::spec_for(&drive);
     let stub = if cfg.simulate_bullet {
@@ -214,7 +224,8 @@ pub fn run_simulation(
     let domain = make_domain(&can, stub, exterior, r_vox);
     let z_span = domain.z1 - domain.z0;
     let dx = dx_for(cfg, &can, r_max, z_span);
-    let grid = voxelize(&can, &domain, dx, drive.bore_radius() as f32);
+    let mut grid = voxelize(&can, &domain, dx, drive.bore_radius() as f32);
+    crate::mesh::seat_barrel_insert(&mut grid, &can, drive.bore_radius() as f32, insert_m);
     // The solver must never run on an inside-out solid mask.
     if grid.solid.first().copied().unwrap_or(true) {
         return Err("3D solid mask inverted: domain corner is not fluid".into());
@@ -393,10 +404,11 @@ pub fn run_simulation(
     let metrics = trace.metrics();
     // Display mask only. Built after the solve so the CFD grid and step loop stay unchanged.
     // 3D uses the same crisp STL cutaway as 2D; the fluid slice stays on the matching midplane.
-    let wall = Some(std::sync::Arc::new(crate::walls::build_wall_overlay(
+    let wall = Some(std::sync::Arc::new(crate::walls::build_wall_overlay_seated(
         &can,
         wall_slice_for(cfg.mode, cfg.slice),
         drive.bore_radius() as f32,
+        insert_m,
     )));
     Ok(SimResult {
         name: can.name,
@@ -429,7 +441,9 @@ pub fn run_compare(
     mut on_progress: impl FnMut(&str, Progress),
 ) -> Result<CompareResult, String> {
     let ra = run_simulation(a, cfg, stop.clone(), |p| on_progress("A", p))?;
-    let rb = run_simulation(b, cfg, stop, |p| on_progress("B", p))?;
+    let mut cfg_b = cfg.clone();
+    cfg_b.barrel_insert_m = cfg.barrel_insert_b_m;
+    let rb = run_simulation(b, &cfg_b, stop, |p| on_progress("B", p))?;
     let delta = CompareDelta::b_minus_a(&ra.metrics, &rb.metrics);
     Ok(CompareResult {
         a: ra,

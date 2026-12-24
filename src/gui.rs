@@ -17,7 +17,7 @@ use cansim::viz::{
     frame_from_wall, frame_from_wall_like, render_scene, single_can_view_radius, ColorMap,
     CutawayFrame, SceneOverlay, SharedCanvas,
 };
-use cansim::walls::{build_wall_overlay, WallOverlay};
+use cansim::walls::WallOverlay;
 use eframe::egui::{
     self, Color32, ColorImage, FontFamily, FontId, Frame, Margin, RichText, Rounding, Stroke,
     TextureHandle, TextureOptions, Vec2,
@@ -65,6 +65,7 @@ struct PreviewSlot {
     can: LoadedCan,
     wall: Option<Arc<WallOverlay>>,
     image: image::RgbImage,
+    insert_m: f32,
 }
 
 enum PreviewMsg {
@@ -92,6 +93,10 @@ pub struct CanSimApp {
     ammo: AmmoPreset,
     barrel_in: f32,
     simulate_bullet: bool,
+    thread_mm_a: f32,
+    thread_mm_b: f32,
+    thread_auto_a: bool,
+    thread_auto_b: bool,
     custom_p_bar: f32,
     custom_t: f32,
     custom_tau_ms: f32,
@@ -154,6 +159,10 @@ impl Default for CanSimApp {
             ammo: AmmoPreset::Lr22Standard,
             barrel_in: 16.0,
             simulate_bullet: true,
+            thread_mm_a: 0.0,
+            thread_mm_b: 0.0,
+            thread_auto_a: true,
+            thread_auto_b: true,
             custom_p_bar: 16.3,
             custom_t: 960.0,
             custom_tau_ms: 1.25,
@@ -217,6 +226,8 @@ impl CanSimApp {
         cfg.ammo = self.ammo;
         cfg.barrel_in = self.barrel_in as f64;
         cfg.simulate_bullet = self.simulate_bullet;
+        cfg.barrel_insert_m = (self.thread_mm_a as f64 / 1000.0).clamp(0.0, 0.035);
+        cfg.barrel_insert_b_m = (self.thread_mm_b as f64 / 1000.0).clamp(0.0, 0.035);
         cfg.mic_distance_m = self.mic_mm as f64 / 1000.0;
         cfg.mic_angle_deg = self.mic_deg as f64;
         cfg.orient = self.orient();
@@ -235,8 +246,11 @@ impl CanSimApp {
         cfg
     }
 
-    fn slot_key(&self, path: &Option<PathBuf>) -> Option<PreviewCacheKey> {
+    fn slot_key(&self, path: &Option<PathBuf>, insert_mm: f32, auto: bool) -> Option<PreviewCacheKey> {
         let path = path.as_ref()?;
+        // Auto detection is encoded as a negative insert so the first preview
+        // rebuilds once the measured thread depth lands in the slider.
+        let insert_m = if auto { -1.0 } else { insert_mm / 1000.0 };
         Some(PreviewCacheKey::new(
             path.display().to_string(),
             self.flip,
@@ -244,6 +258,7 @@ impl CanSimApp {
             self.slice.label(),
             self.config().drive().bore_radius() as f32,
             self.mode == SimMode::Axisymmetric,
+            insert_m,
         ))
     }
 
@@ -252,9 +267,9 @@ impl CanSimApp {
     }
 
     fn preview_needs_rebuild(&self) -> bool {
-        let key_a = self.slot_key(&self.path_a);
+        let key_a = self.slot_key(&self.path_a, self.thread_mm_a, self.thread_auto_a);
         let key_b = if self.compare {
-            self.slot_key(&self.path_b)
+            self.slot_key(&self.path_b, self.thread_mm_b, self.thread_auto_b)
         } else {
             None
         };
@@ -273,9 +288,9 @@ impl CanSimApp {
         if self.preview_rx.is_some() {
             return;
         }
-        let key_a = self.slot_key(&self.path_a);
+        let key_a = self.slot_key(&self.path_a, self.thread_mm_a, self.thread_auto_a);
         let key_b = if self.compare {
-            self.slot_key(&self.path_b)
+            self.slot_key(&self.path_b, self.thread_mm_b, self.thread_auto_b)
         } else {
             None
         };
@@ -310,14 +325,24 @@ impl CanSimApp {
         let slice = self.slice;
         let bore = self.config().drive().bore_radius() as f32;
         let cfg = self.config();
+        let insert_a = if self.thread_auto_a {
+            -1.0
+        } else {
+            self.thread_mm_a / 1000.0
+        };
+        let insert_b = if self.thread_auto_b {
+            -1.0
+        } else {
+            self.thread_mm_b / 1000.0
+        };
         self.preview_gen = self.preview_gen.wrapping_add(1);
         let gen = self.preview_gen;
         self.status = "Building cutaway preview...".into();
         let (tx, rx) = mpsc::channel();
         self.preview_rx = Some(rx);
         thread::spawn(move || {
-            let a = path_a.map(|p| build_preview_slot(&p, &orient, slice, bore, &cfg));
-            let b = path_b.map(|p| build_preview_slot(&p, &orient, slice, bore, &cfg));
+            let a = path_a.map(|p| build_preview_slot(&p, &orient, slice, bore, &cfg, insert_a));
+            let b = path_b.map(|p| build_preview_slot(&p, &orient, slice, bore, &cfg, insert_b));
             let _ = tx.send(PreviewMsg::Ready {
                 gen,
                 key_a,
@@ -359,7 +384,11 @@ impl CanSimApp {
                     self.preview_tex = Some(Self::texture_from_rgb(ctx, "preview", &slot.image));
                     self.wall_a = slot.wall;
                     self.can_a = Some(slot.can);
-                    self.preview_key_a = key_a;
+                    if self.thread_auto_a {
+                        self.thread_mm_a = slot.insert_m * 1000.0;
+                        self.thread_auto_a = false;
+                    }
+                    self.preview_key_a = self.slot_key(&self.path_a, self.thread_mm_a, false);
                     self.view_stamp.clear();
                 }
                 Err(e) => {
@@ -374,7 +403,11 @@ impl CanSimApp {
                     self.preview_b_tex = Some(Self::texture_from_rgb(ctx, "previewb", &slot.image));
                     self.wall_b = slot.wall;
                     self.can_b = Some(slot.can);
-                    self.preview_key_b = key_b;
+                    if self.thread_auto_b {
+                        self.thread_mm_b = slot.insert_m * 1000.0;
+                        self.thread_auto_b = false;
+                    }
+                    self.preview_key_b = self.slot_key(&self.path_b, self.thread_mm_b, false);
                     self.view_b_stamp.clear();
                     if self.can_a.is_some() {
                         self.status = format!(
@@ -660,6 +693,10 @@ impl CanSimApp {
         self.ammo = AmmoPreset::Lr22Standard;
         self.barrel_in = 16.0;
         self.simulate_bullet = true;
+        self.thread_mm_a = 0.0;
+        self.thread_mm_b = 0.0;
+        self.thread_auto_a = true;
+        self.thread_auto_b = true;
         self.custom_p_bar = 16.3;
         self.custom_t = 960.0;
         self.custom_tau_ms = 1.25;
@@ -716,10 +753,14 @@ impl CanSimApp {
         self.compare = session.compare;
         self.can_a = Some(session.a.loaded_can());
         self.wall_a = session.a.result.wall.clone();
+        self.thread_mm_a = session.a.barrel_insert_m * 1000.0;
+        self.thread_auto_a = false;
         self.result_a = Some(session.a.result);
         if let Some(b) = session.b {
             self.can_b = Some(b.loaded_can());
             self.wall_b = b.result.wall.clone();
+            self.thread_mm_b = b.barrel_insert_m * 1000.0;
+            self.thread_auto_b = false;
             self.result_b = Some(b.result);
         }
         self.delta = session.delta;
@@ -752,14 +793,18 @@ impl CanSimApp {
         let Some(result_a) = self.result_a.as_ref() else {
             return;
         };
+        let mut saved_a = SavedCan::from_result(self.can_a.as_ref(), result_a);
+        saved_a.barrel_insert_m = (self.thread_mm_a / 1000.0).clamp(0.0, 0.035);
+        let saved_b = self.result_b.as_ref().map(|b| {
+            let mut can = SavedCan::from_result(self.can_b.as_ref(), b);
+            can.barrel_insert_m = (self.thread_mm_b / 1000.0).clamp(0.0, 0.035);
+            can
+        });
         let session = SavedSession {
             config: self.config(),
             compare: self.result_b.is_some(),
-            a: SavedCan::from_result(self.can_a.as_ref(), result_a),
-            b: self
-                .result_b
-                .as_ref()
-                .map(|b| SavedCan::from_result(self.can_b.as_ref(), b)),
+            a: saved_a,
+            b: saved_b,
             delta: self.delta.clone(),
         };
         match save_session(&path, &session) {
@@ -799,9 +844,11 @@ impl CanSimApp {
             if slot_b {
                 self.path_b = Some(path);
                 self.preview_key_b = None;
+                self.thread_auto_b = true;
             } else {
                 self.path_a = Some(path);
                 self.preview_key_a = None;
+                self.thread_auto_a = true;
             }
             // Drop any in-flight preview so the newly chosen STL is the one that lands.
             self.preview_gen = self.preview_gen.wrapping_add(1);
@@ -1056,14 +1103,21 @@ fn build_preview_slot(
     slice: SliceMode,
     bore: f32,
     cfg: &SimConfig,
+    insert_m: f32,
 ) -> Result<PreviewSlot, String> {
     let can = load_can(path, orient)?;
+    let insert = if insert_m < 0.0 {
+        cansim::mesh::detect_barrel_insert_m(&can)
+    } else {
+        cansim::mesh::clamp_barrel_insert_m(insert_m)
+    };
     // 2D and 3D both draw the crisp STL cutaway. 3D uses the midplane that
     // matches the solver slice so the idle preview and the live frame agree.
-    let wall = Arc::new(build_wall_overlay(
+    let wall = Arc::new(cansim::walls::build_wall_overlay_seated(
         &can,
         wall_slice_for(cfg.mode, slice),
         bore,
+        insert,
     ));
     let frame = frame_from_wall(&wall);
     let mut overlay = SceneOverlay::default();
@@ -1074,6 +1128,7 @@ fn build_preview_slot(
         can,
         wall: Some(wall),
         image,
+        insert_m: insert,
     })
 }
 
@@ -1313,10 +1368,13 @@ impl eframe::App for CanSimApp {
                     } else if ext.eq_ignore_ascii_case("stl") {
                         if self.path_a.is_none() || !self.compare {
                             self.path_a = Some(path.clone());
+                            self.thread_auto_a = true;
                         } else if self.path_b.is_none() {
                             self.path_b = Some(path.clone());
+                            self.thread_auto_b = true;
                         } else {
                             self.path_a = Some(path.clone());
+                            self.thread_auto_a = true;
                         }
                     }
                 }
@@ -1525,6 +1583,8 @@ impl eframe::App for CanSimApp {
                                                 .clicked()
                                             {
                                                 self.axis_override = None;
+                                                self.thread_auto_a = true;
+                                                self.thread_auto_b = true;
                                                 self.invalidate_preview();
                                             }
                                             for (i, name) in [(0, "X"), (1, "Y"), (2, "Z")] {
@@ -1536,6 +1596,8 @@ impl eframe::App for CanSimApp {
                                                     .clicked()
                                                 {
                                                     self.axis_override = Some(i);
+                                                    self.thread_auto_a = true;
+                                                    self.thread_auto_b = true;
                                                     self.invalidate_preview();
                                                 }
                                             }
@@ -1554,6 +1616,8 @@ impl eframe::App for CanSimApp {
                                         .clicked()
                                         {
                                             self.flip = !self.flip;
+                                            self.thread_auto_a = true;
+                                            self.thread_auto_b = true;
                                             self.invalidate_preview();
                                         }
                                     });
@@ -1585,6 +1649,39 @@ impl eframe::App for CanSimApp {
                                         &barrel_txt,
                                         "Shorter barrel: higher uncorking pressure and a sharper blast. Longer barrel: lower uncorking pressure as the gas has more time to expand.",
                                     );
+                                    ui.add_space(4.0);
+                                    let thread_before = self.thread_mm_a;
+                                    let thread_txt = format!("{:.1} mm", self.thread_mm_a);
+                                    let thread_label = if self.compare { "Thread A" } else { "Thread" };
+                                    setting_slider(
+                                        ui,
+                                        thread_label,
+                                        &mut self.thread_mm_a,
+                                        0.0..=35.0,
+                                        &thread_txt,
+                                        "Thread depth: how far the stub barrel seats into the rear threads. CanSim measures this from the STL. The barrel muzzle, blast chamber, and bullet start sit at this depth. Set 0 for a flush rear face.",
+                                    );
+                                    if (self.thread_mm_a - thread_before).abs() > 0.01 {
+                                        self.thread_auto_a = false;
+                                        self.preview_key_a = None;
+                                    }
+                                    if self.compare {
+                                        ui.add_space(4.0);
+                                        let thread_b_before = self.thread_mm_b;
+                                        let thread_b_txt = format!("{:.1} mm", self.thread_mm_b);
+                                        setting_slider(
+                                            ui,
+                                            "Thread B",
+                                            &mut self.thread_mm_b,
+                                            0.0..=35.0,
+                                            &thread_b_txt,
+                                            "Thread depth for Can B. Measured from that STL, and editable before Run.",
+                                        );
+                                        if (self.thread_mm_b - thread_b_before).abs() > 0.01 {
+                                            self.thread_auto_b = false;
+                                            self.preview_key_b = None;
+                                        }
+                                    }
                                     ui.add_space(4.0);
                                     ui.checkbox(&mut self.simulate_bullet, "Simulate bullet")
                                         .on_hover_text("On by default. The bullet plugs each baffle bore as it passes, so gas is driven sideways into the chamber, and the nose pushes a precursor wave ahead of it. Turn this off for a gas-only run that matches older versions.");
@@ -2498,7 +2595,7 @@ fn help_guide(ui: &mut egui::Ui) {
     );
     help_body(
         ui,
-        "2. In 2. Ballistics, pick Load / Caliber and barrel length. Those set the muzzle uncorking pressure, gas temperature, and blowdown. Simulate bullet is on by default: the bullet plugs each baffle bore and pushes a precursor wave. Turn it off for a gas-only run that matches older versions.",
+        "2. In 2. Ballistics, pick Load / Caliber and barrel length. Those set the muzzle uncorking pressure, gas temperature, and blowdown. Thread depth seats the stub barrel inside the rear threads so the blast chamber starts at the barrel muzzle. Check the cutaway preview before Run. Simulate bullet is on by default: the bullet plugs each baffle bore and pushes a precursor wave. Turn it off for a gas-only run that matches older versions.",
     );
     help_body(
         ui,
