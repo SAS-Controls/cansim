@@ -76,6 +76,21 @@ pub fn run_cli(args: &[String]) -> i32 {
                 }
             }
         }
+        Some("--compare-3d-preview") => {
+            let out = args
+                .iter()
+                .position(|a| a == "--out")
+                .and_then(|i| args.get(i + 1))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/opt/cursor/artifacts/compare_3d_fix_preview.png"));
+            match compare_3d_preview(&out) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            }
+        }
         Some("--headless") => match headless(args) {
             Ok(()) => 0,
             Err(e) => {
@@ -98,7 +113,8 @@ fn print_help() {
          CLI:  CanSim --headless --stl can.stl [--mode 2d|3d] [--quality fast|standard|high]\n\
                       [--ammo 22lr-sv] [--barrel 16] [--mic-dist 35] [--mic-angle 90] [--t-end 3.2] [--out outdir]\n\
                CanSim --e2e --out /opt/cursor/artifacts\n\
-               CanSim --self-test"
+               CanSim --self-test\n\
+               CanSim --compare-3d-preview --out /opt/cursor/artifacts/compare_3d_fix_preview.png"
     );
 }
 
@@ -456,6 +472,71 @@ fn threepanel_preview(out: &Path) -> Result<(), String> {
     }
     save_png(&img, out).map_err(|e| e.to_string())?;
     println!("wrote {}  t={:.2} ms", out.display(), frame.t * 1e3);
+    Ok(())
+}
+
+fn compare_3d_preview(out: &Path) -> Result<(), String> {
+    let (v21, v22) = default_testdata();
+    if !v21.exists() || !v22.exists() {
+        return Err("testdata STLs missing".into());
+    }
+    let mut cfg = SimConfig::default();
+    cfg.mode = SimMode::Full3D;
+    cfg.quality = Quality::Fast;
+    cfg.ammo = AmmoPreset::Lr22Standard;
+    cfg.slice = SliceMode::OpenClip;
+    cfg.t_end_override = Some(0.00018);
+    let stop = Arc::new(AtomicBool::new(false));
+    let a = run_simulation(&v21, &cfg, stop.clone(), |_| {})?;
+    let b = run_simulation(&v22, &cfg, stop, |_| {})?;
+    if a.wall.is_none() || b.wall.is_none() {
+        return Err("3D compare preview is missing a CAD wall overlay".into());
+    }
+    if a.frames.last().map(|f| f.nr) == b.frames.last().map(|f| f.nr)
+        && a.wall.as_ref().map(|w| &w.solid) == b.wall.as_ref().map(|w| &w.solid)
+    {
+        return Err("3D compare preview drew the same wall mask into both slots".into());
+    }
+    let fa = a.frames.last().ok_or("V21 produced no 3D frames")?;
+    let fb = b.frames.last().ok_or("V22 produced no 3D frames")?;
+    let radial_span = fa.nr as f32 * fa.dr;
+    if radial_span > 0.070 {
+        return Err(format!(
+            "3D frame still spans a full diameter ({:.1} mm); mirroring would duplicate the can",
+            radial_span * 1000.0
+        ));
+    }
+    let mut oa = scene_overlay(&a, "CAN A   V21 Slim");
+    let mut ob = scene_overlay(&b, "CAN B   V22 Scorpius");
+    oa.min_width = 1200;
+    ob.min_width = 1200;
+    let ia = render_scene(fa, ColorMap::OpenFoamPro, true, &oa);
+    let ib = render_scene(fb, ColorMap::OpenFoamPro, true, &ob);
+    let w = ia.width().max(ib.width()) + 24;
+    let h = ia.height() + ib.height() + 52;
+    let mut img = RgbImage::from_pixel(w, h, Rgb([0x1E, 0x1E, 0x1E]));
+    draw_text(
+        &mut img,
+        16,
+        10,
+        "CanSim  3D Compare   V21 vs V22   crisp CAD walls",
+        Rgb([0xEA, 0xEA, 0xEA]),
+        2,
+    );
+    blit(&mut img, &ia, 12, 36);
+    blit(&mut img, &ib, 12, 36 + ia.height() + 8);
+    if let Some(dir) = out.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    save_png(&img, out).map_err(|e| e.to_string())?;
+    println!(
+        "wrote {}  A t={:.2} ms nr={}  B t={:.2} ms nr={}",
+        out.display(),
+        fa.t * 1e3,
+        fa.nr,
+        fb.t * 1e3,
+        fb.nr
+    );
     Ok(())
 }
 

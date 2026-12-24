@@ -132,6 +132,20 @@ pub fn preview_can(can: &LoadedCan, cfg: &SimConfig) -> crate::mesh::Mask2D {
     preview_mask(can, cfg.drive().bore_radius() as f32, cfg.slice)
 }
 
+/// Slice used for the crisp display wall. 3D fluid frames are a midplane cut,
+/// so Open clips and azimuthal average still draw the matching STL midplane.
+pub fn wall_slice_for(mode: SimMode, slice: SliceMode) -> SliceMode {
+    if mode == SimMode::Full3D {
+        if slice == SliceMode::Angle90 {
+            SliceMode::Angle90
+        } else {
+            SliceMode::Angle0
+        }
+    } else {
+        slice
+    }
+}
+
 fn dx_for(cfg: &SimConfig, can: &LoadedCan, r_max: f32, z_span: f32) -> f32 {
     match (cfg.mode, cfg.quality) {
         (SimMode::Axisymmetric, Quality::Fast) => 0.00050,
@@ -277,8 +291,9 @@ pub fn run_simulation(
             let mic_z = mic_z.min(domain.z1 as f64 - 1.5 * dx as f64);
             let mic = [mic_r, 0.0, mic_z];
             let mut solver = Euler3D::new(&grid, drive.clone(), muzzle_z, breech_z, mic);
+            let yz_plane = cfg.slice == SliceMode::Angle90;
             {
-                let frame = CutawayFrame::from_3d_slice(&solver.field, solver.gamma, solver.t);
+                let frame = CutawayFrame::from_3d_cut(&solver.field, solver.gamma, solver.t, yz_plane);
                 on_progress(Progress {
                     t: solver.t,
                     t_end,
@@ -316,7 +331,7 @@ pub fn run_simulation(
                     );
                 }
                 if solver.t - last_snap >= snap_every_t || solver.t >= t_end {
-                    let frame = CutawayFrame::from_3d_slice(&solver.field, solver.gamma, solver.t);
+                    let frame = CutawayFrame::from_3d_cut(&solver.field, solver.gamma, solver.t, yz_plane);
                     on_progress(Progress {
                         t: solver.t,
                         t_end,
@@ -346,15 +361,12 @@ pub fn run_simulation(
     }
     let metrics = trace.metrics();
     // Display mask only. Built after the solve so the CFD grid and step loop stay unchanged.
-    let wall = if cfg.mode == SimMode::Axisymmetric {
-        Some(std::sync::Arc::new(crate::walls::build_wall_overlay(
-            &can,
-            cfg.slice,
-            drive.bore_radius() as f32,
-        )))
-    } else {
-        None
-    };
+    // 3D uses the same crisp STL cutaway as 2D; the fluid slice stays on the matching midplane.
+    let wall = Some(std::sync::Arc::new(crate::walls::build_wall_overlay(
+        &can,
+        wall_slice_for(cfg.mode, cfg.slice),
+        drive.bore_radius() as f32,
+    )));
     Ok(SimResult {
         name: can.name,
         frames,

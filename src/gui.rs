@@ -9,11 +9,11 @@ use cansim::idle::{
     RepaintActivity,
 };
 use cansim::sim::{
-    load_can, preview_can, run_compare, run_simulation, Progress, Quality, SimConfig, SimMode,
+    load_can, run_compare, run_simulation, wall_slice_for, Progress, Quality, SimConfig, SimMode,
     SimResult,
 };
 use cansim::viz::{
-    frame_from_wall, render_mask_preview, render_scene, ColorMap, CutawayFrame, SceneOverlay,
+    frame_from_wall, frame_from_wall_like, render_scene, ColorMap, CutawayFrame, SceneOverlay,
 };
 use cansim::walls::{build_wall_overlay, WallOverlay};
 use eframe::egui::{
@@ -98,6 +98,8 @@ pub struct CanSimApp {
     progress: f32,
     status: String,
     live_frame: Option<CutawayFrame>,
+    live_frame_b: Option<CutawayFrame>,
+    live_slot: char,
     result_a: Option<SimResult>,
     result_b: Option<SimResult>,
     delta: Option<CompareDelta>,
@@ -156,6 +158,8 @@ impl Default for CanSimApp {
             progress: 0.0,
             status: "Drop an STL or click Browse.".into(),
             live_frame: None,
+            live_frame_b: None,
+            live_slot: 'A',
             result_a: None,
             result_b: None,
             delta: None,
@@ -293,7 +297,6 @@ impl CanSimApp {
         let orient = self.orient();
         let slice = self.slice;
         let bore = self.config().drive().bore_radius() as f32;
-        let axisymmetric = self.mode == SimMode::Axisymmetric;
         let cfg = self.config();
         self.preview_gen = self.preview_gen.wrapping_add(1);
         let gen = self.preview_gen;
@@ -301,8 +304,8 @@ impl CanSimApp {
         let (tx, rx) = mpsc::channel();
         self.preview_rx = Some(rx);
         thread::spawn(move || {
-            let a = path_a.map(|p| build_preview_slot(&p, &orient, slice, bore, axisymmetric, &cfg));
-            let b = path_b.map(|p| build_preview_slot(&p, &orient, slice, bore, axisymmetric, &cfg));
+            let a = path_a.map(|p| build_preview_slot(&p, &orient, slice, bore, &cfg));
+            let b = path_b.map(|p| build_preview_slot(&p, &orient, slice, bore, &cfg));
             let _ = tx.send(PreviewMsg::Ready {
                 gen,
                 key_a,
@@ -635,6 +638,12 @@ impl CanSimApp {
         self.result_b = None;
         self.delta = None;
         self.live_frame = None;
+        self.live_frame_b = None;
+        self.live_slot = 'A';
+        self.view_tex = None;
+        self.view_b_tex = None;
+        self.view_stamp.clear();
+        self.view_b_stamp.clear();
         self.frame_idx = 0;
         self.status = "Building mesh and starting solver...".into();
         let (tx, rx) = mpsc::channel();
@@ -670,10 +679,24 @@ impl CanSimApp {
         let mut done = false;
         while let Ok(msg) = rx.try_recv() {
             match msg {
-                WorkerMsg::Progress { p, .. } => {
-                    self.progress = (p.t / p.t_end.max(1e-9)).clamp(0.0, 1.0) as f32;
+                WorkerMsg::Progress { slot, p } => {
+                    self.live_slot = slot;
+                    let frac = (p.t / p.t_end.max(1e-9)).clamp(0.0, 1.0) as f32;
+                    self.progress = if self.compare {
+                        if slot == 'B' {
+                            0.5 + 0.5 * frac
+                        } else {
+                            0.5 * frac
+                        }
+                    } else {
+                        frac
+                    };
                     if let Some(f) = p.frame {
-                        self.live_frame = Some(f);
+                        if slot == 'B' {
+                            self.live_frame_b = Some(f);
+                        } else {
+                            self.live_frame = Some(f);
+                        }
                     }
                     self.status = format!(
                         "t = {:.2} ms / {:.2} ms    step {}    mic {:.0} Pa",
@@ -729,8 +752,39 @@ impl CanSimApp {
         }
     }
 
+    fn compare_slot_title(&self, slot: char) -> String {
+        if !self.running || self.result_b.is_some() {
+            return if slot == 'B' {
+                "Can B".into()
+            } else {
+                "Can A".into()
+            };
+        }
+        if slot == 'A' {
+            if self.live_slot == 'B' {
+                "CAN A   DONE".into()
+            } else {
+                "CAN A   RUNNING".into()
+            }
+        } else if self.live_slot == 'B' || self.live_frame_b.is_some() {
+            "CAN B   RUNNING".into()
+        } else {
+            "CAN B   QUEUED".into()
+        }
+    }
+
+    fn queued_frame(wall: &WallOverlay) -> CutawayFrame {
+        frame_from_wall(wall)
+    }
+
     fn overlay_for(&self, title: &str) -> SceneOverlay {
-        let (mic_z, mic_r, wave_t, wave_p) = if let Some(r) = &self.result_a {
+        let slot_b = title.contains('B');
+        let result = if slot_b {
+            self.result_b.as_ref()
+        } else {
+            self.result_a.as_ref()
+        };
+        let (mic_z, mic_r, wave_t, wave_p) = if let Some(r) = result {
             (
                 r.mic_z as f32,
                 r.mic_r as f32,
@@ -740,7 +794,7 @@ impl CanSimApp {
         } else {
             (f32::NAN, f32::NAN, Vec::new(), Vec::new())
         };
-        let wall = if title.contains('B') {
+        let wall = if slot_b {
             self.result_b
                 .as_ref()
                 .and_then(|r| r.wall.clone())
@@ -779,31 +833,26 @@ fn build_preview_slot(
     orient: &OrientOptions,
     slice: SliceMode,
     bore: f32,
-    axisymmetric: bool,
     cfg: &SimConfig,
 ) -> Result<PreviewSlot, String> {
     let can = load_can(path, orient)?;
-    if axisymmetric {
-        let wall = Arc::new(build_wall_overlay(&can, slice, bore));
-        let frame = frame_from_wall(&wall);
-        let mut overlay = SceneOverlay::default();
-        overlay.title = format!("{}   Cutaway preview", can.name);
-        overlay.wall = Some(wall.clone());
-        let image = render_scene(&frame, ColorMap::OpenFoamPro, true, &overlay);
-        Ok(PreviewSlot {
-            can,
-            wall: Some(wall),
-            image,
-        })
-    } else {
-        let mask = preview_can(&can, cfg);
-        let image = render_mask_preview(&mask, 2);
-        Ok(PreviewSlot {
-            can,
-            wall: None,
-            image,
-        })
-    }
+    // 2D and 3D both draw the crisp STL cutaway. 3D uses the midplane that
+    // matches the solver slice so the idle preview and the live frame agree.
+    let wall = Arc::new(build_wall_overlay(
+        &can,
+        wall_slice_for(cfg.mode, slice),
+        bore,
+    ));
+    let frame = frame_from_wall(&wall);
+    let mut overlay = SceneOverlay::default();
+    overlay.title = format!("{}   Cutaway preview", can.name);
+    overlay.wall = Some(wall.clone());
+    let image = render_scene(&frame, ColorMap::OpenFoamPro, true, &overlay);
+    Ok(PreviewSlot {
+        can,
+        wall: Some(wall),
+        image,
+    })
 }
 
 fn stack_png(a: &image::RgbImage, b: &image::RgbImage) -> image::RgbImage {
@@ -981,7 +1030,14 @@ impl eframe::App for CanSimApp {
 
         egui::TopBottomPanel::top("header")
             .exact_height(52.0)
-            .frame(Frame::none().fill(BG_MEDIUM).inner_margin(Margin::symmetric(16.0, 8.0)))
+            .frame(
+                Frame::none().fill(BG_MEDIUM).inner_margin(Margin {
+                    left: 16.0,
+                    right: 22.0,
+                    top: 8.0,
+                    bottom: 8.0,
+                }),
+            )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("CanSim").size(20.0).color(TEXT_PRIMARY).strong());
@@ -991,6 +1047,7 @@ impl eframe::App for CanSimApp {
                             .color(TEXT_SECONDARY),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(6.0);
                         if self.running {
                             status_pill(ui, "RUNNING", STATUS_WARN);
                         } else if self.result_a.is_some() {
@@ -998,7 +1055,12 @@ impl eframe::App for CanSimApp {
                         } else {
                             status_pill(ui, "IDLE", TEXT_MUTED);
                         }
-                        ui.label(RichText::new(&self.status).size(12.0).color(TEXT_PRIMARY));
+                        ui.add_space(8.0);
+                        // Keep the live clock inside the window. Truncate only the
+                        // trailing step/mic text if the header is narrow.
+                        let status = RichText::new(&self.status).size(12.0).color(TEXT_PRIMARY);
+                        ui.add(egui::Label::new(status).truncate())
+                            .on_hover_text(&self.status);
                         if ghost_button(ui, "? Help")
                             .on_hover_text("Open the CanSim Help and Settings Guide. Esc closes it.")
                             .clicked()
@@ -1386,10 +1448,129 @@ impl eframe::App for CanSimApp {
                     .rounding(Rounding::same(8.0))
                     .inner_margin(Margin::same(8.0))
                     .show(ui, |ui| {
-                        if self.result_a.is_none() && self.live_frame.is_none() {
+                        if self.compare && self.running && self.result_b.is_none() {
+                            let a_t = self
+                                .live_frame
+                                .as_ref()
+                                .map(|f| f.t)
+                                .unwrap_or(-1.0);
+                            let b_t = self
+                                .live_frame_b
+                                .as_ref()
+                                .map(|f| f.t)
+                                .unwrap_or(-1.0);
+                            let stamp = format!(
+                                "compare-live|{}|{:.6}|{:.6}|{}|{}|{}",
+                                self.live_slot,
+                                a_t,
+                                b_t,
+                                self.cmap.label(),
+                                self.wall_a.is_some(),
+                                self.wall_b.is_some()
+                            );
+                            let frame_a = self.live_frame.clone().or_else(|| {
+                                self.wall_a.as_ref().map(|w| Self::queued_frame(w))
+                            });
+                            let frame_b = self.live_frame_b.clone().or_else(|| {
+                                match (&self.wall_b, &frame_a) {
+                                    (Some(wall), Some(like)) => {
+                                        Some(frame_from_wall_like(wall, like))
+                                    }
+                                    (Some(wall), None) => Some(Self::queued_frame(wall)),
+                                    _ => None,
+                                }
+                            });
+                            if let (Some(frame_a), Some(frame_b)) = (frame_a, frame_b) {
+                                if view_cache_needs_rebuild(
+                                    &self.view_stamp,
+                                    &stamp,
+                                    self.view_tex.is_none(),
+                                ) {
+                                    let mut ov_a = self.overlay_for("Can A");
+                                    ov_a.title = self.compare_slot_title('A');
+                                    ov_a.wall = self.wall_a.clone();
+                                    let img_a = render_scene(&frame_a, self.cmap, true, &ov_a);
+                                    self.view_tex =
+                                        Some(Self::texture_from_rgb(ctx, "view", &img_a));
+                                    self.view_stamp = stamp.clone();
+                                }
+                                if view_cache_needs_rebuild(
+                                    &self.view_b_stamp,
+                                    &stamp,
+                                    self.view_b_tex.is_none(),
+                                ) {
+                                    let mut ov_b = self.overlay_for("Can B");
+                                    ov_b.title = self.compare_slot_title('B');
+                                    ov_b.wall = self.wall_b.clone();
+                                    let img_b = render_scene(&frame_b, self.cmap, true, &ov_b);
+                                    self.view_b_tex =
+                                        Some(Self::texture_from_rgb(ctx, "viewb", &img_b));
+                                    self.view_b_stamp = stamp;
+                                }
+                            }
+                            // Draw each slot on its own so Can B stays full size
+                            // and readable while it is queued behind Can A.
+                            if self.view_tex.is_some() && self.view_b_tex.is_some() {
+                                let half = ((ui.available_height() - 44.0) * 0.5).max(110.0);
+                                let avail_w = ui.available_width();
+                                let scale = match (&self.view_tex, &self.view_b_tex) {
+                                    (Some(a), Some(b)) => {
+                                        let sa = a.size_vec2();
+                                        let sb = b.size_vec2();
+                                        (avail_w / sa.x.max(1.0))
+                                            .min(half / sa.y.max(1.0))
+                                            .min(avail_w / sb.x.max(1.0))
+                                            .min(half / sb.y.max(1.0))
+                                            .clamp(0.05, 4.0)
+                                    }
+                                    _ => 1.0,
+                                };
+                                let a_time = self
+                                    .live_frame
+                                    .as_ref()
+                                    .map(|f| f.t)
+                                    .unwrap_or(0.0);
+                                let b_time = self
+                                    .live_frame_b
+                                    .as_ref()
+                                    .map(|f| f.t)
+                                    .unwrap_or(0.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}    t = {:.2} ms",
+                                        self.compare_slot_title('A'),
+                                        a_time * 1e3
+                                    ))
+                                    .size(14.0)
+                                    .color(TEXT_PRIMARY)
+                                    .strong(),
+                                );
+                                if let Some(tex) = &self.view_tex {
+                                    show_scaled_image(ui, tex, scale);
+                                }
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}    t = {:.2} ms",
+                                        self.compare_slot_title('B'),
+                                        b_time * 1e3
+                                    ))
+                                    .size(14.0)
+                                    .color(TEXT_PRIMARY)
+                                    .strong(),
+                                );
+                                if let Some(tex) = &self.view_b_tex {
+                                    show_scaled_image(ui, tex, scale);
+                                }
+                            } else if let Some(tex) = &self.preview_tex {
+                                show_fitted_image(ui, tex);
+                                if let Some(tex_b) = &self.preview_b_tex {
+                                    show_fitted_image(ui, tex_b);
+                                }
+                            }
+                        } else if self.result_a.is_none() && self.live_frame.is_none() {
                             ui.label(
                                 RichText::new(
-                                    "2D axial cutaway preview. Confirm breech and muzzle, then Run.",
+                                    "Axial cutaway preview. Confirm breech and muzzle, then Run.",
                                 )
                                 .color(TEXT_SECONDARY),
                             );
@@ -1496,8 +1677,14 @@ impl eframe::App for CanSimApp {
                                     self.view_stamp = stamp;
                                 }
                             }
+                            let compare_pair = self.cmap != ColorMap::ThreePanel && self.result_b.is_some();
+                            let panel_h = if compare_pair {
+                                (ui.available_height() * 0.5).max(120.0)
+                            } else {
+                                ui.available_height()
+                            };
                             if let Some(tex) = &self.view_tex {
-                                show_fitted_image(ui, tex);
+                                show_fitted_image_in(ui, tex, panel_h);
                             }
                             if self.cmap != ColorMap::ThreePanel {
                                 if let Some(rb) = &self.result_b {
@@ -1528,7 +1715,7 @@ impl eframe::App for CanSimApp {
                                             self.view_b_stamp = stamp_b;
                                         }
                                         if let Some(tex_b) = &self.view_b_tex {
-                                            show_fitted_image(ui, tex_b);
+                                            show_fitted_image_in(ui, tex_b, panel_h);
                                         }
                                     }
                                 }
@@ -1716,11 +1903,20 @@ fn help_guide(ui: &mut egui::Ui) {
 }
 
 fn show_fitted_image(ui: &mut egui::Ui, tex: &TextureHandle) {
+    show_fitted_image_in(ui, tex, ui.available_height());
+}
+
+fn show_fitted_image_in(ui: &mut egui::Ui, tex: &TextureHandle, max_height: f32) {
     let avail = ui.available_size();
     let size = tex.size_vec2();
     let scale = (avail.x / size.x.max(1.0))
-        .min(avail.y / size.y.max(1.0))
-        .clamp(0.2, 4.0);
+        .min(max_height.max(1.0) / size.y.max(1.0))
+        .clamp(0.05, 4.0);
+    show_scaled_image(ui, tex, scale);
+}
+
+fn show_scaled_image(ui: &mut egui::Ui, tex: &TextureHandle, scale: f32) {
+    let size = tex.size_vec2();
     ui.add(
         egui::Image::new(tex)
             .fit_to_exact_size(size * scale)

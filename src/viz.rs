@@ -146,10 +146,38 @@ impl CutawayFrame {
     }
 
     pub fn from_3d_slice(field: &crate::euler3d::Field3D, gamma: f64, t: f64) -> Self {
-        let nx = field.nx;
+        Self::from_3d_cut(field, gamma, t, false)
+    }
+
+    /// Radial half of a 3D midplane cut.
+    ///
+    /// The solver slice already spans both sides of the bore. The viewport
+    /// mirrors a radial frame, so this keeps only the axis-to-wall half.
+    /// `yz_plane` cuts the X midplane and walks radius along Y; otherwise the
+    /// cut is the Y midplane and radius walks along X.
+    pub fn from_3d_cut(
+        field: &crate::euler3d::Field3D,
+        gamma: f64,
+        t: f64,
+        yz_plane: bool,
+    ) -> Self {
+        let dx = field.dx;
+        let (n_across, origin_across) = if yz_plane {
+            (field.ny, field.origin[1])
+        } else {
+            (field.nx, field.origin[0])
+        };
+        // Floor matches the solver cell that contains the bore axis.
+        let center = (((0.0 - origin_across) / dx).floor() as isize)
+            .clamp(0, n_across as isize - 1) as usize;
+        let plane = if yz_plane {
+            (((0.0 - field.origin[0]) / dx).floor() as isize).clamp(0, field.nx as isize - 1) as usize
+        } else {
+            (((0.0 - field.origin[1]) / dx).floor() as isize).clamp(0, field.ny as isize - 1) as usize
+        };
+        let nr = (n_across - center).max(1);
         let nz = field.nz;
-        let j = field.ny / 2;
-        let n = nz * nx;
+        let n = nz * nr;
         let mut solid = vec![false; n];
         let mut rho = vec![0.0f32; n];
         let mut p = vec![0.0f32; n];
@@ -159,15 +187,20 @@ impl CutawayFrame {
         let mut mach = vec![0.0f32; n];
         let mut temp = vec![0.0f32; n];
         for k in 0..nz {
-            for i in 0..nx {
-                let id3 = field.idx(i, j, k);
-                let id = k * nx + i;
+            for ir in 0..nr {
+                let across = (center + ir).min(n_across - 1);
+                let id3 = if yz_plane {
+                    field.idx(plane, across, k)
+                } else {
+                    field.idx(across, plane, k)
+                };
+                let id = k * nr + ir;
                 solid[id] = field.solid[id3];
                 let w = field.w[id3];
                 rho[id] = w.rho as f32;
                 p[id] = w.p as f32;
                 u[id] = w.w as f32;
-                v[id] = w.u as f32;
+                v[id] = if yz_plane { w.v as f32 } else { w.u as f32 };
                 speed[id] = w.speed() as f32;
                 mach[id] = w.mach(gamma) as f32;
                 temp[id] = crate::gas::temperature(w.rho, w.p) as f32;
@@ -175,10 +208,10 @@ impl CutawayFrame {
         }
         Self {
             nz,
-            nr: nx,
+            nr,
             z0: field.origin[2] as f32,
-            dz: field.dx as f32,
-            dr: field.dx as f32,
+            dz: dx as f32,
+            dr: dx as f32,
             solid,
             rho,
             p,
@@ -769,6 +802,41 @@ pub fn frame_from_wall(wall: &crate::walls::WallOverlay) -> CutawayFrame {
         z0: wall.z0,
         dz,
         dr,
+        solid,
+        rho: vec![1.225; n],
+        p: vec![101_325.0; n],
+        u: vec![0.0; n],
+        v: vec![0.0; n],
+        speed: vec![0.0; n],
+        mach: vec![0.0; n],
+        temp: vec![288.0; n],
+        t: 0.0,
+    }
+}
+
+/// Sample a CAD wall mask onto another frame's display grid.
+///
+/// Compare uses this for a queued slot so its cutaway has the same axial and
+/// radial extent as the slot that is already running.
+pub fn frame_from_wall_like(
+    wall: &crate::walls::WallOverlay,
+    like: &CutawayFrame,
+) -> CutawayFrame {
+    let n = like.nz * like.nr;
+    let mut solid = vec![false; n];
+    for iz in 0..like.nz {
+        for ir in 0..like.nr {
+            let z = like.z0 + (iz as f32 + 0.5) * like.dz;
+            let r = (ir as f32 + 0.5) * like.dr;
+            solid[iz * like.nr + ir] = wall.sample(z, r);
+        }
+    }
+    CutawayFrame {
+        nz: like.nz,
+        nr: like.nr,
+        z0: like.z0,
+        dz: like.dz,
+        dr: like.dr,
         solid,
         rho: vec![1.225; n],
         p: vec![101_325.0; n],
@@ -1413,6 +1481,41 @@ mod tests {
         let frame = frame_from_wall(&wall);
         assert!(frame.nz >= 8 && frame.nr >= 8);
         assert!(!frame.solid[frame.idx(0, 0)], "bore stays open in the preview frame");
+    }
+
+    #[test]
+    fn three_d_slice_keeps_a_radial_half() {
+        let nx = 11;
+        let ny = 11;
+        let nz = 6;
+        let dx = 0.002;
+        let n = nx * ny * nz;
+        let mut solid = vec![false; n];
+        let field = crate::euler3d::Field3D {
+            nx,
+            ny,
+            nz,
+            dx,
+            origin: [-0.011, -0.011, 0.0],
+            solid: {
+                for k in 0..nz {
+                    for j in 0..ny {
+                        for i in 0..nx {
+                            let id = (k * ny + j) * nx + i;
+                            solid[id] = i == 0 || i == nx - 1;
+                        }
+                    }
+                }
+                solid
+            },
+            w: vec![crate::gas::Prim::ambient(); n],
+        };
+        let frame = CutawayFrame::from_3d_slice(&field, 1.4, 0.0);
+        let center = ((0.0 - field.origin[0]) / dx).floor() as usize;
+        assert_eq!(frame.nr, nx - center, "3D display frame must be the axis-to-wall half");
+        assert!(frame.nr < nx, "full-diameter 3D slice would mirror into a second can");
+        assert!(frame.solid[frame.idx(0, frame.nr - 1)], "outer +X wall stays in the radial half");
+        assert!(!frame.solid[frame.idx(0, 0)], "bore axis stays open");
     }
 }
 
