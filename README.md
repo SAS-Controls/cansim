@@ -26,6 +26,7 @@ The solver is a gas-only compressible Euler blast model. There is no moving bull
 - **Save Sim** / **Open Sim** store a finished single or Compare run as a `.cansim` file
 - Self-contained **H.264 MP4** export, plus PNG frames and CSV waveforms
 - Built-in **? Help** guide and hover tooltips on the controls
+- Numbered left sidebar with a pinned **Run** / **Stop** dock, so the solve controls stay visible at 1280×800
 
 ## Screenshots
 
@@ -68,16 +69,17 @@ The solver is a gas-only compressible Euler blast model. There is no moving bull
 | **Open Sim** | Reopen a `.cansim` file in the viewer. Frames, charts, playback, and export work without the solver. |
 | **Flip Breech / Muzzle** | Swap the ends if the cutaway shows the muzzle on the left. |
 | **Axis** | Auto uses the longest STL axis. X, Y, or Z forces the bore axis. |
-| **Ballistics** | Presets: `.22 LR` Quiet / Standard / High Velocity, `9mm` 147 gr subsonic, `9mm` 115 gr supersonic, `.300 BLK` subsonic, `5.56 NATO`, and Custom. Custom exposes peak pressure, gas temperature, blowdown time, and bore diameter. |
-| **Barrel in** | 3–20 in. A shorter barrel raises uncorking pressure and sharpens the blast. A longer barrel lowers uncorking pressure. |
-| **2D Axi** | Fast high-resolution axisymmetric slice. Default screening mode. |
-| **3D** | Full voxel solver for asymmetric clips, ports, and lattices, at a coarser grid than 2D. |
-| **Fast / Standard / High** | 2D cell size about 0.50 mm, 0.35 mm, and 0.25 mm. Crisp CAD walls render in all three. |
-| **Open clips** | Keeps clips, ports, and lattice passages open in the 2D cutaway. |
+| **Load / Caliber** | Presets: `.22 LR` Quiet / Standard / High Velocity, `9mm` 147 gr subsonic, `9mm` 115 gr supersonic, `.300 BLK` subsonic, `5.56 NATO`, and Custom. Custom exposes peak pressure, gas temperature, blowdown time, and bore diameter. |
+| **Barrel** | 3–20 in. A shorter barrel raises uncorking pressure and sharpens the blast. A longer barrel lowers uncorking pressure. |
+| **Mode: 2D Axi** | Fast high-resolution axisymmetric slice. Default screening mode. |
+| **Mode: 3D** | Full voxel solver for asymmetric clips, ports, and lattices, at a coarser grid than 2D. |
+| **Quality: Fast / Standard / High** | 2D cell size about 0.50 mm, 0.35 mm, and 0.25 mm. Crisp CAD walls render in all three. |
+| **View slice: Open clips** | Keeps clips, ports, and lattice passages open in the 2D cutaway. |
 | **Slice 0°** / **Slice 90°** | Literal flat X-Z or Y-Z cut through the suppressor. |
-| **Azimuthal average** | 360° circumferential average of the solid wall. |
-| **Distance mm** | Range from the muzzle exit to the virtual mic. Default 35 mm. Keep it identical between cans. |
-| **Angle deg** | 0° is straight downrange in the jet. 90° is beside the muzzle and is the default. |
+| **Azimuthal avg** | 360° circumferential average of the solid wall. |
+| **Distance** | Range from the muzzle exit to the virtual mic. Default 35 mm. Keep it identical between cans. |
+| **Angle** | 0° is straight downrange in the jet. 90° is beside the muzzle and is the default. |
+| **Run / Stop** | Pinned at the bottom of the left sidebar with the progress bar and elapsed / ETA, so they stay visible when the settings scroll. |
 | **Play / Pause, step, Loop, Speed, Timeline** | Review the saved frames after a run. |
 | **View menu** | OpenFOAM Pro, Velocity, Mach, Pressure, Temperature, Schlieren, Overpressure, and 3-Panel. |
 | **MP4 / PNG / CSV** | Export the animation, the current frame, or the mic waveform. MP4 is self-contained H.264. |
@@ -150,6 +152,7 @@ Both files are stored threads-up (`Z = 180` breech, `Z = 0` muzzle). CanSim flip
 
 ## Changelog
 
+- **v0.2.11** — Left settings sidebar is numbered and easier to scan. **Run** / **Stop**, the progress bar, and elapsed / ETA stay pinned at the bottom so they do not clip at 1280×800.
 - **v0.2.10** — **Reset** clears a session back to idle. **Save Sim** / **Open Sim** store and reopen `.cansim` runs, including Compare.
 - **v0.2.9** — Animation export writes a self-contained H.264 MP4. Cutaway fill and the 3D solid mask keep the bore and chamber as air and the wall as solid.
 - **v0.2.8** — Compare panels stay full width from preview through the finished run.
