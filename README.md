@@ -160,3 +160,7 @@ Both files are stored threads-up (`Z = 180` breech, `Z = 0` muzzle). CanSim flip
 ## Physics notes
 
 This is an engineering blast model for ranking cans. Peak pressures are interior-ballistics muzzle uncorking states scaled by barrel length. The virtual microphone sits beside the muzzle by default, 35 mm at 90°. Reported peak SPL uses positive overpressure; max \|Δp\| swing is listed separately.
+
+## License
+
+CanSim is released under the [MIT License](LICENSE). Anyone is free to copy, clone, modify, share, or build on it. Keep the copyright notice and the license text with copies of the software.
