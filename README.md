@@ -23,11 +23,11 @@ The solver is a gas-only compressible Euler blast model (no moving bullet): a ti
 - CAD overlays: gunmetal walls, scale bar, timestamp, colorbar, virtual-mic marker, and a synced mic waveform
 - Virtual-mic waveform, positive peak overpressure (Pa and dB SPL), max |Δp| swing, A-weighted SEL estimate, exit-jet speed, breech backpressure impulse
 - Compare mode: Slot A vs Slot B with Δ dB
-- Export GIF, PNG sequence, and CSV waveform
+- Export MP4 (H.264), PNG sequence, and CSV waveform
 
 ## Windows
 
-Copy `CanSim.exe` anywhere and double-click it. No extra DLLs.
+Copy `CanSim.exe` anywhere and double-click it. No extra DLLs and no ffmpeg install. Animation export writes a portable H.264 `.mp4`.
 
 Headless:
 

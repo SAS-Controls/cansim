@@ -9,6 +9,7 @@ pub mod gas;
 pub mod idle;
 pub mod mesh;
 pub mod metrics;
+pub mod mp4;
 pub mod sim;
 pub mod solver;
 pub mod stl;

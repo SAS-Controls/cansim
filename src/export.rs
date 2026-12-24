@@ -1,10 +1,10 @@
-//! PNG, GIF, and CSV export helpers.
+//! PNG, MP4, and CSV export helpers.
 
 use crate::metrics::Trace;
+use crate::mp4::write_mp4;
 use crate::viz::{render_scene, ColorMap, CutawayFrame, SceneOverlay};
 use crate::walls::WallOverlay;
-use image::codecs::gif::{GifEncoder, Repeat};
-use image::{Delay, Frame, Rgb, RgbImage};
+use image::{Rgb, RgbImage};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
@@ -49,8 +49,8 @@ pub fn save_png_sequence(
     Ok(())
 }
 
-pub fn save_gif(frames: &[CutawayFrame], cmap: ColorMap, path: &Path) -> io::Result<()> {
-    save_gif_with_trace(
+pub fn save_mp4(frames: &[CutawayFrame], cmap: ColorMap, path: &Path) -> io::Result<()> {
+    save_mp4_with_trace(
         frames,
         cmap,
         path,
@@ -63,7 +63,7 @@ pub fn save_gif(frames: &[CutawayFrame], cmap: ColorMap, path: &Path) -> io::Res
     )
 }
 
-pub fn save_gif_with_trace(
+pub fn save_mp4_with_trace(
     frames: &[CutawayFrame],
     cmap: ColorMap,
     path: &Path,
@@ -77,20 +77,12 @@ pub fn save_gif_with_trace(
     if frames.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no frames"));
     }
-    if let Some(dir) = path.parent() {
-        if !dir.as_os_str().is_empty() {
-            fs::create_dir_all(dir)?;
-        }
-    }
-    let file = File::create(path)?;
-    let mut enc = GifEncoder::new(file);
-    enc.set_repeat(Repeat::Infinite)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
     // Target ~28 FPS playback of the recorded transient.
     let target = 96usize;
     let step = (frames.len() / target).max(1);
     let picked: Vec<&CutawayFrame> = frames.iter().step_by(step).collect();
     let total = picked.len().max(1);
+    let mut images = Vec::with_capacity(picked.len());
     for (i, f) in picked.iter().enumerate() {
         let overlay = SceneOverlay {
             title: title.to_string(),
@@ -102,18 +94,16 @@ pub fn save_gif_with_trace(
             wall: wall.clone(),
             ..SceneOverlay::default()
         };
-        let rgb = render_scene(f, cmap, true, &overlay);
-        let rgba = image::DynamicImage::ImageRgb8(rgb).into_rgba8();
-        let frame = Frame::from_parts(rgba, 0, 0, Delay::from_numer_denom_ms(36, 1));
-        enc.encode_frame(frame)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-        progress(i + 1, total);
+        images.push(render_scene(f, cmap, true, &overlay));
+        progress(i + 1, total.saturating_mul(2));
     }
-    Ok(())
+    write_mp4(path, &images, |done, _| {
+        progress(total + done, total.saturating_mul(2));
+    })
 }
 
 /// Stack Can A over Can B for a compare-mode animation.
-pub fn save_compare_gif(
+pub fn save_compare_mp4(
     frames_a: &[CutawayFrame],
     frames_b: &[CutawayFrame],
     cmap: ColorMap,
@@ -129,20 +119,12 @@ pub fn save_compare_gif(
     if frames_a.is_empty() || frames_b.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no frames"));
     }
-    if let Some(dir) = path.parent() {
-        if !dir.as_os_str().is_empty() {
-            fs::create_dir_all(dir)?;
-        }
-    }
-    let file = File::create(path)?;
-    let mut enc = GifEncoder::new(file);
-    enc.set_repeat(Repeat::Infinite)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
     let n = frames_a.len().min(frames_b.len());
     let target = 96usize;
     let step = (n / target).max(1);
     let indices: Vec<usize> = (0..n).step_by(step).collect();
     let total = indices.len().max(1);
+    let mut images = Vec::with_capacity(indices.len());
     for (k, &i) in indices.iter().enumerate() {
         let fb = &frames_b[i.min(frames_b.len() - 1)];
         let canvas = crate::viz::SharedCanvas::for_frames(&frames_a[i], fb, 0.00010);
@@ -183,13 +165,12 @@ pub fn save_compare_gif(
         } else {
             stack_vertical(&ia, &ib)
         };
-        let rgba = image::DynamicImage::ImageRgb8(rgb).into_rgba8();
-        let frame = Frame::from_parts(rgba, 0, 0, Delay::from_numer_denom_ms(36, 1));
-        enc.encode_frame(frame)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-        progress(k + 1, total);
+        images.push(rgb);
+        progress(k + 1, total.saturating_mul(2));
     }
-    Ok(())
+    write_mp4(path, &images, |done, _| {
+        progress(total + done, total.saturating_mul(2));
+    })
 }
 
 fn stack_vertical(a: &RgbImage, b: &RgbImage) -> RgbImage {
@@ -233,4 +214,28 @@ pub fn save_csv(trace: &Trace, path: &Path) -> io::Result<()> {
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mp4::{self, validate_mp4_bytes};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn mp4_export_roundtrip_from_synthetic_rgb() {
+        let frames: Vec<RgbImage> = (0..4)
+            .map(|i| RgbImage::from_pixel(80, 46, Rgb([30, 40 + i * 20, 90])))
+            .collect();
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("cansim_mp4_test_{stamp}.mp4"));
+        mp4::write_mp4(&path, &frames, |_, _| {}).expect("write mp4");
+        let data = fs::read(&path).expect("read mp4");
+        let _ = fs::remove_file(&path);
+        assert!(data.len() > 0);
+        validate_mp4_bytes(&data).expect("valid mp4");
+    }
 }

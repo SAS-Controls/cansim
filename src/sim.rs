@@ -207,6 +207,10 @@ pub fn run_simulation(
     let z_span = domain.z1 - domain.z0;
     let dx = dx_for(cfg, &can, r_max, z_span);
     let grid = voxelize(&can, &domain, dx, drive.bore_radius() as f32);
+    // The solver must never run on an inside-out solid mask.
+    if grid.solid.first().copied().unwrap_or(true) {
+        return Err("3D solid mask inverted: domain corner is not fluid".into());
+    }
     let path_m = (can.length + stub + exterior) as f64;
     let t_end = cfg.t_end_override.unwrap_or_else(|| drive.t_end(path_m));
     let snap_every_t = t_end / 100.0;

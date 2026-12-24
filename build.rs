@@ -3,7 +3,41 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
     let target = std::env::var("TARGET").unwrap_or_default();
+    if target.contains("windows") && target.contains("gnu") {
+        // OpenH264 is C++. Keep the portable exe free of libstdc++-6.dll.
+        if let Ok(out) = std::process::Command::new("x86_64-w64-mingw32-g++")
+            .arg("-print-file-name=libstdc++.a")
+            .output()
+        {
+            let path = String::from_utf8_lossy(&out.stdout);
+            let lib = std::path::Path::new(path.trim());
+            if let Some(dir) = lib.parent() {
+                if dir.as_os_str() != "" && dir.as_os_str() != "." {
+                    println!("cargo:rustc-link-search=native={}", dir.display());
+                }
+            }
+        }
+        println!("cargo:rustc-link-lib=static=stdc++");
+        // Append after any dependency `-lstdc++` so the GNU linker keeps the static archive.
+        println!("cargo:rustc-link-arg-bins=-Wl,-Bstatic");
+        println!("cargo:rustc-link-arg-bins=-lstdc++");
+        println!("cargo:rustc-link-arg-bins=-Wl,-Bdynamic");
+    }
     if !target.contains("windows") {
+        // OpenH264 is C++; rust-lld does not search the host GCC libstdc++ directory.
+        if let Ok(out) = std::process::Command::new("g++")
+            .arg("-print-file-name=libstdc++.so")
+            .output()
+        {
+            let path = String::from_utf8_lossy(&out.stdout);
+            let lib = std::path::Path::new(path.trim());
+            if let Some(dir) = lib.parent() {
+                if dir.as_os_str() != "" && dir.as_os_str() != "." {
+                    println!("cargo:rustc-link-search=native={}", dir.display());
+                }
+            }
+        }
+        println!("cargo:rustc-link-lib=dylib=stdc++");
         return;
     }
 

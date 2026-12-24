@@ -1,7 +1,7 @@
 //! Native egui desktop interface with an industrial dark engineering theme.
 
 use cansim::ammo::{AmmoPreset, BlastDrive};
-use cansim::export::{save_compare_gif, save_csv, save_gif_with_trace, save_png};
+use cansim::export::{save_compare_mp4, save_csv, save_mp4_with_trace, save_png};
 use cansim::mesh::{LoadedCan, OrientOptions, SliceMode};
 use cansim::metrics::{CompareDelta, Metrics};
 use cansim::idle::{
@@ -461,13 +461,13 @@ impl CanSimApp {
         }
     }
 
-    fn begin_export_gif(&mut self) {
+    fn begin_export_mp4(&mut self) {
         if self.exporting || !self.has_frames() {
             return;
         }
-        let default = format!("{}_blast.gif", self.export_stem());
+        let default = format!("{}_animation.mp4", self.export_stem());
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("GIF", &["gif"])
+            .add_filter("MP4", &["mp4"])
             .set_file_name(&default)
             .save_file()
         else {
@@ -489,11 +489,11 @@ impl CanSimApp {
         self.export_done = 0;
         self.export_total = 0;
         self.saved_path = None;
-        self.status = "Exporting GIF...".into();
+        self.status = "Exporting MP4...".into();
         thread::spawn(move || {
             let tx_prog = tx.clone();
             let outcome = if let Some(b) = result_b {
-                save_compare_gif(
+                save_compare_mp4(
                     &result.frames,
                     &b.frames,
                     cmap,
@@ -509,7 +509,7 @@ impl CanSimApp {
                     },
                 )
             } else {
-                save_gif_with_trace(
+                save_mp4_with_trace(
                     &result.frames,
                     cmap,
                     &path,
@@ -1328,11 +1328,11 @@ impl eframe::App for CanSimApp {
                             {
                                 self.export_csv_dialog();
                             }
-                            if ghost_button(ui, "GIF")
-                                .on_hover_text("Export the current view as an animated GIF.")
+                            if ghost_button(ui, "MP4")
+                                .on_hover_text("Export the current view as an H.264 MP4 animation.")
                                 .clicked()
                             {
-                                self.begin_export_gif();
+                                self.begin_export_mp4();
                             }
                             if ghost_button(ui, "PNG")
                                 .on_hover_text("Save the current cutaway frame as a PNG.")
@@ -1445,11 +1445,11 @@ impl eframe::App for CanSimApp {
                         ui.horizontal_wrapped(|ui| {
                             let ready = self.has_frames() && !self.exporting;
                             ui.add_enabled_ui(ready, |ui| {
-                                if accent_button(ui, "Export GIF")
-                                    .on_hover_text("Export the current view as an animated GIF, including Compare and 3-Panel layouts.")
+                                if accent_button(ui, "Export MP4")
+                                    .on_hover_text("Export the current view as an H.264 MP4, including Compare and 3-Panel layouts.")
                                     .clicked()
                                 {
-                                    self.begin_export_gif();
+                                    self.begin_export_mp4();
                                 }
                                 if ghost_button(ui, "Export Frame (PNG)")
                                     .on_hover_text("Save the current cutaway frame as a PNG.")
@@ -1467,11 +1467,11 @@ impl eframe::App for CanSimApp {
                             if self.exporting {
                                 let label = if self.export_total > 0 {
                                     format!(
-                                        "Exporting GIF...  {}/{}",
+                                        "Exporting MP4...  {}/{}",
                                         self.export_done, self.export_total
                                     )
                                 } else {
-                                    "Exporting GIF...".into()
+                                    "Exporting MP4...".into()
                                 };
                                 ui.label(RichText::new(label).color(ORANGE).strong());
                             } else if let Some(path) = &self.saved_path {
@@ -1887,7 +1887,7 @@ impl eframe::App for CanSimApp {
         let activity = RepaintActivity {
             simulation_running: self.running,
             playback_running: self.play && self.has_frames(),
-            gif_export_running: self.exporting,
+            mp4_export_running: self.exporting,
             background_preview_running: self.preview_job_running(),
         };
         if should_request_repaint(activity) {
@@ -1959,7 +1959,7 @@ fn help_guide(ui: &mut egui::Ui) {
     );
     help_body(
         ui,
-        "4. After the solve, play the frames, switch views, and export a GIF, PNG, or CSV. Load STL B and enable Compare A vs B to screen two designs together.",
+        "4. After the solve, play the frames, switch views, and export an MP4, PNG, or CSV. Load STL B and enable Compare A vs B to screen two designs together.",
     );
 
     help_heading(ui, "Solver Modes");

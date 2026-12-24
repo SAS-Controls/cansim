@@ -1,7 +1,8 @@
 //! Headless CLI for tests, artifact generation, and batch runs.
 
 use crate::ammo::AmmoPreset;
-use crate::export::{save_csv, save_gif_with_trace, save_png, save_png_sequence};
+use crate::export::{save_csv, save_mp4_with_trace, save_png, save_png_sequence};
+use crate::mp4::self_test_mp4;
 use crate::mesh::{LoadedCan, SliceMode};
 use crate::sim::{
     default_testdata, load_can, preview_can, run_compare, run_simulation, Quality, SimConfig,
@@ -157,6 +158,8 @@ fn self_test() -> Result<(), String> {
     if v22.exists() {
         let _ = load_can(&v22, &Default::default())?;
     }
+    self_test_mp4()?;
+    crate::walls::self_test_cutaway_polarity()?;
     Ok(())
 }
 
@@ -250,10 +253,10 @@ fn dump_result(result: &crate::sim::SimResult, out: &Path) -> Result<(), String>
         result.wall.clone(),
     )
     .map_err(|e| e.to_string())?;
-    save_gif_with_trace(
+    save_mp4_with_trace(
         &result.frames,
         ColorMap::OpenFoamPro,
-        &out.join("blast.gif"),
+        &out.join("blast.mp4"),
         Some(&result.trace),
         result.mic_z as f32,
         result.mic_r as f32,
@@ -361,10 +364,10 @@ pub fn e2e(out: &Path) -> Result<(), String> {
 
     let preview = compose_compare_preview(&cmp.a, &cmp.b);
     save_png(&preview, &out.join("v21_vs_v22_sim_preview.png")).map_err(|e| e.to_string())?;
-    save_gif_with_trace(
+    save_mp4_with_trace(
         &cmp.b.frames,
         ColorMap::OpenFoamPro,
-        &out.join("v22_blast_animation.gif"),
+        &out.join("v22_blast_animation.mp4"),
         Some(&cmp.b.trace),
         cmp.b.mic_z as f32,
         cmp.b.mic_r as f32,

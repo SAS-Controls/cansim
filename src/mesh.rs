@@ -352,12 +352,28 @@ pub fn voxelize(can: &LoadedCan, domain: &Domain, dx: f32, bore_r: f32) -> Grid3
             try_seed(i, j, nz - 1, &mut fluid, &mut q);
         }
     }
-    // Bore centreline seeds through the can.
+    // Bore seeds through the can. A coarse 3D cell can sit on the shell, so
+    // also seed every non-shell cell inside the bore radius.
     let ic = ((0.0 - origin[0]) / dx).floor() as i32;
     let jc = ((0.0 - origin[1]) / dx).floor() as i32;
     if ic >= 0 && jc >= 0 && (ic as usize) < nx && (jc as usize) < ny {
         for k in 0..nz {
             try_seed(ic as usize, jc as usize, k, &mut fluid, &mut q);
+        }
+    }
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let c = [
+                    origin[0] + (i as f32 + 0.5) * dx,
+                    origin[1] + (j as f32 + 0.5) * dx,
+                    origin[2] + (k as f32 + 0.5) * dx,
+                ];
+                let r = (c[0] * c[0] + c[1] * c[1]).sqrt();
+                if r <= bore_r {
+                    try_seed(i, j, k, &mut fluid, &mut q);
+                }
+            }
         }
     }
     let neigh = [
@@ -406,6 +422,15 @@ pub fn voxelize(can: &LoadedCan, domain: &Domain, dx: f32, bore_r: f32) -> Grid3
                 solid[id] = false;
             } else if r < can.od * 0.55 {
                 solid[id] = true;
+            }
+        }
+        // Domain corners and the outer margin stay air even if a shell leak
+        // tried to paint the bounding box solid.
+        let on_corner = (i == 0 || i + 1 == nx) && (j == 0 || j + 1 == ny) && (k == 0 || k + 1 == nz);
+        let r = (c[0] * c[0] + c[1] * c[1]).sqrt();
+        if on_corner || r > can.od * 0.5 + 3.0 * dx {
+            if c[2] >= can.bbox.min[2] {
+                solid[id] = false;
             }
         }
     }
@@ -601,6 +626,78 @@ mod tests {
             assert!(
                 r_b > r_m,
                 "{name}: breech r {r_b} should exceed muzzle r {r_m}"
+            );
+        }
+    }
+
+    #[test]
+    fn v21_voxel_and_slice_keep_chamber_air_and_wall_solid() {
+        let path = Path::new("testdata/V21_Slim_CF_30mm_180mm_9baffle_PRINT_threads_up.stl");
+        if !path.exists() {
+            return;
+        }
+        let mesh = load_stl(path).unwrap();
+        let can = LoadedCan::from_mesh(mesh, &OrientOptions::default());
+        let r_max = can.od * 0.5 + 0.012;
+        let domain = make_domain(&can, 0.012, 0.020, r_max);
+        let dx = 0.0016;
+        let grid = voxelize(&can, &domain, dx, 0.0028);
+        assert!(!grid.solid[0], "3D domain corner must be air");
+        let z = can.bbox.min[2] + 0.5 * can.length;
+        assert!(
+            !grid.sample_solid(0.0004, 0.0, z),
+            "3D bore centre must be air"
+        );
+        assert!(
+            !grid.sample_solid(can.od * 0.5 + 0.006, 0.0, z),
+            "3D exterior must be air"
+        );
+        let mut wall = false;
+        let mut r = can.od * 0.40;
+        while r < can.od * 0.52 {
+            if grid.sample_solid(r, 0.0, z) || grid.sample_solid(-r, 0.0, z) {
+                wall = true;
+            }
+            r += dx;
+        }
+        assert!(wall, "3D outer wall must be solid");
+        let mask = extract_cutaway(&grid, SliceMode::Angle0);
+        let iz = (((z - mask.z0) / mask.dz).floor() as usize).min(mask.nz - 1);
+        assert!(!mask.is_solid(iz, 0), "2D slice bore must be air");
+        let mut wall2 = false;
+        for ir in 0..mask.nr {
+            let rr = (ir as f32 + 0.5) * mask.dr;
+            if rr > can.od * 0.40 && rr < can.od * 0.52 && mask.is_solid(iz, ir) {
+                wall2 = true;
+            }
+        }
+        assert!(wall2, "2D slice outer wall must be solid");
+    }
+
+    #[test]
+    fn synthetic_voxel_keeps_chamber_air_and_wall_solid() {
+        let can = crate::walls::synthetic_suppressor();
+        let r_max = can.od * 0.5 + 0.012;
+        let domain = make_domain(&can, 0.012, 0.020, r_max);
+        for dx in [0.0016_f32, 0.0030] {
+            let grid = voxelize(&can, &domain, dx, 0.0028);
+            assert!(!grid.solid[0], "dx={dx}: domain corner must be air");
+            let z = 0.018;
+            assert!(
+                !grid.sample_solid(0.0004, 0.0, z),
+                "dx={dx}: bore centre must be air"
+            );
+            assert!(
+                !grid.sample_solid(0.012, 0.0, z),
+                "dx={dx}: blast chamber must be air"
+            );
+            assert!(
+                grid.sample_solid(0.0225, 0.0, z) || grid.sample_solid(-0.0225, 0.0, z),
+                "dx={dx}: outer tube wall must be solid"
+            );
+            assert!(
+                !grid.sample_solid(can.od * 0.5 + 0.006, 0.0, z),
+                "dx={dx}: outside the tube must be air"
             );
         }
     }

@@ -6,6 +6,7 @@
 use crate::mesh::{LoadedCan, SliceMode};
 use crate::stl::Tri;
 use rayon::prelude::*;
+use std::collections::VecDeque;
 
 const PITCH: f32 = 0.00008;
 const STUB: f32 = 0.020;
@@ -76,6 +77,9 @@ pub fn build_wall_overlay(can: &LoadedCan, mode: SliceMode, bore_r: f32) -> Wall
     // Clip ports are millimetres wide, so a 2-cell close leaves them open.
     close_mask(&mut solid, nz, nr, 2);
     paint_stub(can, bore_r, z0, dz, dr, nz, nr, &mut solid);
+    // Exterior air is the polarity anchor. A dropped slice hit must never leave
+    // the chamber solid and the outer wall empty.
+    repair_slice_polarity(can, z0, dz, dr, nz, nr, &mut solid);
 
     WallOverlay {
         z0,
@@ -153,78 +157,213 @@ fn fill_plane_slice(
     z0: f32,
     dz: f32,
     dr: f32,
-    _nz: usize,
+    nz: usize,
     nr: usize,
     solid: &mut [bool],
 ) {
-    let mut segs: Vec<(f32, f32, f32, f32)> = Vec::new();
+    // Tiny plane offset keeps a vertex that sits on the nominal midplane from
+    // being counted twice or dropped when 876k triangles share that edge.
+    let plane = 2.0e-6;
+    let mut barrier = vec![false; nz * nr];
     for t in &can.tris {
-        if let Some((a, b)) = tri_plane_segment(t, plane_axis) {
-            segs.push((a[0], a[1], b[0], b[1]));
+        if let Some((a, b)) = tri_plane_segment(t, plane_axis, plane) {
+            raster_slice_segment(&mut barrier, nz, nr, z0, dz, dr, a, b);
         }
     }
-    solid.par_chunks_mut(nr).enumerate().for_each(|(iz, row)| {
-        let z = z0 + (iz as f32 + 0.5) * dz;
-        let mut xs: Vec<f32> = Vec::new();
-        for &(z_a, x_a, z_b, x_b) in &segs {
-            if (z_a - z_b).abs() < 1e-9 {
-                continue;
-            }
-            let (z_lo, z_hi) = if z_a < z_b { (z_a, z_b) } else { (z_b, z_a) };
-            if z < z_lo || z >= z_hi {
-                continue;
-            }
-            let u = (z - z_a) / (z_b - z_a);
-            xs.push(x_a + u * (x_b - x_a));
-        }
-        xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        // Drop near-duplicate hits from shared vertices.
-        xs.dedup_by(|a, b| (*a - *b).abs() < 1e-7);
-        let mut i = 0;
-        while i + 1 < xs.len() {
-            let x0 = xs[i];
-            let x1 = xs[i + 1];
-            for ir in 0..nr {
-                let r = (ir as f32 + 0.5) * dr;
-                if (r >= x0.min(x1) && r <= x0.max(x1))
-                    || (-r >= x0.min(x1) && -r <= x0.max(x1))
-                {
-                    row[ir] = true;
-                }
-            }
-            i += 2;
-        }
-    });
+    // Air is whatever the exterior flood can reach. Metal is the sealed contour,
+    // so a dropped hit cannot invert the chamber and the outer wall.
+    flood_slice_air(&barrier, nz, nr, solid);
 }
 
-fn tri_plane_segment(t: &Tri, plane_axis: usize) -> Option<([f32; 2], [f32; 2])> {
+fn raster_slice_segment(
+    barrier: &mut [bool],
+    nz: usize,
+    nr: usize,
+    z0: f32,
+    dz: f32,
+    dr: f32,
+    a: [f32; 2],
+    b: [f32; 2],
+) {
+    // Radial display mirrors ±x onto r, so a segment that crosses the axis is split.
+    if a[1] * b[1] < 0.0 {
+        let u = a[1] / (a[1] - b[1]);
+        let mid = [a[0] + u * (b[0] - a[0]), 0.0];
+        raster_slice_segment(barrier, nz, nr, z0, dz, dr, a, mid);
+        raster_slice_segment(barrier, nz, nr, z0, dz, dr, mid, b);
+        return;
+    }
+    let za = a[0];
+    let zb = b[0];
+    let ra = a[1].abs();
+    let rb = b[1].abs();
+    let span = ((zb - za) / dz).hypot((rb - ra) / dr);
+    let steps = (span * 4.0).ceil().max(1.0) as i32;
+    for s in 0..=steps {
+        let u = s as f32 / steps as f32;
+        let z = za + u * (zb - za);
+        let r = ra + u * (rb - ra);
+        stamp_barrier(barrier, nz, nr, z0, dz, dr, z, r);
+    }
+}
+
+fn stamp_barrier(
+    barrier: &mut [bool],
+    nz: usize,
+    nr: usize,
+    z0: f32,
+    dz: f32,
+    dr: f32,
+    z: f32,
+    r: f32,
+) {
+    let iz = ((z - z0) / dz).floor() as i32;
+    let ir = (r / dr).floor() as i32;
+    let reach = 0.72 * dz.max(dr);
+    for jz in (iz - 1)..=(iz + 1) {
+        for jr in (ir - 1)..=(ir + 1) {
+            if jz < 0 || jr < 0 || jz >= nz as i32 || jr >= nr as i32 {
+                continue;
+            }
+            let cz = z0 + (jz as f32 + 0.5) * dz;
+            let cr = (jr as f32 + 0.5) * dr;
+            if (cz - z).hypot(cr - r) <= reach {
+                barrier[jz as usize * nr + jr as usize] = true;
+            }
+        }
+    }
+}
+
+fn flood_slice_air(barrier: &[bool], nz: usize, nr: usize, solid: &mut [bool]) {
+    let mut air = vec![false; nz * nr];
+    let mut q = VecDeque::new();
+    let seed = |iz: usize, ir: usize, air: &mut [bool], q: &mut VecDeque<(usize, usize)>| {
+        let id = iz * nr + ir;
+        if !barrier[id] && !air[id] {
+            air[id] = true;
+            q.push_back((iz, ir));
+        }
+    };
+    for iz in 0..nz {
+        seed(iz, 0, &mut air, &mut q);
+        seed(iz, nr - 1, &mut air, &mut q);
+    }
+    for ir in 0..nr {
+        seed(0, ir, &mut air, &mut q);
+        seed(nz - 1, ir, &mut air, &mut q);
+    }
+    let neigh = [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)];
+    while let Some((iz, ir)) = q.pop_front() {
+        for (dz, dr) in neigh {
+            let jz = iz as i32 + dz;
+            let jr = ir as i32 + dr;
+            if jz < 0 || jr < 0 || jz >= nz as i32 || jr >= nr as i32 {
+                continue;
+            }
+            let (jz, jr) = (jz as usize, jr as usize);
+            let id = jz * nr + jr;
+            if !barrier[id] && !air[id] {
+                air[id] = true;
+                q.push_back((jz, jr));
+            }
+        }
+    }
+    for i in 0..solid.len() {
+        solid[i] = !air[i];
+    }
+}
+
+fn tri_plane_segment(t: &Tri, plane_axis: usize, plane: f32) -> Option<([f32; 2], [f32; 2])> {
     let pts = [t.a, t.b, t.c];
+    let radial_axis = if plane_axis == 1 { 0 } else { 1 };
     let mut hits: Vec<[f32; 2]> = Vec::with_capacity(2);
     for i in 0..3 {
         let p = pts[i];
         let q = pts[(i + 1) % 3];
-        let dp = p[plane_axis];
-        let dq = q[plane_axis];
-        if dp == 0.0 && dq == 0.0 {
+        let dp = p[plane_axis] - plane;
+        let dq = q[plane_axis] - plane;
+        // Half-open: the shared vertex is owned by exactly one of the two edges.
+        if (dp < 0.0) == (dq < 0.0) {
             continue;
         }
-        if (dp > 0.0 && dq > 0.0) || (dp < 0.0 && dq < 0.0) {
-            continue;
-        }
-        let u = if (dq - dp).abs() < 1e-12 {
+        let u = if (dq - dp).abs() < 1e-20 {
             0.0
         } else {
             dp / (dp - dq)
         };
         let z = p[2] + u * (q[2] - p[2]);
-        let radial_axis = if plane_axis == 1 { 0 } else { 1 };
         let x = p[radial_axis] + u * (q[radial_axis] - p[radial_axis]);
         hits.push([z, x]);
     }
-    if hits.len() < 2 {
+    if hits.len() != 2 {
         return None;
     }
+    // Orient the segment with the triangle walk so winding has a consistent sign.
     Some((hits[0], hits[1]))
+}
+
+fn repair_slice_polarity(
+    can: &LoadedCan,
+    z0: f32,
+    dz: f32,
+    dr: f32,
+    nz: usize,
+    nr: usize,
+    solid: &mut [bool],
+) {
+    let r_out = can.od * 0.5;
+    for iz in 0..nz {
+        let z = z0 + (iz as f32 + 0.5) * dz;
+        if z < can.bbox.min[2] + 0.001 || z > can.bbox.max[2] - 0.001 {
+            continue;
+        }
+        let sample = |r: f32, solid: &[bool]| -> bool {
+            let ir = (r / dr).floor() as i32;
+            if ir < 0 || ir >= nr as i32 {
+                return false;
+            }
+            solid[iz * nr + ir as usize]
+        };
+        let bore = sample(0.0004, solid);
+        let mut wall = false;
+        // The outer metal is often inset from the STL bounding box, so search
+        // the outer fifth of the radius instead of a 1 mm band at the bbox.
+        let mut r = (r_out * 0.72).max(0.0);
+        while r <= r_out + 0.0008 {
+            if sample(r, solid) {
+                wall = true;
+                break;
+            }
+            r += dr;
+        }
+        let outside = sample(r_out + 0.0022, solid);
+        // Inverted row: bore filled and the outer wall missing.
+        if bore && !wall && !outside {
+            for ir in 0..nr {
+                let rr = (ir as f32 + 0.5) * dr;
+                if rr <= r_out + 0.0015 {
+                    solid[iz * nr + ir] = !solid[iz * nr + ir];
+                } else {
+                    solid[iz * nr + ir] = false;
+                }
+            }
+        }
+        // Outer margin is always air.
+        for ir in 0..nr {
+            let rr = (ir as f32 + 0.5) * dr;
+            if rr > r_out + 0.0025 {
+                solid[iz * nr + ir] = false;
+            }
+        }
+    }
+    let _ = outside_guard(solid, nz, nr);
+}
+
+fn outside_guard(solid: &[bool], nz: usize, nr: usize) -> bool {
+    if nz == 0 || nr == 0 {
+        return true;
+    }
+    !solid[nr - 1] && !solid[(nz - 1) * nr + (nr - 1)]
 }
 
 fn fill_azimuth_rule(
@@ -329,21 +468,23 @@ impl<'a> MeshAccel<'a> {
     }
 
     fn inside(&self, p: [f32; 3]) -> bool {
-        let j = (((p[1] - self.y0) / self.dy).floor() as i32).clamp(0, self.ny as i32 - 1) as usize;
-        let k = (((p[2] - self.z0) / self.dz).floor() as i32).clamp(0, self.nz as i32 - 1) as usize;
-        let mut hits = 0u32;
+        // Offset the query off triangle edges so a shared vertex is not counted twice.
+        let q = [p[0], p[1] + 1.7e-7, p[2] + 2.3e-7];
+        let j = (((q[1] - self.y0) / self.dy).floor() as i32).clamp(0, self.ny as i32 - 1) as usize;
+        let k = (((q[2] - self.z0) / self.dz).floor() as i32).clamp(0, self.nz as i32 - 1) as usize;
+        let mut winding = 0i32;
         for &ti in &self.bins[k * self.ny + j] {
             let t = &self.tris[ti as usize];
-            if ray_hits_pos_x(p, t) {
-                hits += 1;
+            if let Some(sign) = ray_hit_pos_x(q, t) {
+                winding += sign;
             }
         }
-        hits % 2 == 1
+        winding != 0
     }
 }
 
-fn ray_hits_pos_x(orig: [f32; 3], t: &Tri) -> bool {
-    // Moller-Trumbore, ray direction +X.
+fn ray_hit_pos_x(orig: [f32; 3], t: &Tri) -> Option<i32> {
+    // Moller-Trumbore, ray direction +X. Sign follows the geometric normal.
     let eps = 1e-8;
     let e1 = sub(t.b, t.a);
     let e2 = sub(t.c, t.a);
@@ -351,21 +492,25 @@ fn ray_hits_pos_x(orig: [f32; 3], t: &Tri) -> bool {
     let pvec = cross(dir, e2);
     let det = dot(e1, pvec);
     if det.abs() < eps {
-        return false;
+        return None;
     }
     let inv = 1.0 / det;
     let tvec = sub(orig, t.a);
     let u = dot(tvec, pvec) * inv;
-    if !(0.0..=1.0).contains(&u) {
-        return false;
+    if u < -1e-6 || u > 1.0 + 1e-6 {
+        return None;
     }
     let qvec = cross(tvec, e1);
     let v = dot(dir, qvec) * inv;
-    if v < 0.0 || u + v > 1.0 {
-        return false;
+    if v < -1e-6 || u + v > 1.0 + 1e-6 {
+        return None;
     }
     let dist = dot(e2, qvec) * inv;
-    dist > 1e-7
+    if dist <= 1e-7 {
+        return None;
+    }
+    let n = cross(e1, e2);
+    Some(if dot(n, dir) >= 0.0 { 1 } else { -1 })
 }
 
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -382,12 +527,179 @@ fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// Watertight hollow can used by `--self-test` and the polarity unit tests.
+/// Chambers open into the bore through the baffle holes.
+pub(crate) fn synthetic_suppressor() -> LoadedCan {
+    use crate::stl::{BBox, Tri};
+    let n_theta = 48usize;
+    let r_hole = 0.0035;
+    let r_in = 0.020;
+    let r_out = 0.025;
+    let length = 0.060;
+    let cap = 0.003;
+    let half = 0.0008;
+    // Closed r-z profile of the metal, chambers connected to the bore.
+    let mut profile = vec![
+        [r_hole, 0.0],
+        [r_out, 0.0],
+        [r_out, length],
+        [r_hole, length],
+        [r_hole, length - cap],
+        [r_in, length - cap],
+    ];
+    for k in (1..5).rev() {
+        let zc = length * k as f32 / 5.0;
+        profile.push([r_in, zc + half]);
+        profile.push([r_hole, zc + half]);
+        profile.push([r_hole, zc - half]);
+        profile.push([r_in, zc - half]);
+    }
+    profile.push([r_in, cap]);
+    profile.push([r_hole, cap]);
+    profile.push([r_hole, 0.0]);
+
+    let mut tris = Vec::new();
+    let cyl = |r: f32, th: f32, z: f32| [r * th.cos(), r * th.sin(), z];
+    for w in profile.windows(2) {
+        let (r0, z0) = (w[0][0], w[0][1]);
+        let (r1, z1) = (w[1][0], w[1][1]);
+        if (r0 - r1).abs() < 1e-9 && (z0 - z1).abs() < 1e-9 {
+            continue;
+        }
+        for it in 0..n_theta {
+            let t0 = std::f32::consts::TAU * it as f32 / n_theta as f32;
+            let t1 = std::f32::consts::TAU * (it + 1) as f32 / n_theta as f32;
+            let a = cyl(r0, t0, z0);
+            let b = cyl(r0, t1, z0);
+            let c = cyl(r1, t1, z1);
+            let d = cyl(r1, t0, z1);
+            tris.push(Tri {
+                n: [0.0, 0.0, 1.0],
+                a,
+                b,
+                c,
+            });
+            tris.push(Tri {
+                n: [0.0, 0.0, 1.0],
+                a,
+                b: c,
+                c: d,
+            });
+        }
+    }
+    LoadedCan {
+        name: "synthetic".into(),
+        tris,
+        bbox: BBox {
+            min: [-r_out, -r_out, 0.0],
+            max: [r_out, r_out, length],
+        },
+        length,
+        od: r_out * 2.0,
+        axis_index: 2,
+        breech_at_input_max: false,
+        flipped_by_user: false,
+    }
+}
+
+/// Fast polarity check: chamber and bore stay air, the tube wall stays solid.
+pub fn self_test_cutaway_polarity() -> Result<(), String> {
+    let can = synthetic_suppressor();
+    let z = 0.018;
+    for mode in [SliceMode::Angle0, SliceMode::OpenClip] {
+        let wall = build_wall_overlay(&can, mode, 0.0028);
+        if wall.sample(z, 0.0004) {
+            return Err(format!("{} bore inverted to solid", mode.label()));
+        }
+        if !wall.sample(z, 0.0225) {
+            return Err(format!("{} outer wall inverted to air", mode.label()));
+        }
+        if wall.sample(z, 0.027) {
+            return Err(format!("{} exterior inverted to solid", mode.label()));
+        }
+        if wall.sample(wall.z0 + wall.dz * 0.5, wall.nr as f32 * wall.dr - wall.dr * 0.5) {
+            return Err(format!("{} slice corner is not air", mode.label()));
+        }
+    }
+    let r_max = can.od * 0.5 + 0.012;
+    let domain = crate::mesh::make_domain(&can, 0.012, 0.020, r_max);
+    let grid = crate::mesh::voxelize(&can, &domain, 0.0016, 0.0028);
+    if grid.solid[0] {
+        return Err("3D domain corner is solid".into());
+    }
+    if grid.sample_solid(0.0004, 0.0, z) {
+        return Err("3D bore inverted to solid".into());
+    }
+    if !grid.sample_solid(0.0225, 0.0, z) && !grid.sample_solid(-0.0225, 0.0, z) {
+        return Err("3D outer wall inverted to air".into());
+    }
+    if grid.sample_solid(0.031, 0.0, z) {
+        return Err("3D exterior inverted to solid".into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mesh::{LoadedCan, OrientOptions, SliceMode};
     use crate::stl::load_stl;
     use std::path::Path;
+
+    fn watertight_can() -> LoadedCan {
+        synthetic_suppressor()
+    }
+
+
+    fn assert_polarity(wall: &WallOverlay, z: f32, r_wall: f32, r_out: f32, label: &str) {
+        assert!(
+            !wall.sample(z, 0.0004),
+            "{label}: blast chamber / bore centre must be air"
+        );
+        assert!(
+            wall.sample(z, r_wall),
+            "{label}: outer tube wall must be solid"
+        );
+        assert!(
+            !wall.sample(z, r_out + 0.002),
+            "{label}: outside the outer tube must be air"
+        );
+        // Fill and outline share this mask: a solid wall cell next to air is an edge.
+        let mut saw_edge = false;
+        let mut r = (r_wall - 0.004).max(0.0);
+        while r < r_out + 0.001 {
+            if wall.edge(z, r) {
+                saw_edge = true;
+            }
+            r += wall.dr;
+        }
+        assert!(saw_edge, "{label}: white outline must sit on the solid fill boundary");
+    }
+
+    #[test]
+    fn synthetic_can_fill_matches_outline_in_2d_slices() {
+        let can = watertight_can();
+        let z = 0.018; // between baffles, inside a chamber
+        for mode in [SliceMode::Angle0, SliceMode::Angle90, SliceMode::OpenClip] {
+            let wall = build_wall_overlay(&can, mode, 0.0028);
+            assert_polarity(&wall, z, 0.0225, 0.025, mode.label());
+            assert!(
+                !wall.sample(z, 0.012),
+                "{}: chamber annulus must stay air",
+                mode.label()
+            );
+            assert!(
+                wall.sample(0.024, 0.0040),
+                "{}: baffle hole wall must stay solid",
+                mode.label()
+            );
+            assert!(
+                wall.sample(0.024, 0.012),
+                "{}: baffle must stay solid",
+                mode.label()
+            );
+        }
+    }
 
     #[test]
     fn open_clip_wall_mask_keeps_bore_open() {
@@ -411,5 +723,19 @@ mod tests {
         assert!(outer, "outer wall should be solid");
         let plane = build_wall_overlay(&can, SliceMode::Angle0, 0.0028);
         assert!(!plane.sample(z, 0.0004), "slice bore should stay open");
+        let mut plane_wall = false;
+        let mut r = can.od * 0.35;
+        while r < can.od * 0.52 {
+            if plane.sample(z, r) {
+                plane_wall = true;
+            }
+            r += plane.dr;
+        }
+        assert!(plane_wall, "slice outer wall should be solid");
+        assert!(
+            !plane.sample(z, can.od * 0.5 + 0.002),
+            "slice exterior must stay air"
+        );
     }
 }
+

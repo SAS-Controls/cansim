@@ -49,15 +49,15 @@ impl PreviewCacheKey {
 pub struct RepaintActivity {
     pub simulation_running: bool,
     pub playback_running: bool,
-    pub gif_export_running: bool,
+    pub mp4_export_running: bool,
     pub background_preview_running: bool,
 }
 
-/// Repaint only while a simulation, playback, GIF export, or preview job is active.
+/// Repaint only while a simulation, playback, MP4 export, or preview job is active.
 pub fn should_request_repaint(activity: RepaintActivity) -> bool {
     activity.simulation_running
         || activity.playback_running
-        || activity.gif_export_running
+        || activity.mp4_export_running
         || activity.background_preview_running
 }
 
@@ -139,7 +139,7 @@ mod tests {
             ..RepaintActivity::default()
         }));
         assert!(should_request_repaint(RepaintActivity {
-            gif_export_running: true,
+            mp4_export_running: true,
             ..RepaintActivity::default()
         }));
         assert!(should_request_repaint(RepaintActivity {
