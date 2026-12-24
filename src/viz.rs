@@ -167,6 +167,54 @@ impl SharedCanvas {
         self.field_h = ((2.0 * self.r_span / self.pitch).round() as u32).max(8);
         self
     }
+
+    /// One-can display window. `r_span` is a radial crop of the solver frame.
+    pub fn for_frame(frame: &CutawayFrame, pitch: f32, max_w: u32, r_span: f32) -> Self {
+        let pitch = pitch.max(1e-6);
+        let z_span = (frame.nz as f32 * frame.dz).max(pitch);
+        let field_w = ((z_span / pitch).round() as u32).clamp(480, max_w.clamp(480, 2400));
+        let pitch = z_span / field_w as f32;
+        let frame_r = frame.nr as f32 * frame.dr;
+        let r_span = r_span.max(pitch).min(frame_r.max(pitch));
+        let field_h = ((2.0 * r_span / pitch).round() as u32).max(8);
+        Self {
+            z0: frame.z0,
+            z_span,
+            r_span,
+            pitch,
+            field_w,
+            field_h,
+        }
+    }
+}
+
+/// Radial half-window for the single-can desktop view.
+///
+/// The solver frame keeps a tall far-field. Fitting that tall bitmap to the
+/// pane height leaves the cutaway on the left of a widescreen window. Crop
+/// unused sky, but keep the tube, the mic marker, and a plume margin. The
+/// crop never stretches millimetres: z and r still share one pitch.
+pub fn single_can_view_radius(
+    frame: &CutawayFrame,
+    wall_r: f32,
+    mic_r: f32,
+    pane_w: f32,
+    pane_h: f32,
+) -> f32 {
+    let frame_r = (frame.view_nr() as f32 * frame.dr).max(frame.dr);
+    let geom = wall_r.max(0.012) + 0.008;
+    let mic = if mic_r.is_finite() && mic_r > 0.0 {
+        mic_r + 0.010
+    } else {
+        0.0
+    };
+    let min_keep = geom.max(mic).max(0.028).min(frame_r);
+    let z_span = (frame.nz as f32 * frame.dz).max(1e-4);
+    let aspect = (pane_w / pane_h.max(1.0)).max(0.4);
+    // Title, scale bar, and footer make the bitmap taller than the field.
+    // A slightly tighter radius lets the fitted image reach the pane width.
+    let r_fill = z_span / (2.0 * aspect * 1.22);
+    r_fill.max(min_keep).min(frame_r)
 }
 
 impl Default for SceneOverlay {
@@ -1994,6 +2042,39 @@ mod tests {
             "cropped compare panel should stay wide, got {}x{}",
             ta.width(),
             ta.height()
+        );
+    }
+
+    #[test]
+    fn single_can_widescreen_crop_keeps_mic_and_fills_width() {
+        let mut frame = tall_frame(220, 80);
+        frame.dz = 0.001;
+        frame.dr = 0.001;
+        frame.z0 = -0.020;
+        let wall_r = 0.016;
+        let mic_r = 0.035;
+        let full = render_scene(&frame, ColorMap::Schlieren, true, &SceneOverlay::default());
+        let r = single_can_view_radius(&frame, wall_r, mic_r, 1500.0, 680.0);
+        assert!(r + 1e-4 >= mic_r, "crop must keep the mic marker, r={r}");
+        assert!(r + 1e-4 >= wall_r, "crop must keep the outer tube, r={r}");
+        assert!(
+            r < frame.view_nr() as f32 * frame.dr,
+            "crop should drop unused sky"
+        );
+        let canvas = SharedCanvas::for_frame(&frame, 0.00010, 1600, r);
+        let mut overlay = SceneOverlay::default();
+        overlay.canvas = Some(canvas);
+        overlay.hud = true;
+        let cropped = render_scene(&frame, ColorMap::Schlieren, true, &overlay);
+        let full_aspect = full.width() as f32 / full.height().max(1) as f32;
+        let crop_aspect = cropped.width() as f32 / cropped.height().max(1) as f32;
+        assert!(
+            crop_aspect > full_aspect * 1.25,
+            "widescreen crop should widen the bitmap, full {full_aspect:.2} cropped {crop_aspect:.2}"
+        );
+        assert!(
+            crop_aspect > 1.8,
+            "cropped single-can view should be wide enough for a 16:9 pane, got {crop_aspect:.2}"
         );
     }
 

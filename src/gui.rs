@@ -14,7 +14,8 @@ use cansim::sim::{
     SimResult,
 };
 use cansim::viz::{
-    frame_from_wall, frame_from_wall_like, render_scene, ColorMap, CutawayFrame, SceneOverlay,
+    frame_from_wall, frame_from_wall_like, render_scene, single_can_view_radius, ColorMap,
+    CutawayFrame, SceneOverlay, SharedCanvas,
 };
 use cansim::walls::{build_wall_overlay, WallOverlay};
 use eframe::egui::{
@@ -964,6 +965,23 @@ impl CanSimApp {
         cansim::viz::SharedCanvas::for_frames(a, b, 0.00010)
     }
 
+    fn single_canvas(&self, frame: &CutawayFrame, pane_w: f32, pane_h: f32) -> SharedCanvas {
+        let wall_r = self
+            .result_a
+            .as_ref()
+            .and_then(|r| r.wall.as_ref())
+            .or(self.wall_a.as_ref())
+            .map(|w| w.nr as f32 * w.dr)
+            .unwrap_or(0.018);
+        let mic_r = self
+            .result_a
+            .as_ref()
+            .map(|r| r.mic_r as f32)
+            .unwrap_or(self.mic_mm / 1000.0);
+        let r_span = single_can_view_radius(frame, wall_r, mic_r, pane_w, pane_h);
+        SharedCanvas::for_frame(frame, 0.00010, 1600, r_span)
+    }
+
     fn compare_canvas(&self, a: &CutawayFrame, b: &CutawayFrame) -> cansim::viz::SharedCanvas {
         // Match the idle preview crop: can OD plus a small exterior margin.
         // The solver frame keeps a much taller far-field, and fitting that tall
@@ -1783,7 +1801,15 @@ impl eframe::App for CanSimApp {
                     .on_hover_text("Elapsed time and estimated time remaining for the current solve.");
             });
 
-        let dash_h = if self.result_a.is_some() { 196.0 } else { 34.0 };
+        let dash_h = if self.result_b.is_some() {
+            196.0
+        } else if self.result_a.is_some() {
+            // Single-can metrics stay in the bottom strip. The mic waveform
+            // moves under the cutaway so it can span the full viewport width.
+            164.0
+        } else {
+            34.0
+        };
         egui::TopBottomPanel::bottom("dash")
             .exact_height(dash_h)
             .frame(
@@ -1827,13 +1853,16 @@ impl eframe::App for CanSimApp {
                 ui.columns(if self.result_b.is_some() { 3 } else { 2 }, |cols| {
                     if let Some(r) = &self.result_a {
                         metrics_ui(&mut cols[0], "Can A", &r.metrics);
-                        let play_t = r
-                            .frames
-                            .get(self.frame_idx.min(r.frames.len().saturating_sub(1)))
-                            .map(|f| f.t)
-                            .unwrap_or(0.0);
-                        let op: Vec<f64> = r.trace.p_mic.iter().map(|p| *p - 101_325.0).collect();
-                        waveform_ui(&mut cols[0], &r.trace.t, &op, play_t, ACCENT_LIGHT);
+                        if self.result_b.is_some() {
+                            let play_t = r
+                                .frames
+                                .get(self.frame_idx.min(r.frames.len().saturating_sub(1)))
+                                .map(|f| f.t)
+                                .unwrap_or(0.0);
+                            let op: Vec<f64> =
+                                r.trace.p_mic.iter().map(|p| *p - 101_325.0).collect();
+                            waveform_ui(&mut cols[0], &r.trace.t, &op, play_t, ACCENT_LIGHT);
+                        }
                     }
                     if let Some(r) = &self.result_b {
                         metrics_ui(&mut cols[1], "Can B", &r.metrics);
@@ -1872,13 +1901,13 @@ impl eframe::App for CanSimApp {
             });
 
         egui::CentralPanel::default()
-            .frame(Frame::none().fill(BG_DARK).inner_margin(Margin::same(10.0)))
+            .frame(Frame::none().fill(BG_DARK).inner_margin(Margin::same(6.0)))
             .show(ctx, |ui| {
                 Frame::none()
                     .fill(BG_CARD)
                     .stroke(Stroke::new(1.0_f32, BORDER))
                     .rounding(Rounding::same(8.0))
-                    .inner_margin(Margin::same(8.0))
+                    .inner_margin(Margin::same(6.0))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
@@ -1971,7 +2000,7 @@ impl eframe::App for CanSimApp {
                     .fill(BG_INPUT)
                     .stroke(Stroke::new(1.0_f32, BORDER))
                     .rounding(Rounding::same(8.0))
-                    .inner_margin(Margin::same(8.0))
+                    .inner_margin(Margin::same(4.0))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.set_min_height(ui.available_height());
@@ -2145,13 +2174,20 @@ impl eframe::App for CanSimApp {
                                 .and_then(|r| r.wall.as_ref())
                                 .is_some()
                                 || self.wall_a.is_some();
-                            let stamp = view_cache_stamp(
+                            let pane_w = ui.available_width();
+                            let pane_h = if self.result_a.is_some() && self.result_b.is_none() {
+                                (ui.available_height() - 78.0).max(90.0)
+                            } else {
+                                ui.available_height()
+                            };
+                            let mut stamp = view_cache_stamp(
                                 self.frame_idx,
                                 self.cmap.label(),
                                 frame_t,
                                 self.result_b.is_some(),
                                 wall_ready,
                             );
+                            stamp.push_str(&format!("|{pane_w:.0}x{pane_h:.0}"));
                             if view_cache_needs_rebuild(
                                 &self.view_stamp,
                                 &stamp,
@@ -2198,18 +2234,14 @@ impl eframe::App for CanSimApp {
                                                 ));
                                             }
                                         } else {
-                                            let img = render_scene(
-                                                &frame,
-                                                self.cmap,
-                                                true,
-                                                &self.overlay_for(
-                                                    if self.result_b.is_some() {
-                                                        "Can A"
-                                                    } else {
-                                                        "CanSim"
-                                                    },
-                                                ),
-                                            );
+                                            let mut ov = self.overlay_for("CanSim");
+                                            ov.canvas =
+                                                Some(self.single_canvas(&frame, pane_w, pane_h));
+                                            // The desktop draws the mic trace under the
+                                            // image, edge to edge across the viewport.
+                                            ov.wave_t.clear();
+                                            ov.wave_p.clear();
+                                            let img = render_scene(&frame, self.cmap, true, &ov);
                                             self.view_tex =
                                                 Some(Self::texture_from_rgb(ctx, "view", &img));
                                         }
@@ -2226,6 +2258,11 @@ impl eframe::App for CanSimApp {
                                                 ov.canvas = Some(self.compare_canvas(&frame, fb));
                                                 ov.hud = false;
                                             }
+                                        } else {
+                                            ov.canvas =
+                                                Some(self.single_canvas(&frame, pane_w, pane_h));
+                                            ov.wave_t.clear();
+                                            ov.wave_p.clear();
                                         }
                                         let img = render_scene(&frame, self.cmap, true, &ov);
                                         self.view_tex =
@@ -2270,10 +2307,12 @@ impl eframe::App for CanSimApp {
                                 }
                             }
                             let compare_pair = self.cmap != ColorMap::ThreePanel && self.result_b.is_some();
+                            let single_done = self.result_a.is_some() && self.result_b.is_none();
+                            let wave_slot = if single_done { 78.0 } else { 0.0 };
                             let panel_h = if compare_pair {
                                 ((ui.available_height() - 108.0) * 0.5).max(90.0)
                             } else {
-                                ui.available_height()
+                                (ui.available_height() - wave_slot).max(90.0)
                             };
                             let pair_scale = if compare_pair {
                                 match (&self.view_tex, &self.view_b_tex) {
@@ -2303,6 +2342,28 @@ impl eframe::App for CanSimApp {
                                     }
                                 } else {
                                     show_fitted_image_in(ui, tex, panel_h);
+                                    if single_done {
+                                        if let Some(res) = &self.result_a {
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new("MIC OVERPRESSURE")
+                                                .size(11.0)
+                                                .color(TEXT_MUTED),
+                                        );
+                                        let play_t = res
+                                            .frames
+                                            .get(self.frame_idx.min(res.frames.len().saturating_sub(1)))
+                                            .map(|f| f.t)
+                                            .unwrap_or(0.0);
+                                        let op: Vec<f64> = res
+                                            .trace
+                                            .p_mic
+                                            .iter()
+                                            .map(|p| *p - 101_325.0)
+                                            .collect();
+                                        waveform_ui(ui, &res.trace.t, &op, play_t, ACCENT_LIGHT);
+                                        }
+                                    }
                                 }
                             }
                             if self.cmap != ColorMap::ThreePanel {
@@ -2604,7 +2665,19 @@ fn show_fitted_image_in(ui: &mut egui::Ui, tex: &TextureHandle, max_height: f32)
     let scale = (avail.x / size.x.max(1.0))
         .min(max_height.max(1.0) / size.y.max(1.0))
         .clamp(0.05, 4.0);
-    show_scaled_image(ui, tex, scale);
+    let drawn = size * scale;
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(avail.x.max(drawn.x), drawn.y),
+        egui::Sense::hover(),
+    );
+    let x = rect.left() + ((rect.width() - drawn.x) * 0.5).max(0.0);
+    let img_rect = egui::Rect::from_min_size(egui::pos2(x, rect.top()), drawn);
+    ui.put(
+        img_rect,
+        egui::Image::new(tex)
+            .fit_to_exact_size(drawn)
+            .maintain_aspect_ratio(true),
+    );
 }
 
 fn show_scaled_image(ui: &mut egui::Ui, tex: &TextureHandle, scale: f32) {
