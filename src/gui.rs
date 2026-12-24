@@ -547,7 +547,7 @@ impl CanSimApp {
         let mut overlay = self.overlay_for(if self.result_b.is_some() { "Can A" } else { "CanSim" });
         if let Some(rb) = &self.result_b {
             if let Some(fb) = rb.frames.get(self.frame_idx.min(rb.frames.len().saturating_sub(1))) {
-                overlay.canvas = Some(Self::compare_canvas(&frame, fb));
+                overlay.canvas = Some(Self::compare_canvas_export(&frame, fb));
             }
         }
         let img = render_scene(&frame, self.cmap, true, &overlay);
@@ -559,7 +559,7 @@ impl CanSimApp {
                 overlay.mic_z = rb.mic_z as f32;
                 overlay.mic_r = rb.mic_r as f32;
                 overlay.wall = rb.wall.clone().or_else(|| self.wall_b.clone());
-                overlay.canvas = Some(Self::compare_canvas(&frame, fb));
+                overlay.canvas = Some(Self::compare_canvas_export(&frame, fb));
                 let img_b = render_scene(fb, self.cmap, true, &overlay);
                 let stacked = if self.cmap == ColorMap::ThreePanel {
                     cansim::viz::stack_horizontal(&img, &img_b)
@@ -783,8 +783,26 @@ impl CanSimApp {
         frame_from_wall(wall)
     }
 
-    fn compare_canvas(a: &CutawayFrame, b: &CutawayFrame) -> cansim::viz::SharedCanvas {
-        cansim::viz::SharedCanvas::for_frames_capped(a, b, 0.00010, 1280)
+    fn compare_canvas_export(a: &CutawayFrame, b: &CutawayFrame) -> cansim::viz::SharedCanvas {
+        cansim::viz::SharedCanvas::for_frames(a, b, 0.00010)
+    }
+
+    fn compare_canvas(&self, a: &CutawayFrame, b: &CutawayFrame) -> cansim::viz::SharedCanvas {
+        // Match the idle preview crop: can OD plus a small exterior margin.
+        // The solver frame keeps a much taller far-field, and fitting that tall
+        // image into half the viewport is what shrank Compare after Run.
+        let wall_r = |wall: &Option<Arc<WallOverlay>>| {
+            wall.as_ref()
+                .map(|w| w.nr as f32 * w.dr)
+                .unwrap_or(0.0)
+        };
+        let base = cansim::viz::SharedCanvas::for_frames_capped(a, b, 0.00010, 1600);
+        let r_span = (wall_r(&self.wall_a)
+            .max(wall_r(&self.wall_b))
+            .max(0.018)
+            + 0.002)
+            .min(base.r_span);
+        base.with_radial_span(r_span)
     }
 
     fn overlay_for(&self, title: &str) -> SceneOverlay {
@@ -828,7 +846,7 @@ impl CanSimApp {
             hud: true,
             canvas: None,
             // Keep the live texture near the viewport size. Export still renders finer.
-            max_field_w: 1280,
+            max_field_w: 1600,
         }
     }
 
@@ -1290,8 +1308,9 @@ impl eframe::App for CanSimApp {
                 });
             });
 
+        let dash_h = if self.result_a.is_some() { 196.0 } else { 34.0 };
         egui::TopBottomPanel::bottom("dash")
-            .exact_height(196.0)
+            .exact_height(dash_h)
             .frame(Frame::none().fill(BG_MEDIUM).inner_margin(Margin::same(10.0)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -1375,6 +1394,7 @@ impl eframe::App for CanSimApp {
                     .rounding(Rounding::same(8.0))
                     .inner_margin(Margin::same(8.0))
                     .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
                             if accent_button(ui, if self.play { "Pause" } else { "Play" })
                                 .on_hover_text("Play or pause the saved blast frames after a run.")
@@ -1467,6 +1487,13 @@ impl eframe::App for CanSimApp {
                     .rounding(Rounding::same(8.0))
                     .inner_margin(Margin::same(8.0))
                     .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.set_min_height(ui.available_height());
+                        let pane_w = ui.available_width();
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                        ui.set_min_width(pane_w);
                         if self.compare && self.running && self.result_b.is_none() {
                             let a_t = self
                                 .live_frame
@@ -1505,7 +1532,7 @@ impl eframe::App for CanSimApp {
                                     &stamp,
                                     self.view_tex.is_none(),
                                 ) {
-                                    let canvas = Self::compare_canvas(&frame_a, &frame_b);
+                                    let canvas = self.compare_canvas(&frame_a, &frame_b);
                                     let mut ov_a = self.overlay_for("Can A");
                                     ov_a.title = self.compare_slot_title('A');
                                     ov_a.wall = self.wall_a.clone();
@@ -1524,7 +1551,7 @@ impl eframe::App for CanSimApp {
                                     let mut ov_b = self.overlay_for("Can B");
                                     ov_b.title = self.compare_slot_title('B');
                                     ov_b.wall = self.wall_b.clone();
-                                    ov_b.canvas = Some(Self::compare_canvas(&frame_a, &frame_b));
+                                    ov_b.canvas = Some(self.compare_canvas(&frame_a, &frame_b));
                                     ov_b.hud = false;
                                     let img_b = render_scene(&frame_b, self.cmap, true, &ov_b);
                                     self.view_b_tex =
@@ -1535,18 +1562,8 @@ impl eframe::App for CanSimApp {
                             // Draw each slot on its own so Can B stays full size
                             // and readable while it is queued behind Can A.
                             if self.view_tex.is_some() && self.view_b_tex.is_some() {
-                                let half = ((ui.available_height() - 96.0) * 0.5).max(96.0);
-                                let avail_w = ui.available_width();
                                 let scale = match (&self.view_tex, &self.view_b_tex) {
-                                    (Some(a), Some(b)) => {
-                                        let sa = a.size_vec2();
-                                        let sb = b.size_vec2();
-                                        (avail_w / sa.x.max(1.0))
-                                            .min(half / sa.y.max(1.0))
-                                            .min(avail_w / sb.x.max(1.0))
-                                            .min(half / sb.y.max(1.0))
-                                            .clamp(0.05, 4.0)
-                                    }
+                                    (Some(a), Some(b)) => pair_fit_scale(ui, a, b, 108.0),
                                     _ => 1.0,
                                 };
                                 let a_time = self
@@ -1622,13 +1639,17 @@ impl eframe::App for CanSimApp {
                                         .color(TEXT_SECONDARY),
                                 );
                             }
-                            if let Some(tex) = &self.preview_tex {
-                                show_fitted_image(ui, tex);
-                            }
                             if self.compare {
-                                if let Some(tex) = &self.preview_b_tex {
+                                if let (Some(a), Some(b)) = (&self.preview_tex, &self.preview_b_tex) {
+                                    let scale = pair_fit_scale(ui, a, b, 28.0);
+                                    show_scaled_image(ui, a, scale);
+                                    ui.add_space(6.0);
+                                    show_scaled_image(ui, b, scale);
+                                } else if let Some(tex) = &self.preview_tex {
                                     show_fitted_image(ui, tex);
                                 }
+                            } else if let Some(tex) = &self.preview_tex {
+                                show_fitted_image(ui, tex);
                             }
                         } else if self.current_frame().is_some() {
                             let frame_t = self.current_frame().map(|f| f.t).unwrap_or(0.0);
@@ -1657,7 +1678,7 @@ impl eframe::App for CanSimApp {
                                                 self.frame_idx
                                                     .min(rb.frames.len().saturating_sub(1)),
                                             ) {
-                                                let canvas = Self::compare_canvas(&frame, fb);
+                                                let canvas = self.compare_canvas(&frame, fb);
                                                 let mut ov_a = self.overlay_for("Can A");
                                                 ov_a.canvas = Some(canvas);
                                                 let img_a = render_scene(
@@ -1716,7 +1737,7 @@ impl eframe::App for CanSimApp {
                                             if let Some(fb) = rb.frames.get(
                                                 self.frame_idx.min(rb.frames.len().saturating_sub(1)),
                                             ) {
-                                                ov.canvas = Some(Self::compare_canvas(&frame, fb));
+                                                ov.canvas = Some(self.compare_canvas(&frame, fb));
                                                 ov.hud = false;
                                             }
                                         }
@@ -1750,7 +1771,7 @@ impl eframe::App for CanSimApp {
                                             ov.mic_z = rb.mic_z as f32;
                                             ov.mic_r = rb.mic_r as f32;
                                             if let Some(fa) = self.current_frame() {
-                                                ov.canvas = Some(Self::compare_canvas(fa, fb));
+                                                ov.canvas = Some(self.compare_canvas(fa, fb));
                                             }
                                             ov.hud = false;
                                             let img_b = render_scene(fb, self.cmap, true, &ov);
@@ -1763,23 +1784,14 @@ impl eframe::App for CanSimApp {
                                 }
                             }
                             let compare_pair = self.cmap != ColorMap::ThreePanel && self.result_b.is_some();
-                            let hud_h = if compare_pair { 48.0 } else { 0.0 };
                             let panel_h = if compare_pair {
-                                ((ui.available_height() - hud_h * 2.0) * 0.5).max(90.0)
+                                ((ui.available_height() - 108.0) * 0.5).max(90.0)
                             } else {
                                 ui.available_height()
                             };
                             let pair_scale = if compare_pair {
                                 match (&self.view_tex, &self.view_b_tex) {
-                                    (Some(a), Some(b)) => {
-                                        let sa = a.size_vec2();
-                                        let sb = b.size_vec2();
-                                        let w = sa.x.max(sb.x).max(1.0);
-                                        let h = sa.y.max(sb.y).max(1.0);
-                                        (ui.available_width() / w)
-                                            .min(panel_h / h)
-                                            .clamp(0.05, 4.0)
-                                    }
+                                    (Some(a), Some(b)) => pair_fit_scale(ui, a, b, 108.0),
                                     _ => 1.0,
                                 }
                             } else {
@@ -1829,6 +1841,7 @@ impl eframe::App for CanSimApp {
                                 }
                             }
                         }
+                            });
                     });
             });
 
@@ -2066,6 +2079,15 @@ fn draw_panel_footer(ui: &mut egui::Ui, res: &SimResult, frame_idx: usize, cmap:
             painter.add(egui::Shape::line(pts, Stroke::new(1.2_f32, ACCENT)));
         }
     });
+}
+
+fn pair_fit_scale(ui: &egui::Ui, a: &TextureHandle, b: &TextureHandle, _chrome_h: f32) -> f32 {
+    // Fill the pane width, matching the idle cutaway preview. The compare card
+    // scrolls if the acoustics strip leaves too little height for both panels.
+    let avail_w = ui.available_width().max(1.0);
+    let w = a.size_vec2().x.max(b.size_vec2().x).max(1.0);
+    let _ = b;
+    (avail_w / w).clamp(0.05, 8.0)
 }
 
 fn show_fitted_image(ui: &mut egui::Ui, tex: &TextureHandle) {

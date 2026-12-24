@@ -134,6 +134,14 @@ impl SharedCanvas {
             field_h,
         }
     }
+
+    /// Keep the shared width, but crop the radial window so a stacked Compare
+    /// panel can stay as wide as the idle cutaway preview.
+    pub fn with_radial_span(mut self, r_span: f32) -> Self {
+        self.r_span = r_span.max(self.pitch);
+        self.field_h = ((2.0 * self.r_span / self.pitch).round() as u32).max(8);
+        self
+    }
 }
 
 impl Default for SceneOverlay {
@@ -348,7 +356,9 @@ pub fn render_scene(
     let nr = frame.view_nr();
     let rows = if mirror { nr * 2 } else { nr };
     let pad_l = 22u32;
-    let cbar_w = 236u32;
+    // GUI Compare draws its own labels under the panel, so the bitmap only
+    // needs room for the colorbar itself. Export keeps the labeled gutter.
+    let cbar_w = if overlay.hud { 236u32 } else { 44u32 };
     let wave_h = if !overlay.hud {
         10u32
     } else if overlay.wave_t.len() > 1 {
@@ -383,8 +393,9 @@ pub fn render_scene(
         } else {
             overlay.max_field_w.clamp(480, 2400)
         };
+        let gutter = if overlay.hud { 36 } else { 12 };
         let field_w = ((z_span / pitch).round() as u32)
-            .max(overlay.min_width.saturating_sub(pad_l + cbar_w + 36))
+            .max(overlay.min_width.saturating_sub(pad_l + cbar_w + gutter))
             .clamp(480, cap);
         let pitch = z_span / field_w as f32;
         let rows_f = if mirror { 2.0 } else { 1.0 };
@@ -392,7 +403,8 @@ pub fn render_scene(
         (field_w, field_h, 1u32, pitch, frame.z0)
     };
     let _ = (crisp, rows, scale);
-    let w = pad_l + field_w + cbar_w + 36;
+    let gutter = if overlay.hud { 36u32 } else { 12u32 };
+    let w = pad_l + field_w + cbar_w + gutter;
     // Scale overlay text with the canvas so titles stay readable after the
     // viewport fits a large high-resolution frame into the window.
     let text_scale = overlay_text_scale(w);
@@ -456,12 +468,17 @@ pub fn render_scene(
     if overlay.mic_z.is_finite() && overlay.mic_r.is_finite() {
         let iz = ((overlay.mic_z - frame.z0) / frame.dz).round() as i32;
         let ir = (overlay.mic_r / frame.dr).round() as i32;
-        if iz >= 0 && (iz as usize) < frame.nz && ir >= 0 && (ir as usize) < nr {
+        let r_span = overlay
+            .canvas
+            .map(|c| c.r_span)
+            .unwrap_or(nr as f32 * frame.dr);
+        if iz >= 0
+            && (iz as usize) < frame.nz
+            && ir >= 0
+            && (ir as usize) < nr
+            && overlay.mic_r <= r_span + 0.5 * pitch
+        {
             let x = pad_l + (((overlay.mic_z - z_origin) / pitch).round() as i32).max(0) as u32;
-            let r_span = overlay
-                .canvas
-                .map(|c| c.r_span)
-                .unwrap_or(nr as f32 * frame.dr);
             let y_up = pad_t + (((r_span - overlay.mic_r) / pitch).round() as i32).max(0) as u32;
             crosshair(&mut img, x, y_up, Rgb([0xE8, 0x72, 0x2A]));
             if mirror {
@@ -1703,19 +1720,30 @@ mod tests {
         );
     }
 
+    fn tall_frame(nz: usize, nr: usize) -> CutawayFrame {
+        let n = nz * nr;
+        CutawayFrame {
+            nz,
+            nr,
+            z0: 0.0,
+            dz: 0.001,
+            dr: 0.001,
+            solid: vec![false; n],
+            rho: vec![1.2; n],
+            p: vec![120_000.0; n],
+            u: vec![40.0; n],
+            v: vec![0.0; n],
+            speed: vec![40.0; n],
+            mach: vec![0.1; n],
+            temp: vec![300.0; n],
+            t: 0.0,
+        }
+    }
+
     #[test]
     fn compare_canvas_lock_gives_both_panels_the_same_width() {
-        let mut a = ramp_frame();
-        let mut b = ramp_frame();
-        b.nz = 5;
-        b.solid.truncate(b.nz * b.nr);
-        b.speed.truncate(b.nz * b.nr);
-        b.rho.truncate(b.nz * b.nr);
-        b.p.truncate(b.nz * b.nr);
-        b.u.truncate(b.nz * b.nr);
-        b.v.truncate(b.nz * b.nr);
-        b.mach.truncate(b.nz * b.nr);
-        b.temp.truncate(b.nz * b.nr);
+        let mut a = tall_frame(180, 90);
+        let b = tall_frame(150, 90);
         a.z0 = 0.0;
         let canvas = SharedCanvas::for_frames(&a, &b, 0.0002);
         let mut oa = SceneOverlay::default();
@@ -1726,6 +1754,24 @@ mod tests {
         let ib = render_scene(&b, ColorMap::Velocity, true, &ob);
         assert_eq!(ia.width(), ib.width());
         assert_eq!(ia.height(), ib.height());
+        let tight = canvas.with_radial_span(0.022);
+        let mut oa = SceneOverlay::default();
+        let mut ob = SceneOverlay::default();
+        oa.canvas = Some(tight);
+        ob.canvas = Some(tight);
+        let ta = render_scene(&a, ColorMap::Velocity, true, &oa);
+        let tb = render_scene(&b, ColorMap::Velocity, true, &ob);
+        assert_eq!(ta.width(), tb.width());
+        assert!(
+            ta.height() < ia.height(),
+            "compare crop should shorten the stacked panel"
+        );
+        assert!(
+            ta.width() as f32 / ta.height().max(1) as f32 > 2.4,
+            "cropped compare panel should stay wide, got {}x{}",
+            ta.width(),
+            ta.height()
+        );
     }
 
     #[test]
