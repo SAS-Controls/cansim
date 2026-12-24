@@ -1,73 +1,162 @@
 # CanSim
 
-Portable suppressor muzzle-blast CFD. Drop in an STL, pick ammo and barrel length, hit **Run**.
+<p>
+  <img src="docs/screenshots/cansim_icon_preview.png" alt="CanSim icon: a suppressor cutaway with a muzzle blast ring" width="96">
+</p>
 
-CanSim is a single native desktop executable. There is no Docker, no OpenFOAM, no Python runtime, and no installer. On Windows 10/11, double-click `CanSim.exe`.
+**CanSim** is a fast, portable Windows desktop simulator for suppressor muzzle blast. Drop in an STL, pick a caliber and barrel length, and compare can designs from the cutaway, the virtual-mic waveform, and the acoustic numbers.
 
-The solver is a gas-only compressible Euler blast model (no moving bullet): a time-varying breech blowdown pulse enters a short stub barrel and expands through a voxelized suppressor into an exterior air domain with a virtual microphone.
+It ships as one file, `CanSim.exe`. There is no Docker, no OpenFOAM install, no Python runtime, no `ffmpeg`, and no extra DLL folder. On Windows 10/11, copy the executable anywhere and double-click it.
 
-## What it does
+The solver is a gas-only compressible Euler blast model. There is no moving bullet. A time-varying breech blowdown pulse enters a short stub barrel, expands through the voxelized suppressor, and reaches an exterior air domain with a virtual microphone.
 
-- Reads binary and ASCII STL files
-- Auto-detects the can axis, centres the bore, and finds breech (threads / wider opening) vs muzzle
-- **Flip Breech ↔ Muzzle** and **Rotate Axis (X/Y/Z)** overrides
-- Instant 2D axial cutaway preview before Run
-- Immersed-boundary voxel rasterizer that tolerates slightly messy STLs
-- **2D axisymmetric** mode (default) with cylindrical geometric terms, MUSCL-HLLC, and RK2
-- Grid: Fast ~0.50 mm, Standard ~0.35 mm, High ~0.25 mm
-- Open-clip cutaway so baffle chambers and lattice ports stay connected to the bore
-- **Full 3D** mode for clips, helixes, and lattices
-- Ammo presets: `.22 LR` Quiet / SV / HV, `9mm` 147 / 115, `.300 BLK` subsonic, `5.56 NATO`, Custom
-- Barrel length slider (3–20 in) scales uncorking pressure, jet speed, and blowdown time
-- Live cutaway playback with OpenFOAM Pro composite, Turbo velocity/Mach, Inferno log-overpressure, Magma temperature, Coolwarm Δp, and numerical Schlieren
-- CAD overlays: gunmetal walls, scale bar, timestamp, colorbar, virtual-mic marker, and a synced mic waveform
-- Virtual-mic waveform, positive peak overpressure (Pa and dB SPL), max |Δp| swing, A-weighted SEL estimate, exit-jet speed, breech backpressure impulse
-- Compare mode: Slot A vs Slot B with Δ dB
-- **Reset** clears the loaded cans and returns to idle without restarting
-- **Save Sim** / **Open Sim** store a finished single or Compare run as a `.cansim` file and reopen it with the same frames, metrics, and crisp walls
-- Export MP4 (H.264), PNG sequence, and CSV waveform
+![Live Compare run: Can A solving with smooth contours and a colorbar, Can B queued](docs/screenshots/cansim_v028_compare_running.png)
 
-## Windows
+*Live Compare run. Can A fills the pane with smooth contours and an aligned colorbar while Can B waits in the queue. This gallery shot is from the v0.2.8 window; current builds label animation export **MP4**.*
 
-Copy `CanSim.exe` anywhere and double-click it. No extra DLLs and no ffmpeg install. Animation export writes a portable H.264 `.mp4`.
+## Key features
 
-Headless:
+- **2D axisymmetric** solver for fast screening of baffle count, cone angle, spacing, and blast-chamber volume
+- **Full 3D** voxel solver for clips, ports, and lattices
+- Cutaway modes: **Open clips**, **Slice 0°**, **Slice 90°**, and **Azimuthal average**
+- Smooth masked bilinear rendering with a razor-sharp STL wall overlay, so baffle cones and threads stay crisp on top of the coarse solver grid
+- **Compare A vs B** with both cans on the same ammo, barrel, mic distance, and mic angle
+- **3-Panel** view that stacks Pressure, Velocity, and Schlieren
+- **Reset** stops a run and clears both cans so a new STL can be loaded without restarting
+- **Save Sim** / **Open Sim** store a finished single or Compare run as a `.cansim` file
+- Self-contained **H.264 MP4** export, plus PNG frames and CSV waveforms
+- Built-in **? Help** guide and hover tooltips on the controls
 
-```text
-CanSim.exe --headless --stl mycan.stl --ammo 22lr-sv --barrel 16 --mode 2d --quality fast --mic-dist 35 --mic-angle 90 --out out
-CanSim.exe --e2e --out out
-```
+## Screenshots
 
-## Linux build (native)
+![Compare finished: acoustic metrics and B minus A delta badges](docs/screenshots/cansim_v027_compare_1280.png)
+
+*Compare completed. Each can shows peak overpressure, swing, A-weighted SEL, exit jet, and breech impulse. The **B − A** badges are the relative difference. This shot is from v0.2.7, so the export button still reads GIF.*
+
+![3D Standard Open clips smooth cutaway comparison of two cans](docs/screenshots/v027_compare_smooth_preview.png)
+
+*`3D Standard` with **Open clips**. Both cutaways keep the bore and clip passages open, with smooth gas-speed contours and the STL wall outline.*
+
+![3-Panel view stacking Pressure, Velocity, and Schlieren](docs/screenshots/threepanel_preview.png)
+
+***3-Panel** stacks Pressure, Velocity, and numerical Schlieren for the same frame, with the mic waveform under the stack.*
+
+![Built-in Help and Settings Guide](docs/screenshots/help_guide.png)
+
+*The **? Help** guide explains solver modes, mic placement, views, and metrics in plain language. Esc closes it.*
+
+## Quick Start (Windows)
+
+1. Download `CanSim.exe` from [Releases](https://github.com/SAS-Controls/cansim/releases). It is a single portable executable and needs only Windows system DLLs.
+2. Double-click `CanSim.exe`.
+3. Click **Browse A** and load a suppressor `.stl`. To screen two designs, also click **Browse B** or turn on **Compare A vs B**.
+4. Check the cutaway preview. The breech should be on the left and the muzzle on the right. Use **Flip Breech / Muzzle** or **Axis** if the STL is reversed or lying on the wrong axis.
+5. Pick the caliber, barrel length, solver mode, quality, and slice mode.
+6. Leave the virtual mic at the same distance and angle for every can you want to compare.
+7. Click **Run**. When the status pill says **DONE**, play the frames, switch views, and export.
+
+**Reset** clears the session. **Save Sim** writes the finished run. **Open Sim** brings that run back without solving again.
+
+## Controls and settings
+
+| Control | What it does |
+| --- | --- |
+| **Browse A** / **Browse B** | Load the primary STL, or a second STL for Compare. |
+| **Compare A vs B** | Show both cans together. Use the same ammo, barrel, and mic settings so the delta is meaningful. |
+| **Reset** | Stop any run and clear loaded STLs, previews, frames, waveforms, metrics, and Compare deltas. Status returns to **IDLE**. |
+| **Save Sim** | Write the finished single or Compare run to a `.cansim` file. |
+| **Open Sim** | Reopen a `.cansim` file in the viewer. Frames, charts, playback, and export work without the solver. |
+| **Flip Breech / Muzzle** | Swap the ends if the cutaway shows the muzzle on the left. |
+| **Axis** | Auto uses the longest STL axis. X, Y, or Z forces the bore axis. |
+| **Ballistics** | Presets: `.22 LR` Quiet / Standard / High Velocity, `9mm` 147 gr subsonic, `9mm` 115 gr supersonic, `.300 BLK` subsonic, `5.56 NATO`, and Custom. Custom exposes peak pressure, gas temperature, blowdown time, and bore diameter. |
+| **Barrel in** | 3–20 in. A shorter barrel raises uncorking pressure and sharpens the blast. A longer barrel lowers uncorking pressure. |
+| **2D Axi** | Fast high-resolution axisymmetric slice. Default screening mode. |
+| **3D** | Full voxel solver for asymmetric clips, ports, and lattices, at a coarser grid than 2D. |
+| **Fast / Standard / High** | 2D cell size about 0.50 mm, 0.35 mm, and 0.25 mm. Crisp CAD walls render in all three. |
+| **Open clips** | Keeps clips, ports, and lattice passages open in the 2D cutaway. |
+| **Slice 0°** / **Slice 90°** | Literal flat X-Z or Y-Z cut through the suppressor. |
+| **Azimuthal average** | 360° circumferential average of the solid wall. |
+| **Distance mm** | Range from the muzzle exit to the virtual mic. Default 35 mm. Keep it identical between cans. |
+| **Angle deg** | 0° is straight downrange in the jet. 90° is beside the muzzle and is the default. |
+| **Play / Pause, step, Loop, Speed, Timeline** | Review the saved frames after a run. |
+| **View menu** | OpenFOAM Pro, Velocity, Mach, Pressure, Temperature, Schlieren, Overpressure, and 3-Panel. |
+| **MP4 / PNG / CSV** | Export the animation, the current frame, or the mic waveform. MP4 is self-contained H.264. |
+| **? Help** | Opens the built-in guide. Esc closes it. |
+
+## Reading the acoustic metrics
+
+| Metric | Meaning |
+| --- | --- |
+| **Peak +OP** | Highest pressure above ambient at the mic, in pascals and dB SPL. This is the primary blast peak. |
+| **Max swing \|dp\|** | Largest absolute change from ambient, including the negative phase. |
+| **A-weighted SEL** | A-weighted sound exposure estimate from the mic waveform. |
+| **Exit jet peak** | Peak gas speed leaving the muzzle, in m/s. |
+| **Breech impulse** | Pressure-time load at the breech, in Pa·s, with peak breech pressure beside it. A quieter mic peak with a higher breech impulse is the usual suppressor tradeoff. |
+| **Compare delta (B − A)** | Can B minus Can A for peak SPL, A-SEL, breech impulse, and exit jet. Negative dB means Can B is quieter at the mic. |
+
+Absolute dB depends on the STL, the ammo and barrel assumptions, the mic placement, and the grid resolution. Relative ranking is the useful result: cans run with the same settings can be ordered against each other, and that ordering follows the same trends as a 3D OpenFOAM blast comparison. Treat the absolute numbers as engineering estimates for ranking designs.
+
+## Saved sessions (`.cansim`)
+
+**Save Sim** writes the completed run, single or Compare, to a compressed `.cansim` file. The file stores:
+
+- Solver settings: ammo, barrel length, mode, quality, slice, and mic distance and angle
+- STL name, bounds, and metadata
+- The crisp cutaway wall mask, so the reopened view keeps sharp walls even if the original STL was moved or deleted
+- Recorded frames for pressure, velocity, and Schlieren
+- Mic and breech waveforms, plus the acoustic summary and Compare deltas
+
+**Open Sim** loads that file straight into the **DONE** viewer. You can switch Pressure, Velocity, Schlieren, and 3-Panel, scrub or play the animation, and export MP4, PNG, or CSV without running the solver again. A damaged or incompatible `.cansim` file shows an error in the status line.
+
+## Building from source
+
+Native release build:
 
 ```bash
+cargo test
 cargo build --release
-./target/release/CanSim
-cargo test --release
 ./target/release/CanSim --self-test
-./target/release/CanSim --e2e --out /tmp/cansim_e2e
 ```
 
-## Windows cross-compile from Linux
+Windows cross-compile from Linux:
 
 ```bash
 rustup target add x86_64-pc-windows-gnu
-sudo apt-get install -y mingw-w64
+sudo apt-get install -y mingw-w64 nasm
 cargo build --release --target x86_64-pc-windows-gnu
 # binary: target/x86_64-pc-windows-gnu/release/CanSim.exe
 ```
 
-`.cargo/config.toml` statically links the MinGW C runtime so the `.exe` does not depend on `libgcc_s_seh-1.dll`, `libwinpthread-1.dll`, or `libstdc++-6.dll`.
+`.cargo/config.toml` statically links the MinGW C and C++ runtimes so the `.exe` does not depend on `libgcc_s_seh-1.dll`, `libwinpthread-1.dll`, or `libstdc++-6.dll`.
+
+Headless CLI:
+
+```text
+CanSim --self-test
+CanSim --headless --stl mycan.stl --ammo 22lr-sv --barrel 16 --mode 2d --quality fast --mic-dist 35 --mic-angle 90 --out out
+CanSim --help
+```
+
+`--mic-dist` is the mic distance in millimetres. `--mic-angle` is the mic angle in degrees. `--self-test` checks the shock tube, axisymmetric conservation, MP4 writer, cutaway polarity, and `.cansim` round-trip without opening the window.
 
 ## Test STLs
 
-`testdata/` contains two `.22 LR` Form 1 cans used for end-to-end checks:
+`testdata/` contains two `.22 LR` cans used for geometry checks:
 
 - `V21_Slim_CF_30mm_180mm_9baffle_PRINT_threads_up.stl`
 - `V22_Scorpius_CF_30mm_180mm_PRINT_threads_up.stl`
 
-Both files are stored threads-up (`Z = 180` breech, `Z = 0` muzzle). CanSim flips them so flow runs breech → muzzle.
+Both files are stored threads-up (`Z = 180` breech, `Z = 0` muzzle). CanSim flips them so flow runs breech to muzzle.
+
+## Changelog
+
+- **v0.2.10** — **Reset** clears a session back to idle. **Save Sim** / **Open Sim** store and reopen `.cansim` runs, including Compare.
+- **v0.2.9** — Animation export writes a self-contained H.264 MP4. Cutaway fill and the 3D solid mask keep the bore and chamber as air and the wall as solid.
+- **v0.2.8** — Compare panels stay full width from preview through the finished run.
+- **v0.2.7** — Smoother CFD contours, aligned Compare overlays, and unclipped headers.
+- **v0.2.6** — Crisp STL walls during a 3D run, and Compare keeps Can A and Can B in the correct slots.
+- **v0.2.5** — Hover tooltips and the built-in **? Help** guide, with idle CPU staying near zero.
 
 ## Physics notes
 
-This is an engineering blast model for ranking cans, not a certified metrology tool. Peak pressures are interior-ballistics muzzle / uncorking states scaled by barrel length. The virtual microphone sits beside the muzzle (default 35 mm at 90°). Reported peak SPL uses positive overpressure; max |Δp| swing is listed separately. Quietness vs backpressure is the tradeoff to watch: a lower mic peak with a higher breech impulse is the usual suppressor compromise.
+This is an engineering blast model for ranking cans. Peak pressures are interior-ballistics muzzle uncorking states scaled by barrel length. The virtual microphone sits beside the muzzle by default, 35 mm at 90°. Reported peak SPL uses positive overpressure; max \|Δp\| swing is listed separately.
