@@ -233,11 +233,16 @@ pub fn hllc_flux(wl: Prim, wr: Prim, gamma: f64, dir: usize) -> Cons {
 }
 
 pub fn reflect_wall(w: Prim, dir: usize) -> Prim {
+    reflect_moving_wall(w, dir, 0.0)
+}
+
+/// Reflect a primitive state across a wall moving at `wall_speed` along `dir`.
+pub fn reflect_moving_wall(w: Prim, dir: usize, wall_speed: f64) -> Prim {
     let mut g = w;
     match dir {
-        0 => g.u = -g.u,
-        1 => g.v = -g.v,
-        _ => g.w = -g.w,
+        0 => g.u = 2.0 * wall_speed - g.u,
+        1 => g.v = 2.0 * wall_speed - g.v,
+        _ => g.w = 2.0 * wall_speed - g.w,
     }
     g
 }

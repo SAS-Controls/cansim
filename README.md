@@ -8,7 +8,7 @@
 
 It ships as one file, `CanSim.exe`. There is no Docker, no OpenFOAM install, no Python runtime, no `ffmpeg`, and no extra DLL folder. On Windows 10/11, copy the executable anywhere and double-click it.
 
-The solver is a gas-only compressible Euler blast model. There is no moving bullet. A time-varying breech blowdown pulse enters a short stub barrel, expands through the voxelized suppressor, and reaches an exterior air domain with a virtual microphone.
+The solver is a compressible Euler blast model with a moving bullet, on by default. A rigid caliber-sized bullet travels down the bore, plugs each baffle hole as it passes, and pushes a precursor wave ahead of the nose. High-pressure gas trails the bullet once its base clears the barrel stub. Uncheck **Simulate bullet** for a gas-only run that matches older CanSim versions.
 
 ![Live Compare run: Can A solving with smooth contours and a colorbar, Can B queued](docs/screenshots/cansim_v028_compare_running.png)
 
@@ -18,6 +18,7 @@ The solver is a gas-only compressible Euler blast model. There is no moving bull
 
 - **2D axisymmetric** solver for fast screening of baffle count, cone angle, spacing, and blast-chamber volume
 - **Full 3D** voxel solver for clips, ports, and lattices
+- **Simulate bullet**, on by default, with a copper bullet silhouette in the cutaway, 3-Panel, Compare, and exports. Gas-only remains available for older-run comparison
 - Cutaway modes: **Open clips**, **Slice 0°**, **Slice 90°**, and **Azimuthal average**
 - Smooth masked bilinear rendering with a razor-sharp STL wall overlay, so baffle cones and threads stay crisp on top of the coarse solver grid
 - **Compare A vs B** with both cans on the same ammo, barrel, mic distance, and mic angle
@@ -102,13 +103,14 @@ Absolute dB depends on the STL, the ammo and barrel assumptions, the mic placeme
 
 **Save Sim** writes the completed run, single or Compare, to a compressed `.cansim` file. The file stores:
 
-- Solver settings: ammo, barrel length, mode, quality, slice, and mic distance and angle
+- Solver settings: ammo, barrel length, mode, quality, slice, mic distance and angle, and whether the bullet was simulated
+- Per-frame bullet nose position when the bullet was on
 - STL name, bounds, and metadata
 - The crisp cutaway wall mask, so the reopened view keeps sharp walls even if the original STL was moved or deleted
 - Recorded frames for pressure, velocity, and Schlieren
 - Mic and breech waveforms, plus the acoustic summary and Compare deltas
 
-**Open Sim** loads that file straight into the **DONE** viewer. You can switch Pressure, Velocity, Schlieren, and 3-Panel, scrub or play the animation, and export MP4, PNG, or CSV without running the solver again. A damaged or incompatible `.cansim` file shows an error in the status line.
+**Open Sim** loads that file straight into the **DONE** viewer. You can switch Pressure, Velocity, Schlieren, and 3-Panel, scrub or play the animation, and export MP4, PNG, or CSV without running the solver again. A damaged or incompatible `.cansim` file shows an error in the status line. Files saved by v0.2.10 and v0.2.11 still open; those runs load as gas-only, with no bullet.
 
 ## Building from source
 
@@ -136,10 +138,11 @@ Headless CLI:
 ```text
 CanSim --self-test
 CanSim --headless --stl mycan.stl --ammo 22lr-sv --barrel 16 --mode 2d --quality fast --mic-dist 35 --mic-angle 90 --out out
+CanSim --headless --stl mycan.stl --no-bullet --out out
 CanSim --help
 ```
 
-`--mic-dist` is the mic distance in millimetres. `--mic-angle` is the mic angle in degrees. `--self-test` checks the shock tube, axisymmetric conservation, MP4 writer, cutaway polarity, and `.cansim` round-trip without opening the window.
+`--mic-dist` is the mic distance in millimetres. `--mic-angle` is the mic angle in degrees. `--no-bullet` turns off the moving bullet for a gas-only solve. `--self-test` checks the shock tube, axisymmetric conservation, MP4 writer, cutaway polarity, and `.cansim` round-trip without opening the window.
 
 ## Test STLs
 
@@ -152,6 +155,7 @@ Both files are stored threads-up (`Z = 180` breech, `Z = 0` muzzle). CanSim flip
 
 ## Changelog
 
+- **v0.2.12** — Moving bullet physics, on by default. The bullet plugs baffle bores, pushes a precursor wave, and is drawn as a copper silhouette. Gas-only remains available with **Simulate bullet** unchecked. `.cansim` files store the bullet toggle and nose position, and older sessions still open.
 - **v0.2.11** — Left settings sidebar is numbered and easier to scan. **Run** / **Stop**, the progress bar, and elapsed / ETA stay pinned at the bottom so they do not clip at 1280×800.
 - **v0.2.10** — **Reset** clears a session back to idle. **Save Sim** / **Open Sim** store and reopen `.cansim` runs, including Compare.
 - **v0.2.9** — Animation export writes a self-contained H.264 MP4. Cutaway fill and the 3D solid mask keep the bore and chamber as air and the wall as solid.
@@ -162,7 +166,7 @@ Both files are stored threads-up (`Z = 180` breech, `Z = 0` muzzle). CanSim flip
 
 ## Physics notes
 
-This is an engineering blast model for ranking cans. Peak pressures are interior-ballistics muzzle uncorking states scaled by barrel length. The virtual microphone sits beside the muzzle by default, 35 mm at 90°. Reported peak SPL uses positive overpressure; max \|Δp\| swing is listed separately.
+This is an engineering blast model for ranking cans. Peak pressures are interior-ballistics muzzle uncorking states scaled by barrel length. With **Simulate bullet** on, a rigid ogive-and-cylinder bullet of the selected caliber moves along the bore at muzzle velocity. Cells inside the bullet are a translating wall, so the bullet blocks axial flow through each baffle bore and drives gas into the chamber. Newly uncovered cells behind the tail are filled from neighboring fluid and clamped so density and pressure stay positive. Blowdown starts when the bullet base clears the barrel stub. Uncheck **Simulate bullet** for the older gas-only pulse. The virtual microphone sits beside the muzzle by default, 35 mm at 90°. Reported peak SPL uses positive overpressure; max \|Δp\| swing is listed separately.
 
 ## License
 

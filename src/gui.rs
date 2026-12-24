@@ -2,12 +2,12 @@
 
 use cansim::ammo::{AmmoPreset, BlastDrive};
 use cansim::export::{save_compare_mp4, save_csv, save_mp4_with_trace, save_png};
-use cansim::mesh::{LoadedCan, OrientOptions, SliceMode};
-use cansim::metrics::{CompareDelta, Metrics};
 use cansim::idle::{
     should_request_repaint, view_cache_needs_rebuild, view_cache_stamp, PreviewCacheKey,
     RepaintActivity,
 };
+use cansim::mesh::{LoadedCan, OrientOptions, SliceMode};
+use cansim::metrics::{CompareDelta, Metrics};
 use cansim::session::{load_session, save_session, SavedCan, SavedSession};
 use cansim::sim::{
     load_can, run_compare, run_simulation, wall_slice_for, Progress, Quality, SimConfig, SimMode,
@@ -46,7 +46,11 @@ const STATUS_WARN: Color32 = Color32::from_rgb(0xF5, 0x9E, 0x0B);
 const STATUS_ERROR: Color32 = Color32::from_rgb(0xEF, 0x44, 0x44);
 
 enum WorkerMsg {
-    Progress { #[allow(dead_code)] slot: char, p: Progress },
+    Progress {
+        #[allow(dead_code)]
+        slot: char,
+        p: Progress,
+    },
     DoneA(Result<SimResult, String>),
     DoneCompare(Result<(SimResult, SimResult, CompareDelta), String>),
 }
@@ -86,6 +90,7 @@ pub struct CanSimApp {
     slice_plain: SliceMode,
     ammo: AmmoPreset,
     barrel_in: f32,
+    simulate_bullet: bool,
     custom_p_bar: f32,
     custom_t: f32,
     custom_tau_ms: f32,
@@ -147,6 +152,7 @@ impl Default for CanSimApp {
             slice_plain: SliceMode::OpenClip,
             ammo: AmmoPreset::Lr22Standard,
             barrel_in: 16.0,
+            simulate_bullet: true,
             custom_p_bar: 16.3,
             custom_t: 960.0,
             custom_tau_ms: 1.25,
@@ -209,6 +215,7 @@ impl CanSimApp {
         cfg.slice = self.slice;
         cfg.ammo = self.ammo;
         cfg.barrel_in = self.barrel_in as f64;
+        cfg.simulate_bullet = self.simulate_bullet;
         cfg.mic_distance_m = self.mic_mm as f64 / 1000.0;
         cfg.mic_angle_deg = self.mic_deg as f64;
         cfg.orient = self.orient();
@@ -548,15 +555,25 @@ impl CanSimApp {
         let Some(frame) = self.current_frame().cloned() else {
             return;
         };
-        let mut overlay = self.overlay_for(if self.result_b.is_some() { "Can A" } else { "CanSim" });
+        let mut overlay = self.overlay_for(if self.result_b.is_some() {
+            "Can A"
+        } else {
+            "CanSim"
+        });
         if let Some(rb) = &self.result_b {
-            if let Some(fb) = rb.frames.get(self.frame_idx.min(rb.frames.len().saturating_sub(1))) {
+            if let Some(fb) = rb
+                .frames
+                .get(self.frame_idx.min(rb.frames.len().saturating_sub(1)))
+            {
                 overlay.canvas = Some(Self::compare_canvas_export(&frame, fb));
             }
         }
         let img = render_scene(&frame, self.cmap, true, &overlay);
         let saved = if let Some(rb) = &self.result_b {
-            if let Some(fb) = rb.frames.get(self.frame_idx.min(rb.frames.len().saturating_sub(1))) {
+            if let Some(fb) = rb
+                .frames
+                .get(self.frame_idx.min(rb.frames.len().saturating_sub(1)))
+            {
                 overlay = self.overlay_for("Can B");
                 overlay.wave_t = rb.trace.t.clone();
                 overlay.wave_p = rb.trace.p_mic.clone();
@@ -641,6 +658,7 @@ impl CanSimApp {
         self.slice_plain = SliceMode::OpenClip;
         self.ammo = AmmoPreset::Lr22Standard;
         self.barrel_in = 16.0;
+        self.simulate_bullet = true;
         self.custom_p_bar = 16.3;
         self.custom_t = 960.0;
         self.custom_tau_ms = 1.25;
@@ -678,6 +696,7 @@ impl CanSimApp {
         }
         self.ammo = cfg.ammo;
         self.barrel_in = cfg.barrel_in as f32;
+        self.simulate_bullet = cfg.simulate_bullet;
         self.mic_mm = (cfg.mic_distance_m * 1000.0) as f32;
         self.mic_deg = cfg.mic_angle_deg as f32;
         self.flip = cfg.orient.flip_breech;
@@ -886,10 +905,8 @@ impl CanSimApp {
                 WorkerMsg::DoneCompare(res) => {
                     match res {
                         Ok((a, b, d)) => {
-                            self.status = format!(
-                                "Compare done.  d peak SPL (B-A) {:+.2} dB",
-                                d.peak_spl_db
-                            );
+                            self.status =
+                                format!("Compare done.  d peak SPL (B-A) {:+.2} dB", d.peak_spl_db);
                             self.frame_idx = a.frames.len().saturating_sub(1);
                             self.result_a = Some(a);
                             self.result_b = Some(b);
@@ -911,7 +928,8 @@ impl CanSimApp {
 
     fn current_frame(&self) -> Option<&CutawayFrame> {
         if let Some(r) = &self.result_a {
-            r.frames.get(self.frame_idx.min(r.frames.len().saturating_sub(1)))
+            r.frames
+                .get(self.frame_idx.min(r.frames.len().saturating_sub(1)))
         } else {
             self.live_frame.as_ref()
         }
@@ -951,16 +969,11 @@ impl CanSimApp {
         // The solver frame keeps a much taller far-field, and fitting that tall
         // image into half the viewport is what shrank Compare after Run.
         let wall_r = |wall: &Option<Arc<WallOverlay>>| {
-            wall.as_ref()
-                .map(|w| w.nr as f32 * w.dr)
-                .unwrap_or(0.0)
+            wall.as_ref().map(|w| w.nr as f32 * w.dr).unwrap_or(0.0)
         };
         let base = cansim::viz::SharedCanvas::for_frames_capped(a, b, 0.00010, 1600);
-        let r_span = (wall_r(&self.wall_a)
-            .max(wall_r(&self.wall_b))
-            .max(0.018)
-            + 0.002)
-            .min(base.r_span);
+        let r_span =
+            (wall_r(&self.wall_a).max(wall_r(&self.wall_b)).max(0.018) + 0.002).min(base.r_span);
         base.with_radial_span(r_span)
     }
 
@@ -1190,10 +1203,8 @@ fn filename_chip(ui: &mut egui::Ui, path: Option<&PathBuf>, empty: &str) {
         .show(ui, |ui| {
             ui.set_min_width((width - 16.0).max(32.0));
             ui.set_max_width((width - 16.0).max(32.0));
-            ui.add(
-                egui::Label::new(RichText::new(text).size(11.0).color(color)).truncate(),
-            )
-            .on_hover_text(tip);
+            ui.add(egui::Label::new(RichText::new(text).size(11.0).color(color)).truncate())
+                .on_hover_text(tip);
         });
 }
 
@@ -1278,10 +1289,7 @@ impl eframe::App for CanSimApp {
         ctx.input(|i| {
             if let Some(f) = i.raw.dropped_files.first() {
                 if let Some(path) = &f.path {
-                    let ext = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("");
+                    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
                     if ext.eq_ignore_ascii_case("cansim") {
                         self.open_sim_path(path);
                     } else if ext.eq_ignore_ascii_case("stl") {
@@ -1325,17 +1333,20 @@ impl eframe::App for CanSimApp {
 
         egui::TopBottomPanel::top("header")
             .exact_height(52.0)
-            .frame(
-                Frame::none().fill(BG_MEDIUM).inner_margin(Margin {
-                    left: 16.0,
-                    right: 28.0,
-                    top: 8.0,
-                    bottom: 8.0,
-                }),
-            )
+            .frame(Frame::none().fill(BG_MEDIUM).inner_margin(Margin {
+                left: 16.0,
+                right: 28.0,
+                top: 8.0,
+                bottom: 8.0,
+            }))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("CanSim").size(20.0).color(TEXT_PRIMARY).strong());
+                    ui.label(
+                        RichText::new("CanSim")
+                            .size(20.0)
+                            .color(TEXT_PRIMARY)
+                            .strong(),
+                    );
                     ui.label(
                         RichText::new("Suppressor muzzle-blast CFD")
                             .size(12.0)
@@ -1352,7 +1363,9 @@ impl eframe::App for CanSimApp {
                         }
                         ui.add_space(8.0);
                         if ghost_button(ui, "? Help")
-                            .on_hover_text("Open the CanSim Help and Settings Guide. Esc closes it.")
+                            .on_hover_text(
+                                "Open the CanSim Help and Settings Guide. Esc closes it.",
+                            )
                             .clicked()
                         {
                             self.help_open = true;
@@ -1554,6 +1567,9 @@ impl eframe::App for CanSimApp {
                                         &barrel_txt,
                                         "Shorter barrel: higher uncorking pressure and a sharper blast. Longer barrel: lower uncorking pressure as the gas has more time to expand.",
                                     );
+                                    ui.add_space(4.0);
+                                    ui.checkbox(&mut self.simulate_bullet, "Simulate bullet")
+                                        .on_hover_text("On by default. The bullet plugs each baffle bore as it passes, so gas is driven sideways into the chamber, and the nose pushes a precursor wave ahead of it. Turn this off for a gas-only run that matches older versions.");
                                     if self.ammo == AmmoPreset::Custom {
                                         let p_txt = format!("{:.1} bar", self.custom_p_bar);
                                         setting_slider(
@@ -1770,7 +1786,11 @@ impl eframe::App for CanSimApp {
         let dash_h = if self.result_a.is_some() { 196.0 } else { 34.0 };
         egui::TopBottomPanel::bottom("dash")
             .exact_height(dash_h)
-            .frame(Frame::none().fill(BG_MEDIUM).inner_margin(Margin::same(10.0)))
+            .frame(
+                Frame::none()
+                    .fill(BG_MEDIUM)
+                    .inner_margin(Margin::same(10.0)),
+            )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
@@ -1782,7 +1802,9 @@ impl eframe::App for CanSimApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if self.result_a.is_some() {
                             if ghost_button(ui, "CSV")
-                                .on_hover_text("Save the virtual-mic overpressure waveform as a CSV.")
+                                .on_hover_text(
+                                    "Save the virtual-mic overpressure waveform as a CSV.",
+                                )
                                 .clicked()
                             {
                                 self.export_csv_dialog();
@@ -1831,7 +1853,12 @@ impl eframe::App for CanSimApp {
                             );
                             delta_badge(&mut cols[2], "Peak SPL", d.peak_spl_db, "dB");
                             delta_badge(&mut cols[2], "A-SEL", d.a_sel_db, "dB");
-                            delta_badge(&mut cols[2], "Breech impulse", d.breech_impulse_pa_s, "Pa.s");
+                            delta_badge(
+                                &mut cols[2],
+                                "Breech impulse",
+                                d.breech_impulse_pa_s,
+                                "Pa.s",
+                            );
                             delta_badge(&mut cols[2], "Exit jet", d.exit_jet_peak_mps, "m/s");
                         }
                     } else if self.result_a.is_some() {
@@ -2410,7 +2437,7 @@ fn help_guide(ui: &mut egui::Ui) {
     );
     help_body(
         ui,
-        "2. In 2. Ballistics, pick Load / Caliber and barrel length. Those set the muzzle uncorking pressure, gas temperature, and blowdown.",
+        "2. In 2. Ballistics, pick Load / Caliber and barrel length. Those set the muzzle uncorking pressure, gas temperature, and blowdown. Simulate bullet is on by default: the bullet plugs each baffle bore and pushes a precursor wave. Turn it off for a gas-only run that matches older versions.",
     );
     help_body(
         ui,
@@ -2423,6 +2450,12 @@ fn help_guide(ui: &mut egui::Ui) {
     help_body(
         ui,
         "Save Sim writes the finished single or Compare run to a .cansim file. Open Sim reloads that file with the same frames, waveforms, metrics, and crisp walls, even if the original STL was moved. Reset stops any run and clears both cans so a new STL can be loaded.",
+    );
+
+    help_heading(ui, "Moving Bullet");
+    help_body(
+        ui,
+        "Simulate bullet is on by default. A rigid bullet of the selected caliber travels down the bore at muzzle velocity, plugs each baffle hole as it passes, and pushes a small precursor pressure wave ahead of the nose. High-pressure gas starts trailing the bullet once its base clears the barrel stub. Uncheck Simulate bullet for a gas-only solve when you want to compare with older CanSim runs.",
     );
 
     help_heading(ui, "Solver Modes");
@@ -2508,17 +2541,25 @@ fn draw_panel_footer(ui: &mut egui::Ui, res: &SimResult, frame_idx: usize, cmap:
             Stroke::new(2.0_f32, TEXT_PRIMARY),
         );
         painter.line_segment(
-            [egui::pos2(bar.left(), y - 4.0), egui::pos2(bar.left(), y + 4.0)],
+            [
+                egui::pos2(bar.left(), y - 4.0),
+                egui::pos2(bar.left(), y + 4.0),
+            ],
             Stroke::new(1.5_f32, TEXT_PRIMARY),
         );
         painter.line_segment(
-            [egui::pos2(bar.right(), y - 4.0), egui::pos2(bar.right(), y + 4.0)],
+            [
+                egui::pos2(bar.right(), y - 4.0),
+                egui::pos2(bar.right(), y + 4.0),
+            ],
             Stroke::new(1.5_f32, TEXT_PRIMARY),
         );
         ui.label(
-            RichText::new(format!("20 mm    Z {z_mm:.0} mm    {scale_txt}    MIC OVERPRESSURE"))
-                .size(11.0)
-                .color(TEXT_MUTED),
+            RichText::new(format!(
+                "20 mm    Z {z_mm:.0} mm    {scale_txt}    MIC OVERPRESSURE"
+            ))
+            .size(11.0)
+            .color(TEXT_MUTED),
         );
         let (rect, _) = ui.allocate_exact_size(Vec2::new(120.0, 16.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
@@ -2631,7 +2672,8 @@ fn waveform_ui(ui: &mut egui::Ui, t: &[f64], p: &[f64], play_t: f64, color: Colo
     if t.len() < 2 {
         return;
     }
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 62.0), egui::Sense::hover());
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 62.0), egui::Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 4.0, BG_INPUT);
     painter.rect_stroke(rect, 4.0, Stroke::new(1.0_f32, BORDER));
@@ -2651,7 +2693,10 @@ fn waveform_ui(ui: &mut egui::Ui, t: &[f64], p: &[f64], play_t: f64, color: Colo
         let y = rect.top() + rect.height() * (i as f32) / 4.0;
         painter.line_segment(
             [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0x44, 0x44, 0x44, 90)),
+            Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(0x44, 0x44, 0x44, 90),
+            ),
         );
     }
     let mut pts = Vec::with_capacity(t.len());

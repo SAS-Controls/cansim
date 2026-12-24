@@ -1,7 +1,8 @@
-//! CanSim — gas-only compressible muzzle-blast CFD for suppressor STLs.
+//! CanSim — compressible muzzle-blast CFD for suppressor STLs, with an optional moving bullet.
 
 pub mod ammo;
 pub mod axi;
+pub mod bullet;
 pub mod cli;
 pub mod euler3d;
 pub mod export;

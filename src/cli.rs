@@ -1,15 +1,15 @@
 //! Headless CLI for tests, artifact generation, and batch runs.
 
 use crate::ammo::AmmoPreset;
+use crate::axi::axi_blast_conservation;
 use crate::export::{save_csv, save_mp4_with_trace, save_png, save_png_sequence};
-use crate::mp4::self_test_mp4;
 use crate::mesh::{LoadedCan, SliceMode};
+use crate::mp4::self_test_mp4;
 use crate::sim::{
     default_testdata, load_can, preview_can, run_compare, run_simulation, Quality, SimConfig,
     SimMode,
 };
 use crate::solver::Sod1D;
-use crate::axi::axi_blast_conservation;
 use crate::viz::{draw_text, render_scene, ColorMap, SceneOverlay};
 use image::{Rgb, RgbImage};
 use std::path::{Path, PathBuf};
@@ -100,7 +100,9 @@ pub fn run_cli(args: &[String]) -> i32 {
                 .position(|a| a == "--out")
                 .and_then(|i| args.get(i + 1))
                 .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("/opt/cursor/artifacts/compare_3d_fix_preview.png"));
+                .unwrap_or_else(|| {
+                    PathBuf::from("/opt/cursor/artifacts/compare_3d_fix_preview.png")
+                });
             match compare_3d_preview(&out) {
                 Ok(()) => 0,
                 Err(e) => {
@@ -129,7 +131,7 @@ fn print_help() {
          \n\
          GUI:  CanSim\n\
          CLI:  CanSim --headless --stl can.stl [--mode 2d|3d] [--quality fast|standard|high]\n\
-                      [--ammo 22lr-sv] [--barrel 16] [--mic-dist 35] [--mic-angle 90] [--t-end 3.2] [--out outdir]\n\
+                      [--ammo 22lr-sv] [--barrel 16] [--mic-dist 35] [--mic-angle 90] [--no-bullet] [--t-end 3.2] [--out outdir]\n\
                CanSim --e2e --out /opt/cursor/artifacts\n\
                CanSim --self-test\n\
                CanSim --compare-3d-preview --out /opt/cursor/artifacts/compare_3d_fix_preview.png\n\
@@ -213,6 +215,9 @@ fn headless(args: &[String]) -> Result<(), String> {
     if let Some(te) = arg_val(args, "--t-end") {
         let ms: f64 = te.parse().map_err(|_| "bad --t-end")?;
         cfg.t_end_override = Some((ms / 1000.0).clamp(0.0002, 0.006));
+    }
+    if args.iter().any(|a| a == "--no-bullet") {
+        cfg.simulate_bullet = false;
     }
     if let Some(s) = arg_val(args, "--slice") {
         cfg.slice = match s {
@@ -333,7 +338,11 @@ pub fn e2e(out: &Path) -> Result<(), String> {
         overlay.title = format!("{}  cutaway", can.name);
         overlay.wall = Some(wall);
         let img = render_scene(&frame, ColorMap::OpenFoamPro, true, &overlay);
-        let tag = if can.name.contains("V21") { "v21" } else { "v22" };
+        let tag = if can.name.contains("V21") {
+            "v21"
+        } else {
+            "v22"
+        };
         save_png(&img, &out.join(format!("{tag}_preview.png"))).map_err(|e| e.to_string())?;
     }
 
@@ -706,18 +715,26 @@ fn dummy_frame(mask: &crate::mesh::Mask2D) -> crate::viz::CutawayFrame {
         mach: vec![0.0; n],
         temp: vec![288.0; n],
         t: 0.0,
+        bullet_nose_m: None,
+        bullet_len_m: 0.0,
+        bullet_radius_m: 0.0,
     }
 }
 
 fn scale_nearest(src: &RgbImage, width: u32) -> RgbImage {
     let width = width.max(1);
-    let height = ((src.height() as f32) * (width as f32) / (src.width().max(1) as f32)).round() as u32;
+    let height =
+        ((src.height() as f32) * (width as f32) / (src.width().max(1) as f32)).round() as u32;
     let mut out = RgbImage::new(width, height.max(1));
     for y in 0..out.height() {
         let sy = (y as u64 * src.height() as u64 / out.height() as u64) as u32;
         for x in 0..out.width() {
             let sx = (x as u64 * src.width() as u64 / out.width() as u64) as u32;
-            out.put_pixel(x, y, *src.get_pixel(sx.min(src.width() - 1), sy.min(src.height() - 1)));
+            out.put_pixel(
+                x,
+                y,
+                *src.get_pixel(sx.min(src.width() - 1), sy.min(src.height() - 1)),
+            );
         }
     }
     out

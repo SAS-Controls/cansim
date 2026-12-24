@@ -59,6 +59,8 @@ pub struct SimConfig {
     pub orient: OrientOptions,
     pub t_end_override: Option<f64>,
     pub max_steps: Option<usize>,
+    /// Rigid bullet that plugs the bore. On by default.
+    pub simulate_bullet: bool,
 }
 
 impl Default for SimConfig {
@@ -75,6 +77,7 @@ impl Default for SimConfig {
             orient: OrientOptions::default(),
             t_end_override: None,
             max_steps: None,
+            simulate_bullet: true,
         }
     }
 }
@@ -185,7 +188,12 @@ pub fn run_simulation(
     let muzzle_z = can.bbox.max[2] as f64;
     let breech_z = can.bbox.min[2] as f64;
     let (mic_z, mic_r) = mic_zr(cfg, muzzle_z);
-    let stub = 0.018f32;
+    let bullet = crate::bullet::spec_for(&drive);
+    let stub = if cfg.simulate_bullet {
+        0.018f32.max(bullet.length_m as f32 + 0.006)
+    } else {
+        0.018f32
+    };
     let exterior = ((mic_z as f32 - can.bbox.max[2]) + 0.035).max(0.070);
     let r_can = can.od * 0.5 + 0.008;
     let r_vis = match (cfg.mode, cfg.quality) {
@@ -212,7 +220,14 @@ pub fn run_simulation(
         return Err("3D solid mask inverted: domain corner is not fluid".into());
     }
     let path_m = (can.length + stub + exterior) as f64;
-    let t_end = cfg.t_end_override.unwrap_or_else(|| drive.t_end(path_m));
+    let t_end = cfg.t_end_override.unwrap_or_else(|| {
+        let base = drive.t_end(path_m);
+        if cfg.simulate_bullet {
+            (base + bullet.uncork_time()).min(0.0045)
+        } else {
+            base
+        }
+    });
     let snap_every_t = t_end / 100.0;
 
     let mut frames = Vec::new();
@@ -227,9 +242,13 @@ pub fn run_simulation(
             mask = crate::mesh::extend_mask_radius(&mask, nr_need);
             let mic_r = mic_r.min((mask.nr as f64 - 1.5) * mask.dr as f64);
             let mut solver = AxiSolver::new(&mask, drive.clone(), muzzle_z, breech_z, mic_z, mic_r);
+            if cfg.simulate_bullet {
+                solver.enable_bullet(bullet);
+            }
             solver.prime_inlet();
             {
-                let frame = CutawayFrame::from_axi(&solver.field, solver.gamma, solver.t);
+                let mut frame = CutawayFrame::from_axi(&solver.field, solver.gamma, solver.t);
+                frame.set_bullet(solver.bullet_pose());
                 on_progress(Progress {
                     t: solver.t,
                     t_end,
@@ -267,7 +286,8 @@ pub fn run_simulation(
                     );
                 }
                 if solver.t - last_snap >= snap_every_t || solver.t >= t_end {
-                    let frame = CutawayFrame::from_axi(&solver.field, solver.gamma, solver.t);
+                    let mut frame = CutawayFrame::from_axi(&solver.field, solver.gamma, solver.t);
+                    frame.set_bullet(solver.bullet_pose());
                     on_progress(Progress {
                         t: solver.t,
                         t_end,
@@ -295,9 +315,14 @@ pub fn run_simulation(
             let mic_z = mic_z.min(domain.z1 as f64 - 1.5 * dx as f64);
             let mic = [mic_r, 0.0, mic_z];
             let mut solver = Euler3D::new(&grid, drive.clone(), muzzle_z, breech_z, mic);
+            if cfg.simulate_bullet {
+                solver.enable_bullet(bullet);
+            }
             let yz_plane = cfg.slice == SliceMode::Angle90;
             {
-                let frame = CutawayFrame::from_3d_cut(&solver.field, solver.gamma, solver.t, yz_plane);
+                let mut frame =
+                    CutawayFrame::from_3d_cut(&solver.field, solver.gamma, solver.t, yz_plane);
+                frame.set_bullet(solver.bullet_pose());
                 on_progress(Progress {
                     t: solver.t,
                     t_end,
@@ -335,7 +360,9 @@ pub fn run_simulation(
                     );
                 }
                 if solver.t - last_snap >= snap_every_t || solver.t >= t_end {
-                    let frame = CutawayFrame::from_3d_cut(&solver.field, solver.gamma, solver.t, yz_plane);
+                    let mut frame =
+                        CutawayFrame::from_3d_cut(&solver.field, solver.gamma, solver.t, yz_plane);
+                    frame.set_bullet(solver.bullet_pose());
                     on_progress(Progress {
                         t: solver.t,
                         t_end,
@@ -404,7 +431,11 @@ pub fn run_compare(
     let ra = run_simulation(a, cfg, stop.clone(), |p| on_progress("A", p))?;
     let rb = run_simulation(b, cfg, stop, |p| on_progress("B", p))?;
     let delta = CompareDelta::b_minus_a(&ra.metrics, &rb.metrics);
-    Ok(CompareResult { a: ra, b: rb, delta })
+    Ok(CompareResult {
+        a: ra,
+        b: rb,
+        delta,
+    })
 }
 
 pub fn default_testdata() -> (PathBuf, PathBuf) {

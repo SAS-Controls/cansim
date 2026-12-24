@@ -16,7 +16,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"CANSIM01";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+const VERSION_LEGACY: u32 = 1;
 const MAX_DECOMPRESSED: u64 = 768 * 1024 * 1024;
 const MAX_FRAMES: usize = 512;
 const MAX_CELLS: usize = 4_000_000;
@@ -94,7 +95,8 @@ impl SavedCan {
 pub fn save_session(path: &Path, session: &SavedSession) -> Result<(), String> {
     let mut raw = Vec::new();
     write_session(&mut raw, session)?;
-    let file = fs::File::create(path).map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+    let file =
+        fs::File::create(path).map_err(|e| format!("Could not write {}: {e}", path.display()))?;
     let mut enc = GzEncoder::new(file, Compression::default());
     enc.write_all(MAGIC)
         .and_then(|_| enc.write_all(&VERSION.to_le_bytes()))
@@ -106,7 +108,8 @@ pub fn save_session(path: &Path, session: &SavedSession) -> Result<(), String> {
 }
 
 pub fn load_session(path: &Path) -> Result<SavedSession, String> {
-    let file = fs::File::open(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+    let file =
+        fs::File::open(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
     let mut dec = GzDecoder::new(file);
     let mut magic = [0u8; 8];
     if dec.read_exact(&mut magic).is_err() {
@@ -119,7 +122,7 @@ pub fn load_session(path: &Path) -> Result<SavedSession, String> {
     dec.read_exact(&mut ver)
         .map_err(|_| "This CanSim session is truncated.".to_string())?;
     let version = u32::from_le_bytes(ver);
-    if version != VERSION {
+    if version != VERSION && version != VERSION_LEGACY {
         return Err(format!(
             "This CanSim session uses format {version}, and this build reads format {VERSION}."
         ));
@@ -131,7 +134,7 @@ pub fn load_session(path: &Path) -> Result<SavedSession, String> {
     if raw.len() as u64 > MAX_DECOMPRESSED {
         return Err("This CanSim session is too large to open.".into());
     }
-    read_session(&raw)
+    read_session(&raw, version)
 }
 
 pub fn self_test_session() -> Result<(), String> {
@@ -172,6 +175,12 @@ fn assert_same(a: &SavedSession, b: &SavedSession) -> Result<(), String> {
     if a.a.result.frames[0].p != b.a.result.frames[0].p {
         return Err("session pressure frame changed".into());
     }
+    if a.config.simulate_bullet != b.config.simulate_bullet {
+        return Err("session bullet toggle changed".into());
+    }
+    if a.a.result.frames[0].bullet_x_mm() != b.a.result.frames[0].bullet_x_mm() {
+        return Err("session bullet position changed".into());
+    }
     if a.compare {
         let bb = b.b.as_ref().ok_or("compare session lost Can B")?;
         if bb.result.trace.t != a.b.as_ref().unwrap().result.trace.t {
@@ -194,7 +203,10 @@ fn synthetic_session(compare: bool) -> SavedSession {
         None
     };
     let delta = match &b {
-        Some(b) => Some(CompareDelta::b_minus_a(&a.result.metrics, &b.result.metrics)),
+        Some(b) => Some(CompareDelta::b_minus_a(
+            &a.result.metrics,
+            &b.result.metrics,
+        )),
         None => None,
     };
     SavedSession {
@@ -245,6 +257,9 @@ fn synthetic_can(name: &str, spl: f64, wall_r: f32) -> SavedCan {
         mach: vec![0.03, 0.0, 0.12, 0.06, 0.01, 0.0],
         temp: vec![300.0, 320.0, 290.0, 295.0, 340.0, 310.0],
         t: 0.0004,
+        bullet_nose_m: Some(0.042),
+        bullet_len_m: 0.012,
+        bullet_radius_m: 0.00274,
     };
     let result = SimResult {
         name: name.into(),
@@ -283,6 +298,7 @@ fn synthetic_can(name: &str, spl: f64, wall_r: f32) -> SavedCan {
 
 fn write_session(out: &mut Vec<u8>, session: &SavedSession) -> Result<(), String> {
     write_config(out, &session.config);
+    write_u8(out, session.config.simulate_bullet as u8);
     write_u8(out, session.compare as u8);
     write_can(out, &session.a)?;
     if session.compare {
@@ -300,13 +316,19 @@ fn write_session(out: &mut Vec<u8>, session: &SavedSession) -> Result<(), String
     Ok(())
 }
 
-fn read_session(raw: &[u8]) -> Result<SavedSession, String> {
+fn read_session(raw: &[u8], version: u32) -> Result<SavedSession, String> {
     let mut cur = Cursor { raw, pos: 0 };
-    let config = read_config(&mut cur)?;
+    let mut config = read_config(&mut cur)?;
+    if version >= VERSION {
+        config.simulate_bullet = cur.u8()? != 0;
+    } else {
+        // v0.2.10 and v0.2.11 sessions were gas-only.
+        config.simulate_bullet = false;
+    }
     let compare = cur.u8()? != 0;
-    let a = read_can(&mut cur)?;
+    let a = read_can(&mut cur, version)?;
     let (b, delta) = if compare {
-        let b = read_can(&mut cur)?;
+        let b = read_can(&mut cur, version)?;
         let delta = CompareDelta {
             peak_spl_db: cur.f64()?,
             a_sel_db: cur.f64()?,
@@ -409,6 +431,7 @@ fn read_config(cur: &mut Cursor<'_>) -> Result<SimConfig, String> {
         },
         t_end_override: None,
         max_steps: None,
+        simulate_bullet: false,
     })
 }
 
@@ -425,7 +448,7 @@ fn write_can(out: &mut Vec<u8>, can: &SavedCan) -> Result<(), String> {
     write_result(out, &can.result)
 }
 
-fn read_can(cur: &mut Cursor<'_>) -> Result<SavedCan, String> {
+fn read_can(cur: &mut Cursor<'_>, version: u32) -> Result<SavedCan, String> {
     let stl_name = cur.string()?;
     let mut bbox_min = [0.0f32; 3];
     let mut bbox_max = [0.0f32; 3];
@@ -444,7 +467,7 @@ fn read_can(cur: &mut Cursor<'_>) -> Result<SavedCan, String> {
         axis_index: cur.u8()? as usize,
         breech_at_input_max: cur.u8()? != 0,
         flipped_by_user: cur.u8()? != 0,
-        result: read_result(cur)?,
+        result: read_result(cur, version)?,
     })
 }
 
@@ -476,7 +499,7 @@ fn write_result(out: &mut Vec<u8>, result: &SimResult) -> Result<(), String> {
     Ok(())
 }
 
-fn read_result(cur: &mut Cursor<'_>) -> Result<SimResult, String> {
+fn read_result(cur: &mut Cursor<'_>, version: u32) -> Result<SimResult, String> {
     let name = cur.string()?;
     let steps = cur.u32()? as usize;
     let t_end = cur.f64()?;
@@ -498,7 +521,7 @@ fn read_result(cur: &mut Cursor<'_>) -> Result<SimResult, String> {
     }
     let mut frames = Vec::with_capacity(n);
     for _ in 0..n {
-        frames.push(read_frame(cur)?);
+        frames.push(read_frame(cur, version)?);
     }
     Ok(SimResult {
         name,
@@ -568,7 +591,15 @@ fn read_trace(cur: &mut Cursor<'_>) -> Result<Trace, String> {
 }
 
 fn write_mask(out: &mut Vec<u8>, mask: &Mask2D) -> Result<(), String> {
-    write_grid(out, mask.nz, mask.nr, mask.z0, mask.dz, mask.dr, &mask.solid)
+    write_grid(
+        out,
+        mask.nz,
+        mask.nr,
+        mask.z0,
+        mask.dz,
+        mask.dr,
+        &mask.solid,
+    )
 }
 
 fn read_mask(cur: &mut Cursor<'_>) -> Result<Mask2D, String> {
@@ -584,7 +615,15 @@ fn read_mask(cur: &mut Cursor<'_>) -> Result<Mask2D, String> {
 }
 
 fn write_wall(out: &mut Vec<u8>, wall: &WallOverlay) -> Result<(), String> {
-    write_grid(out, wall.nz, wall.nr, wall.z0, wall.dz, wall.dr, &wall.solid)
+    write_grid(
+        out,
+        wall.nz,
+        wall.nr,
+        wall.z0,
+        wall.dz,
+        wall.dr,
+        &wall.solid,
+    )
 }
 
 fn read_wall(cur: &mut Cursor<'_>) -> Result<WallOverlay, String> {
@@ -627,10 +666,19 @@ fn write_frame(out: &mut Vec<u8>, frame: &crate::viz::CutawayFrame) -> Result<()
             write_f32(out, *v);
         }
     }
+    match frame.bullet_x_mm() {
+        Some(x) => {
+            write_u8(out, 1);
+            write_f32(out, x);
+            write_f32(out, frame.bullet_len_m * 1000.0);
+            write_f32(out, frame.bullet_radius_m * 2000.0);
+        }
+        None => write_u8(out, 0),
+    }
     Ok(())
 }
 
-fn read_frame(cur: &mut Cursor<'_>) -> Result<crate::viz::CutawayFrame, String> {
+fn read_frame(cur: &mut Cursor<'_>, version: u32) -> Result<crate::viz::CutawayFrame, String> {
     let (nz, nr, z0, dz, dr, solid) = read_grid(cur, MAX_CELLS)?;
     let t = cur.f64()?;
     let n = nz * nr;
@@ -642,7 +690,7 @@ fn read_frame(cur: &mut Cursor<'_>) -> Result<crate::viz::CutawayFrame, String> 
         }
         fields.push(field);
     }
-    Ok(crate::viz::CutawayFrame {
+    let mut frame = crate::viz::CutawayFrame {
         nz,
         nr,
         z0,
@@ -657,7 +705,19 @@ fn read_frame(cur: &mut Cursor<'_>) -> Result<crate::viz::CutawayFrame, String> 
         mach: fields.remove(0),
         temp: fields.remove(0),
         t,
-    })
+        bullet_nose_m: None,
+        bullet_len_m: 0.0,
+        bullet_radius_m: 0.0,
+    };
+    if version >= VERSION && cur.u8()? != 0 {
+        let nose_mm = cur.f32()?;
+        let len_mm = cur.f32()?;
+        let dia_mm = cur.f32()?;
+        frame.bullet_nose_m = Some(nose_mm / 1000.0);
+        frame.bullet_len_m = len_mm / 1000.0;
+        frame.bullet_radius_m = dia_mm / 2000.0;
+    }
+    Ok(frame)
 }
 
 fn write_grid(
@@ -688,7 +748,10 @@ fn write_grid(
     Ok(())
 }
 
-fn read_grid(cur: &mut Cursor<'_>, max_cells: usize) -> Result<(usize, usize, f32, f32, f32, Vec<bool>), String> {
+fn read_grid(
+    cur: &mut Cursor<'_>,
+    max_cells: usize,
+) -> Result<(usize, usize, f32, f32, f32, Vec<bool>), String> {
     let nz = cur.u32()? as usize;
     let nr = cur.u32()? as usize;
     let z0 = cur.f32()?;
@@ -847,10 +910,132 @@ fn ammo_from(id: u8) -> Result<AmmoPreset, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn save_load_roundtrip_keeps_single_and_compare_runs() {
         self_test_session().expect("session roundtrip");
+    }
+
+    #[test]
+    fn bullet_roundtrip_preserves_toggle_and_positions() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("cansim_selftest_bullet.cansim");
+        let mut session = synthetic_session(false);
+        session.config.simulate_bullet = true;
+        session.a.result.frames[0].bullet_nose_m = Some(0.055);
+        session.a.result.frames[0].bullet_len_m = 0.015;
+        session.a.result.frames[0].bullet_radius_m = 0.0044;
+        save_session(&path, &session).expect("save bullet session");
+        let loaded = load_session(&path).expect("load bullet session");
+        assert!(loaded.config.simulate_bullet);
+        assert_eq!(loaded.a.result.frames[0].bullet_x_mm(), Some(55.0));
+        assert!((loaded.a.result.frames[0].bullet_len_m - 0.015).abs() < 1e-6);
+        assert!((loaded.a.result.frames[0].bullet_radius_m - 0.0044).abs() < 1e-6);
+
+        session.config.simulate_bullet = false;
+        session.a.result.frames[0].set_bullet(None);
+        save_session(&path, &session).expect("save gas-only session");
+        let loaded = load_session(&path).expect("load gas-only session");
+        assert!(!loaded.config.simulate_bullet);
+        assert_eq!(loaded.a.result.frames[0].bullet_x_mm(), None);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_v1_session_loads_as_gas_only() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("cansim_selftest_legacy_v1.cansim");
+        let session = synthetic_session(false);
+        save_legacy_v1(&path, &session).expect("save legacy session");
+        let loaded = load_session(&path).expect("load legacy session");
+        assert!(!loaded.config.simulate_bullet);
+        assert_eq!(loaded.a.result.frames[0].bullet_x_mm(), None);
+        assert_eq!(loaded.a.result.frames[0].p, session.a.result.frames[0].p);
+        let _ = fs::remove_file(&path);
+    }
+
+    fn save_legacy_v1(path: &Path, session: &SavedSession) -> Result<(), String> {
+        let mut raw = Vec::new();
+        write_config(&mut raw, &session.config);
+        write_u8(&mut raw, session.compare as u8);
+        write_can_legacy(&mut raw, &session.a)?;
+        let file = fs::File::create(path).map_err(|e| e.to_string())?;
+        let mut enc = GzEncoder::new(file, Compression::default());
+        enc.write_all(MAGIC)
+            .and_then(|_| enc.write_all(&VERSION_LEGACY.to_le_bytes()))
+            .and_then(|_| enc.write_all(&raw))
+            .map_err(|e| e.to_string())?;
+        enc.finish().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn write_can_legacy(out: &mut Vec<u8>, can: &SavedCan) -> Result<(), String> {
+        write_string(out, &can.stl_name)?;
+        for v in can.bbox_min.into_iter().chain(can.bbox_max) {
+            write_f32(out, v);
+        }
+        write_f32(out, can.length);
+        write_f32(out, can.od);
+        write_u8(out, can.axis_index as u8);
+        write_u8(out, can.breech_at_input_max as u8);
+        write_u8(out, can.flipped_by_user as u8);
+        write_result_legacy(out, &can.result)
+    }
+
+    fn write_result_legacy(out: &mut Vec<u8>, result: &SimResult) -> Result<(), String> {
+        write_string(out, &result.name)?;
+        write_u32(out, result.steps as u32);
+        write_f64(out, result.t_end);
+        write_f64(out, result.wall_s);
+        write_string(out, &result.notes)?;
+        write_f64(out, result.mic_z);
+        write_f64(out, result.mic_r);
+        write_metrics(out, &result.metrics);
+        write_trace(out, &result.trace)?;
+        write_mask(out, &result.preview)?;
+        match &result.wall {
+            Some(wall) => {
+                write_u8(out, 1);
+                write_wall(out, wall)?;
+            }
+            None => write_u8(out, 0),
+        }
+        write_u32(out, result.frames.len() as u32);
+        for frame in &result.frames {
+            write_frame_legacy(out, frame)?;
+        }
+        Ok(())
+    }
+
+    fn write_frame_legacy(
+        out: &mut Vec<u8>,
+        frame: &crate::viz::CutawayFrame,
+    ) -> Result<(), String> {
+        write_grid(
+            out,
+            frame.nz,
+            frame.nr,
+            frame.z0,
+            frame.dz,
+            frame.dr,
+            &frame.solid,
+        )?;
+        write_f64(out, frame.t);
+        for field in [
+            &frame.rho,
+            &frame.p,
+            &frame.u,
+            &frame.v,
+            &frame.speed,
+            &frame.mach,
+            &frame.temp,
+        ] {
+            for v in field {
+                write_f32(out, *v);
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -859,7 +1044,11 @@ mod tests {
         let path = dir.join("cansim_selftest_bad.cansim");
         fs::write(&path, b"not a cansim file").unwrap();
         let err = load_session(&path).unwrap_err();
-        assert!(err.contains("not a CanSim session") || err.contains("truncated") || err.contains("Could not"));
+        assert!(
+            err.contains("not a CanSim session")
+                || err.contains("truncated")
+                || err.contains("Could not")
+        );
         let _ = fs::remove_file(&path);
     }
 }

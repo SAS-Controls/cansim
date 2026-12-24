@@ -1,10 +1,11 @@
 //! 2D axisymmetric compressible Euler solver with cylindrical source terms.
 
 use crate::ammo::BlastDrive;
+use crate::bullet::{blend_fluid, clamp_fluid, BulletSpec};
 use crate::gas::{sound_speed, stabilize_si, Cons, Prim, P_AMB, RHO_AMB};
 use crate::mesh::Mask2D;
 use crate::solver::{
-    add_half, farfield_ghost, hllc_flux, reflect_wall, slope, Limiter, CFL,
+    add_half, farfield_ghost, hllc_flux, reflect_moving_wall, reflect_wall, slope, Limiter, CFL,
 };
 use rayon::prelude::*;
 
@@ -16,6 +17,9 @@ pub struct Field2D {
     pub dr: f64,
     pub z0: f64,
     pub solid: Vec<bool>,
+    pub static_solid: Vec<bool>,
+    pub bullet: Vec<bool>,
+    pub bullet_speed: f64,
     pub w: Vec<Prim>,
 }
 
@@ -34,12 +38,16 @@ impl Field2D {
             dr: mask.dr as f64,
             z0: mask.z0 as f64,
             solid: mask.solid.clone(),
+            static_solid: mask.solid.clone(),
+            bullet: vec![false; n],
+            bullet_speed: 0.0,
             w: vec![Prim::ambient(); n],
         }
     }
 
     pub fn sample(&self, z: f64, r: f64) -> Prim {
-        let iz = (((z - self.z0) / self.dz).floor() as isize).clamp(0, self.nz as isize - 1) as usize;
+        let iz =
+            (((z - self.z0) / self.dz).floor() as isize).clamp(0, self.nz as isize - 1) as usize;
         let ir = ((r / self.dr).floor() as isize).clamp(0, self.nr as isize - 1) as usize;
         self.w[self.idx(iz, ir)]
     }
@@ -60,6 +68,9 @@ pub struct AxiSolver {
     pub breech_z: f64,
     pub mic_z: f64,
     pub mic_r: f64,
+    pub bullet: Option<BulletSpec>,
+    pub bullet_nose_z: f64,
+    pub t_uncork: f64,
 }
 
 impl AxiSolver {
@@ -80,25 +91,132 @@ impl AxiSolver {
             breech_z,
             mic_z,
             mic_r,
+            bullet: None,
+            bullet_nose_z: breech_z,
+            t_uncork: 0.0,
+        }
+    }
+
+    /// Place the bullet with its nose at the stub-barrel muzzle and mark its cells solid.
+    pub fn enable_bullet(&mut self, spec: BulletSpec) {
+        self.bullet = Some(spec);
+        self.bullet_nose_z = self.breech_z;
+        self.t_uncork = spec.uncork_time();
+        self.field.bullet_speed = spec.speed_mps;
+        self.sync_bullet();
+    }
+
+    pub fn bullet_pose(&self) -> Option<(f32, f32, f32)> {
+        let spec = self.bullet?;
+        Some((
+            self.bullet_nose_z as f32,
+            spec.length_m as f32,
+            spec.radius_m() as f32,
+        ))
+    }
+
+    fn drive_time(&self) -> f64 {
+        if self.bullet.is_some() {
+            (self.t - self.t_uncork).max(0.0)
+        } else {
+            self.t
+        }
+    }
+
+    fn sync_bullet(&mut self) {
+        let Some(spec) = self.bullet else {
+            return;
+        };
+        let f = &mut self.field;
+        let n = f.nz * f.nr;
+        let mut next = vec![false; n];
+        let z_hi = f.z0 + f.nz as f64 * f.dz;
+        let active = self.bullet_nose_z >= f.z0 - spec.length_m
+            && self.bullet_nose_z - spec.length_m <= z_hi;
+        if active {
+            for iz in 0..f.nz {
+                let z = f.z0 + (iz as f64 + 0.5) * f.dz;
+                for ir in 0..f.nr {
+                    let r = (ir as f64 + 0.5) * f.dr;
+                    let id = iz * f.nr + ir;
+                    if !f.static_solid[id] && spec.contains(z, r, self.bullet_nose_z) {
+                        next[id] = true;
+                    }
+                }
+            }
+        }
+        // Newly uncovered tail cells take the neighbouring fluid state.
+        for iz in 0..f.nz {
+            for ir in 0..f.nr {
+                let id = iz * f.nr + ir;
+                if f.bullet[id] && !next[id] && !f.static_solid[id] {
+                    let mut samples = Vec::new();
+                    let neigh = [
+                        (iz as isize - 1, ir as isize),
+                        (iz as isize + 1, ir as isize),
+                        (iz as isize, ir as isize - 1),
+                        (iz as isize, ir as isize + 1),
+                    ];
+                    for (jz, jr) in neigh {
+                        if jz < 0 || jr < 0 || jz >= f.nz as isize || jr >= f.nr as isize {
+                            continue;
+                        }
+                        let jd = jz as usize * f.nr + jr as usize;
+                        if f.static_solid[jd] || next[jd] || f.bullet[jd] {
+                            continue;
+                        }
+                        let w = f.w[jd];
+                        samples.push((w.rho, w.p, w.u, w.v));
+                    }
+                    let (rho, p, u, v) = blend_fluid(&samples).unwrap_or((
+                        crate::gas::RHO_AMB,
+                        P_AMB,
+                        spec.speed_mps * 0.15,
+                        0.0,
+                    ));
+                    let (rho, p, u, v) = clamp_fluid(rho, p, u, v);
+                    f.w[id] = Prim {
+                        rho,
+                        u,
+                        v,
+                        w: 0.0,
+                        p,
+                    };
+                }
+            }
+        }
+        for id in 0..n {
+            f.bullet[id] = next[id];
+            f.solid[id] = f.static_solid[id] || next[id];
+            if next[id] {
+                f.w[id] = Prim {
+                    rho: crate::gas::RHO_AMB,
+                    u: spec.speed_mps,
+                    v: 0.0,
+                    w: 0.0,
+                    p: P_AMB,
+                };
+            }
         }
     }
 
     pub fn cfl_dt(&self) -> f64 {
         let f = &self.field;
         let gamma = self.gamma;
-        let max_s = f
-            .w
-            .par_iter()
-            .zip(f.solid.par_iter())
-            .map(|(w, solid)| {
-                if *solid {
-                    1e-9
-                } else {
-                    let c = sound_speed(w.rho, w.p, gamma);
-                    ((w.u.abs() + c) / f.dz).max((w.v.abs() + c) / f.dr)
-                }
-            })
-            .reduce(|| 1e-9, f64::max);
+        let max_s =
+            f.w.par_iter()
+                .zip(f.solid.par_iter())
+                .map(|(w, solid)| {
+                    if *solid {
+                        1e-9
+                    } else {
+                        let c = sound_speed(w.rho, w.p, gamma);
+                        ((w.u.abs() + c) / f.dz)
+                            .max((w.v.abs() + c) / f.dr)
+                            .max(f.bullet_speed / f.dz)
+                    }
+                })
+                .reduce(|| 1e-9, f64::max);
         CFL / max_s
     }
 
@@ -109,11 +227,24 @@ impl AxiSolver {
         let p = self.drive.pressure_at(0.0);
         let t = self.drive.temperature_at(0.0);
         let rho = p / (crate::gas::R_AIR * t);
-        let u = self.drive.jet_speed_mps;
+        let bullet_on = self.bullet.is_some();
+        let base = self
+            .bullet
+            .map(|b| self.bullet_nose_z - b.length_m)
+            .unwrap_or(self.breech_z);
+        let u = if bullet_on {
+            0.0
+        } else {
+            self.drive.jet_speed_mps
+        };
         let f = &mut self.field;
         for iz in 0..f.nz {
             let z = f.z0 + (iz as f64 + 0.5) * f.dz;
             if z > self.breech_z + 0.001 {
+                continue;
+            }
+            // With a bullet in the barrel, only the gas behind the base is pressurized.
+            if bullet_on && z > base {
                 continue;
             }
             for ir in 0..f.nr {
@@ -133,16 +264,35 @@ impl AxiSolver {
     }
 
     pub fn step(&mut self, dt: f64) -> Result<(), String> {
+        if let Some(spec) = self.bullet {
+            self.bullet_nose_z = spec.nose_after(self.bullet_nose_z, dt);
+            self.sync_bullet();
+        }
+        let t_drive = self.drive_time();
+        let inlet_open = self.bullet.is_none() || self.t >= self.t_uncork;
         let u0 = prim_to_cons(&self.field.w, self.gamma);
-        let l0 = residual(&self.field, &self.drive, self.t, self.gamma);
+        let l0 = residual(&self.field, &self.drive, t_drive, inlet_open, self.gamma);
         let mut f1 = self.field.clone();
         apply_update(&mut f1, &u0, &l0, dt, self.gamma);
-        let l1 = residual(&f1, &self.drive, self.t + dt, self.gamma);
+        let t_drive1 = if self.bullet.is_some() {
+            (self.t + dt - self.t_uncork).max(0.0)
+        } else {
+            self.t + dt
+        };
+        let inlet_open1 = self.bullet.is_none() || self.t + dt >= self.t_uncork;
+        let l1 = residual(&f1, &self.drive, t_drive1, inlet_open1, self.gamma);
         heun_update(&mut self.field, &u0, &l0, &l1, dt, self.gamma);
         regularize_axis(&mut self.field);
-        baffle_drag(&mut self.field, self.breech_z, self.muzzle_z, self.gamma, dt);
+        baffle_drag(
+            &mut self.field,
+            self.breech_z,
+            self.muzzle_z,
+            self.gamma,
+            dt,
+        );
         damp_exterior_noise(&mut self.field, self.muzzle_z, self.gamma);
         apply_sponge(&mut self.field, dt);
+        self.sync_bullet();
         self.t += dt;
         if self.field.any_bad() {
             return Err("axisymmetric solver produced a non-physical state".into());
@@ -161,7 +311,8 @@ impl AxiSolver {
     pub fn muzzle_speed(&self) -> f64 {
         let mut m: f64 = 0.0;
         let f = &self.field;
-        let iz = (((self.muzzle_z - f.z0) / f.dz).round() as isize).clamp(0, f.nz as isize - 1) as usize;
+        let iz =
+            (((self.muzzle_z - f.z0) / f.dz).round() as isize).clamp(0, f.nz as isize - 1) as usize;
         for ir in 0..f.nr.min(8) {
             let id = f.idx(iz, ir);
             if !f.solid[id] {
@@ -212,7 +363,13 @@ fn heun_update(field: &mut Field2D, u0: &[Cons], l0: &[Cons], l1: &[Cons], dt: f
     });
 }
 
-fn residual(field: &Field2D, drive: &BlastDrive, t: f64, gamma: f64) -> Vec<Cons> {
+fn residual(
+    field: &Field2D,
+    drive: &BlastDrive,
+    t: f64,
+    inlet_open: bool,
+    gamma: f64,
+) -> Vec<Cons> {
     let nz = field.nz;
     let nr = field.nr;
     let dz = field.dz;
@@ -224,16 +381,31 @@ fn residual(field: &Field2D, drive: &BlastDrive, t: f64, gamma: f64) -> Vec<Cons
     let gr = nr + 4;
     let mut g = vec![Prim::ambient(); gz * gr];
     let mut gs = vec![false; gz * gr];
+    let mut gb = vec![false; gz * gr];
     let gidx = |iz: usize, ir: usize| iz * gr + ir;
 
     for iz in 0..nz {
         for ir in 0..nr {
-            g[gidx(iz + 2, ir + 2)] = field.w[field.idx(iz, ir)];
-            gs[gidx(iz + 2, ir + 2)] = field.solid[field.idx(iz, ir)];
+            let id = field.idx(iz, ir);
+            g[gidx(iz + 2, ir + 2)] = field.w[id];
+            gs[gidx(iz + 2, ir + 2)] = field.solid[id];
+            gb[gidx(iz + 2, ir + 2)] = field.bullet[id];
         }
     }
 
-    fill_ghosts(&mut g, &gs, gz, gr, dr, drive, t, gamma);
+    fill_ghosts(
+        &mut g,
+        &gs,
+        &gb,
+        gz,
+        gr,
+        dr,
+        drive,
+        t,
+        inlet_open,
+        field.bullet_speed,
+        gamma,
+    );
 
     // MUSCL slopes on interior+ghost. Van Leer keeps shocks sharp without
     // the odd-even / checkerboard growth that a compressive limiter can
@@ -252,10 +424,11 @@ fn residual(field: &Field2D, drive: &BlastDrive, t: f64, gamma: f64) -> Vec<Cons
                 if gs[gidx(iz, ir)] {
                     continue;
                 }
-                let wm_z = wall_sample(&g, &gs, gidx, iz - 1, ir, c, 0);
-                let wp_z = wall_sample(&g, &gs, gidx, iz + 1, ir, c, 0);
-                let wm_r = wall_sample(&g, &gs, gidx, iz, ir - 1, c, 1);
-                let wp_r = wall_sample(&g, &gs, gidx, iz, ir + 1, c, 1);
+                let speed = field.bullet_speed;
+                let wm_z = wall_sample(&g, &gs, &gb, gidx, iz - 1, ir, c, 0, speed);
+                let wp_z = wall_sample(&g, &gs, &gb, gidx, iz + 1, ir, c, 0, speed);
+                let wm_r = wall_sample(&g, &gs, &gb, gidx, iz, ir - 1, c, 1, 0.0);
+                let wp_r = wall_sample(&g, &gs, &gb, gidx, iz, ir + 1, c, 1, 0.0);
                 sz_row[ir] = slope(wm_z, c, wp_z, Limiter::VanLeer);
                 sr_row[ir] = slope(wm_r, c, wp_r, Limiter::VanLeer);
             }
@@ -273,9 +446,19 @@ fn residual(field: &Field2D, drive: &BlastDrive, t: f64, gamma: f64) -> Vec<Cons
             let mut wl = add_half(g[gidx(iz_l, jr)], sz[gidx(iz_l, jr)], 1.0);
             let mut wr = add_half(g[gidx(iz_r, jr)], sz[gidx(iz_r, jr)], -1.0);
             if solid_l && !solid_r {
-                wl = reflect_wall(wr, 0);
+                let vw = if gb[gidx(iz_l, jr)] {
+                    field.bullet_speed
+                } else {
+                    0.0
+                };
+                wl = reflect_moving_wall(wr, 0, vw);
             } else if solid_r && !solid_l {
-                wr = reflect_wall(wl, 0);
+                let vw = if gb[gidx(iz_r, jr)] {
+                    field.bullet_speed
+                } else {
+                    0.0
+                };
+                wr = reflect_moving_wall(wl, 0, vw);
             } else if solid_l && solid_r {
                 row[ir] = Cons::default();
                 continue;
@@ -354,8 +537,7 @@ fn residual(field: &Field2D, drive: &BlastDrive, t: f64, gamma: f64) -> Vec<Cons
             row[ir] = Cons {
                 rho: -(fzr.rho - fzl.rho) * inv_z - (r_r * frr.rho - r_l * frl.rho) * inv_rvol,
                 rhou: -(fzr.rhou - fzl.rhou) * inv_z - (r_r * frr.rhou - r_l * frl.rhou) * inv_rvol,
-                rhov: -(fzr.rhov - fzl.rhov) * inv_z
-                    - (r_r * frr.rhov - r_l * frl.rhov) * inv_rvol
+                rhov: -(fzr.rhov - fzl.rhov) * inv_z - (r_r * frr.rhov - r_l * frl.rhov) * inv_rvol
                     + hoop,
                 rhow: 0.0,
                 e: -(fzr.e - fzl.e) * inv_z - (r_r * frr.e - r_l * frl.e) * inv_rvol,
@@ -368,14 +550,17 @@ fn residual(field: &Field2D, drive: &BlastDrive, t: f64, gamma: f64) -> Vec<Cons
 fn wall_sample(
     g: &[Prim],
     gs: &[bool],
+    gb: &[bool],
     gidx: impl Fn(usize, usize) -> usize,
     iz: usize,
     ir: usize,
     fluid: Prim,
     dir: usize,
+    bullet_speed: f64,
 ) -> Prim {
     if gs[gidx(iz, ir)] {
-        reflect_wall(fluid, dir)
+        let vw = if gb[gidx(iz, ir)] { bullet_speed } else { 0.0 };
+        reflect_moving_wall(fluid, dir, vw)
     } else {
         g[gidx(iz, ir)]
     }
@@ -384,11 +569,14 @@ fn wall_sample(
 fn fill_ghosts(
     g: &mut [Prim],
     gs: &[bool],
+    gb: &[bool],
     gz: usize,
     gr: usize,
     dr: f64,
     drive: &BlastDrive,
     t: f64,
+    inlet_open: bool,
+    bullet_speed: f64,
     gamma: f64,
 ) {
     let gidx = |iz: usize, ir: usize| iz * gr + ir;
@@ -402,7 +590,11 @@ fn fill_ghosts(
     };
     let inlet = Prim {
         rho: rho_in,
-        u: drive.jet_speed_mps * decay,
+        u: if inlet_open {
+            drive.jet_speed_mps * decay
+        } else {
+            0.0
+        },
         v: 0.0,
         w: 0.0,
         p: p_in,
@@ -432,7 +624,8 @@ fn fill_ghosts(
     let bore = drive.bore_radius();
     for ir in 0..gr {
         if gs[gidx(2, ir)] {
-            g[gidx(1, ir)] = reflect_wall(g[gidx(2, ir)], 0);
+            let vw = if gb[gidx(2, ir)] { bullet_speed } else { 0.0 };
+            g[gidx(1, ir)] = reflect_moving_wall(g[gidx(2, ir)], 0, vw);
             g[gidx(0, ir)] = g[gidx(1, ir)];
             continue;
         }
@@ -456,7 +649,12 @@ fn fill_ghosts(
     for ir in 0..gr {
         let inner = g[gidx(gz - 3, ir)];
         let ghost = if gs[gidx(gz - 3, ir)] {
-            reflect_wall(inner, 0)
+            let vw = if gb[gidx(gz - 3, ir)] {
+                bullet_speed
+            } else {
+                0.0
+            };
+            reflect_moving_wall(inner, 0, vw)
         } else {
             farfield_ghost(inner, inner.u, 0, gamma)
         };
@@ -692,5 +890,129 @@ mod tests {
         let (m0, m1) = axi_blast_conservation().expect("solver");
         let rel = ((m1 - m0) / m0).abs();
         assert!(rel < 0.04, "mass drift {rel} (m0={m0}, m1={m1})");
+    }
+
+    fn tube_baffle_mask() -> Mask2D {
+        let nz = 36;
+        let nr = 10;
+        let mut solid = vec![false; nz * nr];
+        for iz in 0..nz {
+            solid[iz * nr + (nr - 1)] = true;
+        }
+        // Baffle leaves only the bore open.
+        for ir in 4..nr {
+            solid[16 * nr + ir] = true;
+        }
+        Mask2D {
+            nz,
+            nr,
+            dz: 0.0005,
+            dr: 0.0005,
+            z0: 0.0,
+            solid,
+        }
+    }
+
+    fn bore_speed(field: &Field2D, iz: usize) -> f64 {
+        let mut s: f64 = 0.0;
+        let mut n = 0.0;
+        for ir in 0..4 {
+            let id = field.idx(iz, ir);
+            if !field.solid[id] {
+                s += field.w[id].u.abs();
+                n += 1.0;
+            }
+        }
+        if n > 0.0 {
+            s / n
+        } else {
+            0.0
+        }
+    }
+
+    fn chamber_radial(field: &Field2D, iz: usize) -> f64 {
+        let mut s: f64 = 0.0;
+        for ir in 4..8 {
+            let id = field.idx(iz, ir);
+            if !field.solid[id] {
+                s = s.max(field.w[id].v.abs());
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn bullet_plugs_the_bore_and_turns_flow_sideways() {
+        let mask = tube_baffle_mask();
+        let drive = BlastDrive::from_preset(crate::ammo::AmmoPreset::Lr22Standard, 16.0);
+        let spec = crate::bullet::BulletSpec {
+            diameter_m: 0.0036,
+            length_m: 0.006,
+            speed_mps: 0.0,
+        };
+
+        let mut open = AxiSolver::new(&mask, drive.clone(), 0.016, 0.002, 0.014, 0.003);
+        let mut plugged = AxiSolver::new(&mask, drive, 0.016, 0.002, 0.014, 0.003);
+        for solver in [&mut open, &mut plugged] {
+            for w in &mut solver.field.w {
+                w.u = 90.0;
+            }
+        }
+        plugged.enable_bullet(spec);
+        // Hold the bullet in the baffle bore.
+        plugged.bullet_nose_z = 0.0105;
+        plugged.sync_bullet();
+
+        for _ in 0..18 {
+            let dt = open.cfl_dt().min(plugged.cfl_dt());
+            open.step(dt).expect("open tube");
+            plugged.step(dt).expect("plugged tube");
+            // Keep the test bullet parked in the bore.
+            plugged.bullet_nose_z = 0.0105;
+            plugged.sync_bullet();
+        }
+
+        let open_u = bore_speed(&open.field, 20);
+        let plug_u = bore_speed(&plugged.field, 20);
+        let plug_v = chamber_radial(&plugged.field, 18);
+        assert!(
+            plug_u < open_u * 0.72,
+            "bullet should cut axial bore flow, open {open_u:.2} plugged {plug_u:.2}"
+        );
+        assert!(
+            plug_v > 1.0,
+            "blocked bore should push gas sideways into the chamber, radial {plug_v:.2}"
+        );
+        assert!(!plugged.field.any_bad());
+    }
+
+    #[test]
+    fn uncovered_tail_cells_stay_finite() {
+        let mask = tube_baffle_mask();
+        let drive = BlastDrive::from_preset(crate::ammo::AmmoPreset::Lr22Standard, 16.0);
+        let mut solver = AxiSolver::new(&mask, drive, 0.016, 0.004, 0.014, 0.003);
+        solver.enable_bullet(crate::bullet::BulletSpec {
+            diameter_m: 0.0036,
+            length_m: 0.005,
+            speed_mps: 280.0,
+        });
+        solver.prime_inlet();
+        for _ in 0..24 {
+            let dt = solver.cfl_dt().min(2.0e-7);
+            solver.step(dt).expect("bullet step");
+        }
+        for (w, solid) in solver.field.w.iter().zip(solver.field.solid.iter()) {
+            if *solid {
+                continue;
+            }
+            assert!(w.rho.is_finite() && w.p.is_finite() && w.u.is_finite() && w.v.is_finite());
+            assert!(w.rho > 0.0 && w.p > 0.0);
+        }
+        let nose0 = 0.004;
+        let advanced = solver.bullet_nose_z;
+        assert!(
+            advanced > nose0 + 0.0004,
+            "bullet should have moved, nose {advanced}"
+        );
     }
 }

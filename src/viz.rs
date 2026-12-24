@@ -74,6 +74,29 @@ pub struct CutawayFrame {
     pub mach: Vec<f32>,
     pub temp: Vec<f32>,
     pub t: f64,
+    /// Nose position in metres. `None` means this frame has no bullet.
+    pub bullet_nose_m: Option<f32>,
+    pub bullet_len_m: f32,
+    pub bullet_radius_m: f32,
+}
+
+impl CutawayFrame {
+    pub fn set_bullet(&mut self, pose: Option<(f32, f32, f32)>) {
+        if let Some((nose, len, radius)) = pose {
+            self.bullet_nose_m = Some(nose);
+            self.bullet_len_m = len;
+            self.bullet_radius_m = radius;
+        } else {
+            self.bullet_nose_m = None;
+            self.bullet_len_m = 0.0;
+            self.bullet_radius_m = 0.0;
+        }
+    }
+
+    /// Nose position in millimetres, for saved sessions.
+    pub fn bullet_x_mm(&self) -> Option<f32> {
+        self.bullet_nose_m.map(|z| z * 1000.0)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -121,7 +144,9 @@ impl SharedCanvas {
         let z0 = a.z0.min(b.z0);
         let z1 = (a.z0 + a.nz as f32 * a.dz).max(b.z0 + b.nz as f32 * b.dz);
         let z_span = (z1 - z0).max(pitch);
-        let r_span = (a.view_nr() as f32 * a.dr).max(b.view_nr() as f32 * b.dr).max(pitch);
+        let r_span = (a.view_nr() as f32 * a.dr)
+            .max(b.view_nr() as f32 * b.dr)
+            .max(pitch);
         let field_w = ((z_span / pitch).round() as u32).clamp(480, max_w.clamp(480, 2400));
         let pitch = z_span / field_w as f32;
         let field_h = ((2.0 * r_span / pitch).round() as u32).max(8);
@@ -198,6 +223,9 @@ impl CutawayFrame {
             mach,
             temp,
             t,
+            bullet_nose_m: None,
+            bullet_len_m: 0.0,
+            bullet_radius_m: 0.0,
         }
     }
 
@@ -224,12 +252,14 @@ impl CutawayFrame {
             (field.nx, field.origin[0])
         };
         // Floor matches the solver cell that contains the bore axis.
-        let center = (((0.0 - origin_across) / dx).floor() as isize)
-            .clamp(0, n_across as isize - 1) as usize;
+        let center = (((0.0 - origin_across) / dx).floor() as isize).clamp(0, n_across as isize - 1)
+            as usize;
         let plane = if yz_plane {
-            (((0.0 - field.origin[0]) / dx).floor() as isize).clamp(0, field.nx as isize - 1) as usize
+            (((0.0 - field.origin[0]) / dx).floor() as isize).clamp(0, field.nx as isize - 1)
+                as usize
         } else {
-            (((0.0 - field.origin[1]) / dx).floor() as isize).clamp(0, field.ny as isize - 1) as usize
+            (((0.0 - field.origin[1]) / dx).floor() as isize).clamp(0, field.ny as isize - 1)
+                as usize
         };
         let nr = (n_across - center).max(1);
         let nz = field.nz;
@@ -277,6 +307,9 @@ impl CutawayFrame {
             mach,
             temp,
             t,
+            bullet_nose_m: None,
+            bullet_len_m: 0.0,
+            bullet_radius_m: 0.0,
         }
     }
 
@@ -408,7 +441,11 @@ pub fn render_scene(
     // Scale overlay text with the canvas so titles stay readable after the
     // viewport fits a large high-resolution frame into the window.
     let text_scale = overlay_text_scale(w);
-    let pad_t = if overlay.hud { 22 + 12 * text_scale } else { 12 };
+    let pad_t = if overlay.hud {
+        22 + 12 * text_scale
+    } else {
+        12
+    };
     let pad_b = if overlay.hud {
         48 + 16 * text_scale + wave_h
     } else {
@@ -443,26 +480,25 @@ pub fn render_scene(
         );
     } else {
         paint_smooth_field(
-            &mut img,
-            frame,
-            None,
-            cmap,
-            mirror,
-            nr,
-            pad_l,
-            pad_t,
-            field_w,
-            field_h,
-            pitch,
-            z_origin,
-            None,
-            v_ref,
-            gmax,
-            lo,
-            hi,
+            &mut img, frame, None, cmap, mirror, nr, pad_l, pad_t, field_w, field_h, pitch,
+            z_origin, None, v_ref, gmax, lo, hi,
         );
         let _ = scale;
     }
+
+    paint_bullet(
+        &mut img,
+        frame,
+        mirror,
+        pad_l,
+        pad_t,
+        field_w,
+        field_h,
+        pitch,
+        z_origin,
+        overlay.canvas.map(|c| c.r_span),
+        nr,
+    );
 
     // Mic crosshair if it falls inside the cropped view.
     if overlay.mic_z.is_finite() && overlay.mic_r.is_finite() {
@@ -482,7 +518,8 @@ pub fn render_scene(
             let y_up = pad_t + (((r_span - overlay.mic_r) / pitch).round() as i32).max(0) as u32;
             crosshair(&mut img, x, y_up, Rgb([0xE8, 0x72, 0x2A]));
             if mirror {
-                let y_dn = pad_t + (((r_span + overlay.mic_r) / pitch).round() as i32).max(0) as u32;
+                let y_dn =
+                    pad_t + (((r_span + overlay.mic_r) / pitch).round() as i32).max(0) as u32;
                 crosshair(&mut img, x, y_dn, Rgb([0xE8, 0x72, 0x2A]));
             }
         }
@@ -599,7 +636,13 @@ pub fn render_scene(
         let t1 = *overlay.wave_t.last().unwrap();
         let xn = ((frame.t - t0) / (t1 - t0).max(1e-12)).clamp(0.0, 1.0);
         let x = pad_l + 2 + (xn * (field_w.saturating_sub(5)) as f64) as u32;
-        vline(&mut img, x, y0 + 1, y0 + wave_h - 10, Rgb([0xE8, 0x72, 0x2A]));
+        vline(
+            &mut img,
+            x,
+            y0 + 1,
+            y0 + wave_h - 10,
+            Rgb([0xE8, 0x72, 0x2A]),
+        );
         draw_text(
             &mut img,
             pad_l + 6,
@@ -677,6 +720,77 @@ fn mix(a: f32, b: f32, t: f32) -> f32 {
     (a * (1.0 - t) + b * t).clamp(0.0, 255.0)
 }
 
+fn paint_bullet(
+    img: &mut RgbImage,
+    frame: &CutawayFrame,
+    mirror: bool,
+    pad_l: u32,
+    pad_t: u32,
+    field_w: u32,
+    field_h: u32,
+    pitch: f32,
+    z_origin: f32,
+    r_span_override: Option<f32>,
+    nr: usize,
+) {
+    let Some(nose) = frame.bullet_nose_m else {
+        return;
+    };
+    if frame.bullet_len_m <= 0.0 || frame.bullet_radius_m <= 0.0 {
+        return;
+    }
+    let spec = crate::bullet::BulletSpec {
+        diameter_m: (frame.bullet_radius_m * 2.0) as f64,
+        length_m: frame.bullet_len_m as f64,
+        speed_mps: 0.0,
+    };
+    let r_span = r_span_override.unwrap_or(nr as f32 * frame.dr);
+    let rows = if mirror { 2.0 * r_span } else { r_span };
+    for py in 0..field_h {
+        let y_m = (py as f32 + 0.5) * pitch;
+        if y_m > rows {
+            continue;
+        }
+        let r = if mirror {
+            if y_m <= r_span {
+                r_span - y_m
+            } else {
+                y_m - r_span
+            }
+        } else {
+            r_span - y_m
+        };
+        for px in 0..field_w {
+            let z = z_origin + (px as f32 + 0.5) * pitch;
+            if !spec.contains(z as f64, r as f64, nose as f64) {
+                continue;
+            }
+            let x = pad_l + px;
+            let y = pad_t + py;
+            if x >= img.width() || y >= img.height() {
+                continue;
+            }
+            // Copper body with a lighter highlight along the upper shoulder.
+            let highlight = (r / frame.bullet_radius_m.max(1e-6)).clamp(0.0, 1.0);
+            let shade = 0.72 + 0.28 * (1.0 - highlight);
+            let edge = if spec.radius_at((nose - z) as f64) - (r as f64) < pitch as f64 * 1.2 {
+                0.78
+            } else {
+                1.0
+            };
+            img.put_pixel(
+                x,
+                y,
+                Rgb([
+                    (214.0 * shade * edge) as u8,
+                    (132.0 * shade * edge) as u8,
+                    (62.0 * shade * edge) as u8,
+                ]),
+            );
+        }
+    }
+}
+
 fn paint_smooth_field(
     img: &mut RgbImage,
     frame: &CutawayFrame,
@@ -719,9 +833,7 @@ fn paint_smooth_field(
             };
             for (px, slot) in row.iter_mut().enumerate() {
                 let z = z_origin + (px as f32 + 0.5) * pitch;
-                *slot = display_pixel(
-                    wall, frame, &sch, z, r, pitch, nr, cmap, v_ref, lo, hi,
-                );
+                *slot = display_pixel(wall, frame, &sch, z, r, pitch, nr, cmap, v_ref, lo, hi);
             }
         });
     let img_w = img.width() as usize;
@@ -827,7 +939,8 @@ fn display_pixel(
 }
 
 fn coarse_solid_at(frame: &CutawayFrame, z: f32, r: f32, nr: usize) -> bool {
-    let iz = (((z - frame.z0) / frame.dz).floor() as isize).clamp(0, frame.nz as isize - 1) as usize;
+    let iz =
+        (((z - frame.z0) / frame.dz).floor() as isize).clamp(0, frame.nz as isize - 1) as usize;
     let ir = ((r / frame.dr).floor() as isize).clamp(0, nr as isize - 1) as usize;
     if z < frame.z0 || z > frame.z0 + frame.nz as f32 * frame.dz {
         return false;
@@ -894,7 +1007,9 @@ fn color_from_sample(
             let t = ((s - (-0.3)) / 1.6).clamp(0.0, 1.0);
             coolwarm(t)
         }
-        ColorMap::ThreePanel => color_from_sample(sample, sch, ColorMap::OpenFoamPro, v_ref, lo, hi),
+        ColorMap::ThreePanel => {
+            color_from_sample(sample, sch, ColorMap::OpenFoamPro, v_ref, lo, hi)
+        }
     }
 }
 
@@ -1009,7 +1124,8 @@ fn wall_edge_at(wall: &crate::walls::WallOverlay, z: f32, r: f32, pitch: f32) ->
 }
 
 fn fluid_sample(frame: &CutawayFrame, z: f32, r: f32, nr: usize) -> Option<(usize, usize)> {
-    let iz = (((z - frame.z0) / frame.dz).floor() as isize).clamp(0, frame.nz as isize - 1) as usize;
+    let iz =
+        (((z - frame.z0) / frame.dz).floor() as isize).clamp(0, frame.nz as isize - 1) as usize;
     let ir = ((r / frame.dr).floor() as isize).clamp(0, nr as isize - 1) as usize;
     if !frame.solid[frame.idx(iz, ir)] {
         return Some((iz, ir));
@@ -1068,6 +1184,9 @@ pub fn frame_from_wall(wall: &crate::walls::WallOverlay) -> CutawayFrame {
         mach: vec![0.0; n],
         temp: vec![288.0; n],
         t: 0.0,
+        bullet_nose_m: None,
+        bullet_len_m: 0.0,
+        bullet_radius_m: 0.0,
     }
 }
 
@@ -1075,10 +1194,7 @@ pub fn frame_from_wall(wall: &crate::walls::WallOverlay) -> CutawayFrame {
 ///
 /// Compare uses this for a queued slot so its cutaway has the same axial and
 /// radial extent as the slot that is already running.
-pub fn frame_from_wall_like(
-    wall: &crate::walls::WallOverlay,
-    like: &CutawayFrame,
-) -> CutawayFrame {
+pub fn frame_from_wall_like(wall: &crate::walls::WallOverlay, like: &CutawayFrame) -> CutawayFrame {
     let n = like.nz * like.nr;
     let mut solid = vec![false; n];
     for iz in 0..like.nz {
@@ -1103,6 +1219,9 @@ pub fn frame_from_wall_like(
         mach: vec![0.0; n],
         temp: vec![288.0; n],
         t: 0.0,
+        bullet_nose_m: None,
+        bullet_len_m: 0.0,
+        bullet_radius_m: 0.0,
     }
 }
 
@@ -1123,18 +1242,25 @@ pub fn frame_from_mask(mask: &crate::mesh::Mask2D) -> CutawayFrame {
         mach: vec![0.0; n],
         temp: vec![288.0; n],
         t: 0.0,
+        bullet_nose_m: None,
+        bullet_len_m: 0.0,
+        bullet_radius_m: 0.0,
     }
 }
 
 pub fn render_wall_preview(wall: &crate::walls::WallOverlay) -> RgbImage {
     let pitch = wall.dz;
-    let w = ((wall.nz as f32) ).ceil() as u32;
+    let w = (wall.nz as f32).ceil() as u32;
     let h = (wall.nr as u32) * 2;
     let mut img = RgbImage::from_pixel(w.max(1), h.max(1), Rgb([0x14, 0x14, 0x14]));
     let r_span = wall.nr as f32 * wall.dr;
     for py in 0..h {
         let y_m = (py as f32 + 0.5) * pitch;
-        let r = if y_m <= r_span { r_span - y_m } else { y_m - r_span };
+        let r = if y_m <= r_span {
+            r_span - y_m
+        } else {
+            y_m - r_span
+        };
         for px in 0..w {
             let z = wall.z0 + (px as f32 + 0.5) * wall.dz;
             let color = if wall.sample(z, r) {
@@ -1225,8 +1351,22 @@ fn render_three_panel(frame: &CutawayFrame, mirror: bool, overlay: &SceneOverlay
         let text_scale = overlay_text_scale(width);
         let y0 = y;
         let field_w = width.saturating_sub(36);
-        fill_rect(&mut img, 18, y0, field_w, wave_h - 12, Rgb([0x14, 0x14, 0x14]));
-        stroke_rect(&mut img, 18, y0, field_w, wave_h - 12, Rgb([0x44, 0x44, 0x44]));
+        fill_rect(
+            &mut img,
+            18,
+            y0,
+            field_w,
+            wave_h - 12,
+            Rgb([0x14, 0x14, 0x14]),
+        );
+        stroke_rect(
+            &mut img,
+            18,
+            y0,
+            field_w,
+            wave_h - 12,
+            Rgb([0x44, 0x44, 0x44]),
+        );
         let wave_op: Vec<f64> = overlay.wave_p.iter().map(|p| *p - P_AMB).collect();
         draw_waveform(
             &mut img,
@@ -1242,7 +1382,13 @@ fn render_three_panel(frame: &CutawayFrame, mirror: bool, overlay: &SceneOverlay
         let t1 = *overlay.wave_t.last().unwrap();
         let xn = ((frame.t - t0) / (t1 - t0).max(1e-12)).clamp(0.0, 1.0);
         let x = 20 + (xn * (field_w.saturating_sub(5)) as f64) as u32;
-        vline(&mut img, x, y0 + 1, y0 + wave_h - 14, Rgb([0xE8, 0x72, 0x2A]));
+        vline(
+            &mut img,
+            x,
+            y0 + 1,
+            y0 + wave_h - 14,
+            Rgb([0xE8, 0x72, 0x2A]),
+        );
         draw_text(
             &mut img,
             24,
@@ -1311,7 +1457,14 @@ fn draw_colorbar(
     }
     let hi_s = format_tick(hi, cmap, caption);
     let lo_s = format_tick(lo, cmap, caption);
-    draw_text(img, x + w + 4, y, &hi_s, Rgb([0xEA, 0xEA, 0xEA]), text_scale);
+    draw_text(
+        img,
+        x + w + 4,
+        y,
+        &hi_s,
+        Rgb([0xEA, 0xEA, 0xEA]),
+        text_scale,
+    );
     draw_text(
         img,
         x + w + 4,
@@ -1654,6 +1807,9 @@ mod tests {
             mach: vec![0.1; n],
             temp: vec![300.0; n],
             t: 0.00042,
+            bullet_nose_m: None,
+            bullet_len_m: 0.0,
+            bullet_radius_m: 0.0,
         };
         let mut overlay = SceneOverlay::default();
         overlay.title = "V22".into();
@@ -1662,7 +1818,62 @@ mod tests {
         let single = render_scene(&frame, ColorMap::OpenFoamPro, true, &overlay);
         let triple = render_scene(&frame, ColorMap::ThreePanel, true, &overlay);
         assert!(triple.height() > single.height() * 2);
-        assert_eq!(ColorMap::ThreePanel.label(), "3-Panel (Press / Vel / Schlieren)");
+        assert_eq!(
+            ColorMap::ThreePanel.label(),
+            "3-Panel (Press / Vel / Schlieren)"
+        );
+    }
+
+    #[test]
+    fn bullet_silhouette_paints_copper_on_the_cutaway() {
+        let nz = 40;
+        let nr = 10;
+        let n = nz * nr;
+        let mut frame = CutawayFrame {
+            nz,
+            nr,
+            z0: 0.0,
+            dz: 0.001,
+            dr: 0.001,
+            solid: vec![false; n],
+            rho: vec![1.2; n],
+            p: vec![120_000.0; n],
+            u: vec![40.0; n],
+            v: vec![0.0; n],
+            speed: vec![40.0; n],
+            mach: vec![0.1; n],
+            temp: vec![300.0; n],
+            t: 0.0002,
+            bullet_nose_m: None,
+            bullet_len_m: 0.0,
+            bullet_radius_m: 0.0,
+        };
+        frame.set_bullet(Some((0.028, 0.012, 0.0028)));
+        let overlay = SceneOverlay::default();
+        let img = render_scene(&frame, ColorMap::Velocity, true, &overlay);
+        let copper = img
+            .pixels()
+            .filter(|p| {
+                p[0] > 140 && p[1] > 70 && p[1] < 170 && p[2] < 110 && p[0] > p[1] && p[1] > p[2]
+            })
+            .count();
+        assert!(
+            copper > 40,
+            "expected a copper bullet silhouette, found {copper} pixels"
+        );
+        let mut plain = frame.clone();
+        plain.set_bullet(None);
+        let bare = render_scene(&plain, ColorMap::Velocity, true, &overlay);
+        let bare_copper = bare
+            .pixels()
+            .filter(|p| {
+                p[0] > 140 && p[1] > 70 && p[1] < 170 && p[2] < 110 && p[0] > p[1] && p[1] > p[2]
+            })
+            .count();
+        assert!(
+            copper > bare_copper + 40,
+            "bullet paint should add copper pixels"
+        );
     }
 
     fn ramp_frame() -> CutawayFrame {
@@ -1694,6 +1905,9 @@ mod tests {
             mach: vec![0.1; n],
             temp: vec![300.0; n],
             t: 0.0,
+            bullet_nose_m: None,
+            bullet_len_m: 0.0,
+            bullet_radius_m: 0.0,
         }
     }
 
@@ -1711,8 +1925,14 @@ mod tests {
             sample.speed
         );
         // Next to the solid cell at iz=3, ir=2, the fluid sample must stay on fluid values.
-        let near_wall = sample_fluid_masked(&frame, &sch, frame.z0 + 3.5 * frame.dz, 2.5 * frame.dr, frame.nr)
-            .expect("fluid beside wall");
+        let near_wall = sample_fluid_masked(
+            &frame,
+            &sch,
+            frame.z0 + 3.5 * frame.dz,
+            2.5 * frame.dr,
+            frame.nr,
+        )
+        .expect("fluid beside wall");
         assert!(
             near_wall.speed > 40.0,
             "solid cell must not drag the fluid sample to the wall value, got {}",
@@ -1737,6 +1957,9 @@ mod tests {
             mach: vec![0.1; n],
             temp: vec![300.0; n],
             t: 0.0,
+            bullet_nose_m: None,
+            bullet_len_m: 0.0,
+            bullet_radius_m: 0.0,
         }
     }
 
@@ -1813,7 +2036,10 @@ mod tests {
                 }
             }
         }
-        assert!(footer_ink, "scale bar or waveform must remain above the bottom edge");
+        assert!(
+            footer_ink,
+            "scale bar or waveform must remain above the bottom edge"
+        );
         let mut big = frame.clone();
         big.nz = 160;
         big.nr = 48;
@@ -1833,7 +2059,11 @@ mod tests {
         let t0 = std::time::Instant::now();
         let rendered = render_scene(&big, ColorMap::OpenFoamPro, true, &big_ov);
         let ms = t0.elapsed().as_secs_f64() * 1e3;
-        eprintln!("smooth display pass {ms:.1} ms for {}x{}", rendered.width(), rendered.height());
+        eprintln!(
+            "smooth display pass {ms:.1} ms for {}x{}",
+            rendered.width(),
+            rendered.height()
+        );
         assert!(rendered.width() >= 960);
         // Export-resolution frames may take longer than a live GUI frame.
         assert!(ms < 800.0, "export display interpolation took {ms:.1} ms");
@@ -1841,10 +2071,17 @@ mod tests {
         let t1 = std::time::Instant::now();
         let live = render_scene(&big, ColorMap::OpenFoamPro, true, &big_ov);
         let live_ms = t1.elapsed().as_secs_f64() * 1e3;
-        eprintln!("gui display pass {live_ms:.1} ms for {}x{}", live.width(), live.height());
+        eprintln!(
+            "gui display pass {live_ms:.1} ms for {}x{}",
+            live.width(),
+            live.height()
+        );
         // Loaded CI boxes can stretch this; a regression back to the old
         // multi-sample path lands well above this bound.
-        assert!(live_ms < 200.0, "GUI display interpolation took {live_ms:.1} ms");
+        assert!(
+            live_ms < 200.0,
+            "GUI display interpolation took {live_ms:.1} ms"
+        );
         let right = img.get_pixel(img.width() - 1, img.height() / 2);
         assert_eq!(
             [right[0], right[1], right[2]],
@@ -1871,7 +2108,10 @@ mod tests {
         };
         let frame = frame_from_wall(&wall);
         assert!(frame.nz >= 8 && frame.nr >= 8);
-        assert!(!frame.solid[frame.idx(0, 0)], "bore stays open in the preview frame");
+        assert!(
+            !frame.solid[frame.idx(0, 0)],
+            "bore stays open in the preview frame"
+        );
     }
 
     #[test]
@@ -1897,15 +2137,28 @@ mod tests {
                         }
                     }
                 }
-                solid
+                solid.clone()
             },
+            static_solid: solid,
+            bullet: vec![false; n],
+            bullet_speed: 0.0,
             w: vec![crate::gas::Prim::ambient(); n],
         };
         let frame = CutawayFrame::from_3d_slice(&field, 1.4, 0.0);
         let center = ((0.0 - field.origin[0]) / dx).floor() as usize;
-        assert_eq!(frame.nr, nx - center, "3D display frame must be the axis-to-wall half");
-        assert!(frame.nr < nx, "full-diameter 3D slice would mirror into a second can");
-        assert!(frame.solid[frame.idx(0, frame.nr - 1)], "outer +X wall stays in the radial half");
+        assert_eq!(
+            frame.nr,
+            nx - center,
+            "3D display frame must be the axis-to-wall half"
+        );
+        assert!(
+            frame.nr < nx,
+            "full-diameter 3D slice would mirror into a second can"
+        );
+        assert!(
+            frame.solid[frame.idx(0, frame.nr - 1)],
+            "outer +X wall stays in the radial half"
+        );
         assert!(!frame.solid[frame.idx(0, 0)], "bore axis stays open");
     }
 }

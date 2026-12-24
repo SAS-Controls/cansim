@@ -1,9 +1,12 @@
 //! Full 3D Cartesian immersed-boundary compressible Euler solver.
 
 use crate::ammo::BlastDrive;
+use crate::bullet::{blend_fluid, clamp_fluid, BulletSpec};
 use crate::gas::{sound_speed, stabilize_si, Cons, Prim, P_AMB, RHO_AMB};
 use crate::mesh::Grid3;
-use crate::solver::{add_half, farfield_ghost, hllc_flux, reflect_wall, slope, Limiter, CFL};
+use crate::solver::{
+    add_half, farfield_ghost, hllc_flux, reflect_moving_wall, reflect_wall, slope, Limiter, CFL,
+};
 use rayon::prelude::*;
 
 #[derive(Clone, Debug)]
@@ -14,6 +17,9 @@ pub struct Field3D {
     pub dx: f64,
     pub origin: [f64; 3],
     pub solid: Vec<bool>,
+    pub static_solid: Vec<bool>,
+    pub bullet: Vec<bool>,
+    pub bullet_speed: f64,
     pub w: Vec<Prim>,
 }
 
@@ -36,14 +42,20 @@ impl Field3D {
                 grid.origin[2] as f64,
             ],
             solid: grid.solid.clone(),
+            static_solid: grid.solid.clone(),
+            bullet: vec![false; n],
+            bullet_speed: 0.0,
             w: vec![Prim::ambient(); n],
         }
     }
 
     pub fn sample(&self, x: f64, y: f64, z: f64) -> Prim {
-        let i = (((x - self.origin[0]) / self.dx).floor() as isize).clamp(0, self.nx as isize - 1) as usize;
-        let j = (((y - self.origin[1]) / self.dx).floor() as isize).clamp(0, self.ny as isize - 1) as usize;
-        let k = (((z - self.origin[2]) / self.dx).floor() as isize).clamp(0, self.nz as isize - 1) as usize;
+        let i = (((x - self.origin[0]) / self.dx).floor() as isize).clamp(0, self.nx as isize - 1)
+            as usize;
+        let j = (((y - self.origin[1]) / self.dx).floor() as isize).clamp(0, self.ny as isize - 1)
+            as usize;
+        let k = (((z - self.origin[2]) / self.dx).floor() as isize).clamp(0, self.nz as isize - 1)
+            as usize;
         self.w[self.idx(i, j, k)]
     }
 
@@ -62,10 +74,19 @@ pub struct Euler3D {
     pub muzzle_z: f64,
     pub breech_z: f64,
     pub mic: [f64; 3],
+    pub bullet: Option<BulletSpec>,
+    pub bullet_nose_z: f64,
+    pub t_uncork: f64,
 }
 
 impl Euler3D {
-    pub fn new(grid: &Grid3, drive: BlastDrive, muzzle_z: f64, breech_z: f64, mic: [f64; 3]) -> Self {
+    pub fn new(
+        grid: &Grid3,
+        drive: BlastDrive,
+        muzzle_z: f64,
+        breech_z: f64,
+        mic: [f64; 3],
+    ) -> Self {
         Self {
             gamma: drive.gamma,
             field: Field3D::from_grid(grid),
@@ -74,6 +95,161 @@ impl Euler3D {
             muzzle_z,
             breech_z,
             mic,
+            bullet: None,
+            bullet_nose_z: breech_z,
+            t_uncork: 0.0,
+        }
+    }
+
+    pub fn enable_bullet(&mut self, spec: BulletSpec) {
+        self.bullet = Some(spec);
+        self.bullet_nose_z = self.breech_z;
+        self.t_uncork = spec.uncork_time();
+        self.field.bullet_speed = spec.speed_mps;
+        self.sync_bullet();
+        self.prime_barrel();
+    }
+
+    pub fn bullet_pose(&self) -> Option<(f32, f32, f32)> {
+        let spec = self.bullet?;
+        Some((
+            self.bullet_nose_z as f32,
+            spec.length_m as f32,
+            spec.radius_m() as f32,
+        ))
+    }
+
+    fn drive_time(&self) -> f64 {
+        if self.bullet.is_some() {
+            (self.t - self.t_uncork).max(0.0)
+        } else {
+            self.t
+        }
+    }
+
+    fn prime_barrel(&mut self) {
+        let Some(spec) = self.bullet else {
+            return;
+        };
+        let bore = self.drive.bore_radius();
+        let p = self.drive.pressure_at(0.0);
+        let temp = self.drive.temperature_at(0.0);
+        let rho = p / (crate::gas::R_AIR * temp);
+        let base = self.bullet_nose_z - spec.length_m;
+        let f = &mut self.field;
+        for k in 0..f.nz {
+            let z = f.origin[2] + (k as f64 + 0.5) * f.dx;
+            if z > base || z > self.breech_z + 0.001 {
+                continue;
+            }
+            for j in 0..f.ny {
+                let y = f.origin[1] + (j as f64 + 0.5) * f.dx;
+                for i in 0..f.nx {
+                    let x = f.origin[0] + (i as f64 + 0.5) * f.dx;
+                    let r = (x * x + y * y).sqrt();
+                    let id = f.idx(i, j, k);
+                    if !f.solid[id] && r <= bore + 0.75 * f.dx {
+                        f.w[id] = Prim {
+                            rho,
+                            u: 0.0,
+                            v: 0.0,
+                            w: 0.0,
+                            p,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync_bullet(&mut self) {
+        let Some(spec) = self.bullet else {
+            return;
+        };
+        let f = &mut self.field;
+        let n = f.nx * f.ny * f.nz;
+        let mut next = vec![false; n];
+        let z_hi = f.origin[2] + f.nz as f64 * f.dx;
+        let active = self.bullet_nose_z >= f.origin[2] - spec.length_m
+            && self.bullet_nose_z - spec.length_m <= z_hi;
+        if active {
+            for k in 0..f.nz {
+                let z = f.origin[2] + (k as f64 + 0.5) * f.dx;
+                for j in 0..f.ny {
+                    let y = f.origin[1] + (j as f64 + 0.5) * f.dx;
+                    for i in 0..f.nx {
+                        let x = f.origin[0] + (i as f64 + 0.5) * f.dx;
+                        let r = (x * x + y * y).sqrt();
+                        let id = f.idx(i, j, k);
+                        if !f.static_solid[id] && spec.contains(z, r, self.bullet_nose_z) {
+                            next[id] = true;
+                        }
+                    }
+                }
+            }
+        }
+        for k in 0..f.nz {
+            for j in 0..f.ny {
+                for i in 0..f.nx {
+                    let id = f.idx(i, j, k);
+                    if !(f.bullet[id] && !next[id] && !f.static_solid[id]) {
+                        continue;
+                    }
+                    let mut samples = Vec::new();
+                    let neigh = [
+                        (i as isize - 1, j as isize, k as isize),
+                        (i as isize + 1, j as isize, k as isize),
+                        (i as isize, j as isize - 1, k as isize),
+                        (i as isize, j as isize + 1, k as isize),
+                        (i as isize, j as isize, k as isize - 1),
+                        (i as isize, j as isize, k as isize + 1),
+                    ];
+                    for (ii, jj, kk) in neigh {
+                        if ii < 0
+                            || jj < 0
+                            || kk < 0
+                            || ii >= f.nx as isize
+                            || jj >= f.ny as isize
+                            || kk >= f.nz as isize
+                        {
+                            continue;
+                        }
+                        let jd = f.idx(ii as usize, jj as usize, kk as usize);
+                        if f.static_solid[jd] || next[jd] || f.bullet[jd] {
+                            continue;
+                        }
+                        let w = f.w[jd];
+                        samples.push((w.rho, w.p, w.w, w.u));
+                    }
+                    let (rho, p, wvel, uvel) = blend_fluid(&samples).unwrap_or((
+                        RHO_AMB,
+                        P_AMB,
+                        spec.speed_mps * 0.15,
+                        0.0,
+                    ));
+                    let (rho, p, wvel, uvel) = clamp_fluid(rho, p, wvel, uvel);
+                    f.w[id] = Prim {
+                        rho,
+                        u: uvel,
+                        v: 0.0,
+                        w: wvel,
+                        p,
+                    };
+                }
+            }
+        }
+        for id in 0..n {
+            f.bullet[id] = next[id];
+            f.solid[id] = f.static_solid[id] || next[id];
+            if next[id] {
+                f.w[id] = Prim {
+                    rho: RHO_AMB,
+                    u: 0.0,
+                    v: 0.0,
+                    w: spec.speed_mps,
+                    p: P_AMB,
+                };
+            }
         }
     }
 
@@ -90,19 +266,41 @@ impl Euler3D {
             max_s = max_s.max((w.v.abs() + c) / dx);
             max_s = max_s.max((w.w.abs() + c) / dx);
         }
+        if f.bullet_speed > 0.0 {
+            max_s = max_s.max(f.bullet_speed / dx);
+        }
         CFL / max_s
     }
 
     pub fn step(&mut self, dt: f64) -> Result<(), String> {
+        if let Some(spec) = self.bullet {
+            self.bullet_nose_z = spec.nose_after(self.bullet_nose_z, dt);
+            self.sync_bullet();
+        }
+        let t_drive = self.drive_time();
+        let inlet_open = self.bullet.is_none() || self.t >= self.t_uncork;
         let u0: Vec<Cons> = self.field.w.iter().map(|p| p.to_cons(self.gamma)).collect();
-        let l0 = residual3(&self.field, &self.drive, self.t, self.gamma);
+        let l0 = residual3(&self.field, &self.drive, t_drive, inlet_open, self.gamma);
         let mut f1 = self.field.clone();
         apply3(&mut f1, &u0, &l0, dt, self.gamma);
-        let l1 = residual3(&f1, &self.drive, self.t + dt, self.gamma);
+        let t_drive1 = if self.bullet.is_some() {
+            (self.t + dt - self.t_uncork).max(0.0)
+        } else {
+            self.t + dt
+        };
+        let inlet_open1 = self.bullet.is_none() || self.t + dt >= self.t_uncork;
+        let l1 = residual3(&f1, &self.drive, t_drive1, inlet_open1, self.gamma);
         heun3(&mut self.field, &u0, &l0, &l1, dt, self.gamma);
-        baffle_drag3(&mut self.field, self.breech_z, self.muzzle_z, self.gamma, dt);
+        baffle_drag3(
+            &mut self.field,
+            self.breech_z,
+            self.muzzle_z,
+            self.gamma,
+            dt,
+        );
         damp_exterior3(&mut self.field, self.muzzle_z, self.gamma);
         apply_sponge3(&mut self.field, dt);
+        self.sync_bullet();
         self.t += dt;
         if self.field.any_bad() {
             return Err("3D solver produced a non-physical state".into());
@@ -169,7 +367,13 @@ fn heun3(field: &mut Field3D, u0: &[Cons], l0: &[Cons], l1: &[Cons], dt: f64, ga
     });
 }
 
-fn residual3(field: &Field3D, drive: &BlastDrive, t: f64, gamma: f64) -> Vec<Cons> {
+fn residual3(
+    field: &Field3D,
+    drive: &BlastDrive,
+    t: f64,
+    inlet_open: bool,
+    gamma: f64,
+) -> Vec<Cons> {
     let nx = field.nx;
     let ny = field.ny;
     let nz = field.nz;
@@ -182,16 +386,32 @@ fn residual3(field: &Field3D, drive: &BlastDrive, t: f64, gamma: f64) -> Vec<Con
 
     let mut g = vec![Prim::ambient(); gx * gy * gz];
     let mut gs = vec![false; gx * gy * gz];
+    let mut gb = vec![false; gx * gy * gz];
     for k in 0..nz {
         for j in 0..ny {
             for i in 0..nx {
                 let id = field.idx(i, j, k);
                 g[gidx(i + 2, j + 2, k + 2)] = field.w[id];
                 gs[gidx(i + 2, j + 2, k + 2)] = field.solid[id];
+                gb[gidx(i + 2, j + 2, k + 2)] = field.bullet[id];
             }
         }
     }
-    fill_ghosts3(&mut g, &gs, gx, gy, gz, drive, t, dx, field.origin, gamma);
+    fill_ghosts3(
+        &mut g,
+        &gs,
+        &gb,
+        gx,
+        gy,
+        gz,
+        drive,
+        t,
+        inlet_open,
+        field.bullet_speed,
+        dx,
+        field.origin,
+        gamma,
+    );
 
     let mut sx = vec![Prim::default(); g.len()];
     let mut sy = vec![Prim::default(); g.len()];
@@ -201,9 +421,24 @@ fn residual3(field: &Field3D, drive: &BlastDrive, t: f64, gamma: f64) -> Vec<Con
         for j in 1..gy - 1 {
             for i in 1..gx - 1 {
                 let c = g[gidx(i, j, k)];
-                sx[gidx(i, j, k)] = slope(g[gidx(i - 1, j, k)], c, g[gidx(i + 1, j, k)], Limiter::VanLeer);
-                sy[gidx(i, j, k)] = slope(g[gidx(i, j - 1, k)], c, g[gidx(i, j + 1, k)], Limiter::VanLeer);
-                sz[gidx(i, j, k)] = slope(g[gidx(i, j, k - 1)], c, g[gidx(i, j, k + 1)], Limiter::VanLeer);
+                sx[gidx(i, j, k)] = slope(
+                    g[gidx(i - 1, j, k)],
+                    c,
+                    g[gidx(i + 1, j, k)],
+                    Limiter::VanLeer,
+                );
+                sy[gidx(i, j, k)] = slope(
+                    g[gidx(i, j - 1, k)],
+                    c,
+                    g[gidx(i, j + 1, k)],
+                    Limiter::VanLeer,
+                );
+                sz[gidx(i, j, k)] = slope(
+                    g[gidx(i, j, k - 1)],
+                    c,
+                    g[gidx(i, j, k + 1)],
+                    Limiter::VanLeer,
+                );
             }
         }
     }
@@ -224,18 +459,127 @@ fn residual3(field: &Field3D, drive: &BlastDrive, t: f64, gamma: f64) -> Vec<Con
             let fx_r = face_flux(&g, &gs, &sx, gidx, ii + 1, jj, kk, ii, jj, kk, 0, gamma);
             // Wait, face flux helper below uses left/right cells directly.
             let _ = (fx_l, fx_r);
-            let fl = flux_between(&g, &gs, &sx, &sy, &sz, gidx, ii, jj, kk, ii - 1, jj, kk, 0, gamma);
-            let fr = flux_between(&g, &gs, &sx, &sy, &sz, gidx, ii, jj, kk, ii + 1, jj, kk, 0, gamma);
-            let fd = flux_between(&g, &gs, &sx, &sy, &sz, gidx, ii, jj, kk, ii, jj - 1, kk, 1, gamma);
-            let fu = flux_between(&g, &gs, &sx, &sy, &sz, gidx, ii, jj, kk, ii, jj + 1, kk, 1, gamma);
-            let fb = flux_between(&g, &gs, &sx, &sy, &sz, gidx, ii, jj, kk, ii, jj, kk - 1, 2, gamma);
-            let ft = flux_between(&g, &gs, &sx, &sy, &sz, gidx, ii, jj, kk, ii, jj, kk + 1, 2, gamma);
+            let speed = field.bullet_speed;
+            let fl = flux_between(
+                &g,
+                &gs,
+                &gb,
+                &sx,
+                &sy,
+                &sz,
+                gidx,
+                ii,
+                jj,
+                kk,
+                ii - 1,
+                jj,
+                kk,
+                0,
+                speed,
+                gamma,
+            );
+            let fr = flux_between(
+                &g,
+                &gs,
+                &gb,
+                &sx,
+                &sy,
+                &sz,
+                gidx,
+                ii,
+                jj,
+                kk,
+                ii + 1,
+                jj,
+                kk,
+                0,
+                speed,
+                gamma,
+            );
+            let fd = flux_between(
+                &g,
+                &gs,
+                &gb,
+                &sx,
+                &sy,
+                &sz,
+                gidx,
+                ii,
+                jj,
+                kk,
+                ii,
+                jj - 1,
+                kk,
+                1,
+                speed,
+                gamma,
+            );
+            let fu = flux_between(
+                &g,
+                &gs,
+                &gb,
+                &sx,
+                &sy,
+                &sz,
+                gidx,
+                ii,
+                jj,
+                kk,
+                ii,
+                jj + 1,
+                kk,
+                1,
+                speed,
+                gamma,
+            );
+            let fb = flux_between(
+                &g,
+                &gs,
+                &gb,
+                &sx,
+                &sy,
+                &sz,
+                gidx,
+                ii,
+                jj,
+                kk,
+                ii,
+                jj,
+                kk - 1,
+                2,
+                speed,
+                gamma,
+            );
+            let ft = flux_between(
+                &g,
+                &gs,
+                &gb,
+                &sx,
+                &sy,
+                &sz,
+                gidx,
+                ii,
+                jj,
+                kk,
+                ii,
+                jj,
+                kk + 1,
+                2,
+                speed,
+                gamma,
+            );
             let inv = 1.0 / dx;
             row[i] = Cons {
                 rho: -(fr.rho - fl.rho) * inv - (fu.rho - fd.rho) * inv - (ft.rho - fb.rho) * inv,
-                rhou: -(fr.rhou - fl.rhou) * inv - (fu.rhou - fd.rhou) * inv - (ft.rhou - fb.rhou) * inv,
-                rhov: -(fr.rhov - fl.rhov) * inv - (fu.rhov - fd.rhov) * inv - (ft.rhov - fb.rhov) * inv,
-                rhow: -(fr.rhow - fl.rhow) * inv - (fu.rhow - fd.rhow) * inv - (ft.rhow - fb.rhow) * inv,
+                rhou: -(fr.rhou - fl.rhou) * inv
+                    - (fu.rhou - fd.rhou) * inv
+                    - (ft.rhou - fb.rhou) * inv,
+                rhov: -(fr.rhov - fl.rhov) * inv
+                    - (fu.rhov - fd.rhov) * inv
+                    - (ft.rhov - fb.rhov) * inv,
+                rhow: -(fr.rhow - fl.rhow) * inv
+                    - (fu.rhow - fd.rhow) * inv
+                    - (ft.rhow - fb.rhow) * inv,
                 e: -(fr.e - fl.e) * inv - (fu.e - fd.e) * inv - (ft.e - fb.e) * inv,
             };
         }
@@ -246,6 +590,7 @@ fn residual3(field: &Field3D, drive: &BlastDrive, t: f64, gamma: f64) -> Vec<Con
 fn flux_between(
     g: &[Prim],
     gs: &[bool],
+    gb: &[bool],
     sx: &[Prim],
     sy: &[Prim],
     sz: &[Prim],
@@ -257,6 +602,7 @@ fn flux_between(
     nj: usize,
     nk: usize,
     dir: usize,
+    bullet_speed: f64,
     gamma: f64,
 ) -> Cons {
     let id = gidx(i, j, k);
@@ -284,9 +630,19 @@ fn flux_between(
     let sl = gs[idl];
     let sr = gs[idr];
     if sl && !sr {
-        wl = reflect_wall(wr, dir);
+        let vw = if dir == 2 && gb[idl] {
+            bullet_speed
+        } else {
+            0.0
+        };
+        wl = reflect_moving_wall(wr, dir, vw);
     } else if sr && !sl {
-        wr = reflect_wall(wl, dir);
+        let vw = if dir == 2 && gb[idr] {
+            bullet_speed
+        } else {
+            0.0
+        };
+        wr = reflect_moving_wall(wl, dir, vw);
     } else if sl && sr {
         return Cons::default();
     }
@@ -314,11 +670,14 @@ fn face_flux(
 fn fill_ghosts3(
     g: &mut [Prim],
     gs: &[bool],
+    gb: &[bool],
     gx: usize,
     gy: usize,
     gz: usize,
     drive: &BlastDrive,
     t: f64,
+    inlet_open: bool,
+    bullet_speed: f64,
     dx: f64,
     origin: [f64; 3],
     gamma: f64,
@@ -330,7 +689,11 @@ fn fill_ghosts3(
         rho: p_in / (crate::gas::R_AIR * t_in),
         u: 0.0,
         v: 0.0,
-        w: drive.jet_speed_mps * (-t / drive.tau_s.max(1e-6)).exp(),
+        w: if inlet_open {
+            drive.jet_speed_mps * (-t / drive.tau_s.max(1e-6)).exp()
+        } else {
+            0.0
+        },
         p: p_in,
     };
     // Copy / reflect / outflow on all six sides, two layers.
@@ -385,7 +748,8 @@ fn fill_ghosts3(
                 let y = origin[1] + (jj as f64 + 0.5) * dx;
                 let r = (x * x + y * y).sqrt();
                 let inlet_g = if gs[gidx(i, j, 2)] {
-                    reflect_wall(g[gidx(i, j, 2)], 2)
+                    let vw = if gb[gidx(i, j, 2)] { bullet_speed } else { 0.0 };
+                    reflect_moving_wall(g[gidx(i, j, 2)], 2, vw)
                 } else if r <= drive.bore_radius() + 0.75 * dx {
                     inlet
                 } else {
@@ -394,7 +758,12 @@ fn fill_ghosts3(
                 };
                 g[gidx(i, j, 1 - layer.min(1))] = inlet_g;
                 let out = if gs[gidx(i, j, gz - 3)] {
-                    reflect_wall(g[gidx(i, j, gz - 3)], 2)
+                    let vw = if gb[gidx(i, j, gz - 3)] {
+                        bullet_speed
+                    } else {
+                        0.0
+                    };
+                    reflect_moving_wall(g[gidx(i, j, gz - 3)], 2, vw)
                 } else {
                     farfield_ghost(g[gidx(i, j, gz - 3)], g[gidx(i, j, gz - 3)].w, 2, gamma)
                 };
@@ -512,11 +881,7 @@ fn apply_sponge3(field: &mut Field3D, dt: f64) {
                     continue;
                 }
                 let x = x0 + (i as f64 + 0.5) * field.dx;
-                let edge = (x - x0)
-                    .min(x1 - x)
-                    .min(y - y0)
-                    .min(y1 - y)
-                    .min(z1 - z);
+                let edge = (x - x0).min(x1 - x).min(y - y0).min(y1 - y).min(z1 - z);
                 if edge >= thick {
                     continue;
                 }
@@ -573,9 +938,21 @@ mod tests {
                 for i in 1..nx - 1 {
                     let id = solver.field.idx(i, j, k);
                     solver.field.w[id] = if left {
-                        Prim { rho: 1.0, u: 0.0, v: 0.0, w: 0.0, p: 1.0 }
+                        Prim {
+                            rho: 1.0,
+                            u: 0.0,
+                            v: 0.0,
+                            w: 0.0,
+                            p: 1.0,
+                        }
                     } else {
-                        Prim { rho: 0.125, u: 0.0, v: 0.0, w: 0.0, p: 0.1 }
+                        Prim {
+                            rho: 0.125,
+                            u: 0.0,
+                            v: 0.0,
+                            w: 0.0,
+                            p: 0.1,
+                        }
                     };
                 }
             }
