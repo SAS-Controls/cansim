@@ -1643,9 +1643,9 @@ impl eframe::App for CanSimApp {
                                     ui.horizontal_wrapped(|ui| {
                                         for s in [SliceMode::OpenClip, SliceMode::Angle0, SliceMode::Angle90] {
                                             let tip = match s {
-                                                SliceMode::OpenClip => "Keeps clips, ports, and lattice passages open in the 2D cutaway.",
-                                                SliceMode::Angle0 => "Literal flat X-Z cut through the suppressor.",
-                                                SliceMode::Angle90 => "Literal flat Y-Z cut through the suppressor.",
+                                                SliceMode::OpenClip => "Flat cut through the true axis center. Threads, baffles, and the bore stay sharp.",
+                                                SliceMode::Angle0 => "Literal flat cut through the true axis center, X-Z.",
+                                                SliceMode::Angle90 => "Literal flat cut through the true axis center, Y-Z.",
                                                 SliceMode::AzimuthalAverage => "",
                                             };
                                             let selected = self.slice == s;
@@ -2473,7 +2473,7 @@ fn help_guide(ui: &mut egui::Ui) {
     );
     help_body(
         ui,
-        "Open clips keeps clips, ports, and lattice passages open in the 2D cutaway. Slice 0 deg and Slice 90 deg are literal flat X-Z and Y-Z cuts. Azimuthal average is a 360 degree circumferential average of the solid wall.",
+        "Open clips, Slice 0 deg, and Slice 90 deg draw one flat cut through the true axis center, so threads and baffle throats stay sharp. Azimuthal average is a 360 degree circumferential average of the solid wall.",
     );
 
     help_heading(ui, "Virtual Mic Placement");

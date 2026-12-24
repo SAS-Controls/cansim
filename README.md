@@ -20,6 +20,7 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 - **Full 3D** voxel solver for clips, ports, and lattices
 - **Simulate bullet**, on by default, with a copper bullet silhouette in the cutaway, 3-Panel, Compare, and exports. Gas-only remains available for older-run comparison
 - Cutaway modes: **Open clips**, **Slice 0°**, **Slice 90°**, and **Azimuthal average**
+- Cutaway Preview, **Open clips**, **Slice 0°**, and **Slice 90°** draw one flat cut through the true axis center, so threads, baffle throats, and the muzzle bore stay sharp on off-origin STLs
 - Smooth masked bilinear rendering with a razor-sharp STL wall overlay, so baffle cones and threads stay crisp on top of the coarse solver grid
 - **Compare A vs B** with both cans on the same ammo, barrel, mic distance, and mic angle
 - **3-Panel** view that stacks Pressure, Velocity, and Schlieren
@@ -155,6 +156,7 @@ Both files are stored threads-up (`Z = 180` breech, `Z = 0` muzzle). CanSim flip
 
 ## Changelog
 
+- **v0.2.13** — Cutaway Preview, Open clips, Slice 0°, and Slice 90° use one flat slice through the true axis center. Thread teeth, baffle throats, and the muzzle bore stay open and sharp, including on STLs that are not centered at the origin.
 - **v0.2.12** — Moving bullet physics, on by default. The bullet plugs baffle bores, pushes a precursor wave, and is drawn as a copper silhouette. Gas-only remains available with **Simulate bullet** unchecked. `.cansim` files store the bullet toggle and nose position, and older sessions still open.
 - **v0.2.11** — Left settings sidebar is numbered and easier to scan. **Run** / **Stop**, the progress bar, and elapsed / ETA stay pinned at the bottom so they do not clip at 1280×800.
 - **v0.2.10** — **Reset** clears a session back to idle. **Save Sim** / **Open Sim** store and reopen `.cansim` runs, including Compare.

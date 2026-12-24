@@ -136,7 +136,7 @@ pub fn preview_can(can: &LoadedCan, cfg: &SimConfig) -> crate::mesh::Mask2D {
 }
 
 /// Slice used for the crisp display wall. 3D fluid frames are a midplane cut,
-/// so Open clips and azimuthal average still draw the matching STL midplane.
+/// so Open clips and azimuthal average still draw the matching STL center plane.
 pub fn wall_slice_for(mode: SimMode, slice: SliceMode) -> SliceMode {
     if mode == SimMode::Full3D {
         if slice == SliceMode::Angle90 {

@@ -1,15 +1,19 @@
 //! High-resolution suppressor wall mask for display.
 //!
-//! The CFD grid stays coarse. This mask is sampled from the oriented STL so
-//! baffle cones, clips, and threads draw as CAD edges instead of voxel stairs.
+//! The CFD grid stays coarse. The visual cutaway is one flat slice through the
+//! mesh axis center, so baffle cones and threads draw as CAD edges instead of
+//! voxel stairs or an azimuthal smear.
 
 use crate::mesh::{LoadedCan, SliceMode};
 use crate::stl::Tri;
 use rayon::prelude::*;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 const PITCH: f32 = 0.00008;
 const STUB: f32 = 0.020;
+/// Bridge slice-segment endpoints closer than this so a microscopic STL seam
+/// cannot leak the exterior flood or break a closed loop. 0.05 mm.
+const LOOP_GAP: f32 = 0.00005;
 
 #[derive(Clone, Debug)]
 pub struct WallOverlay {
@@ -67,15 +71,18 @@ pub fn build_wall_overlay(can: &LoadedCan, mode: SliceMode, bore_r: f32) -> Wall
     let mut solid = vec![false; nz * nr];
 
     match mode {
-        SliceMode::Angle0 => fill_plane_slice(can, 1, z0, dz, dr, nz, nr, &mut solid),
+        // One flat cut through the true axis center. Slice 0° and Open clips
+        // use the plane y = cy, with radial coordinate x - cx.
+        SliceMode::Angle0 | SliceMode::OpenClip => {
+            fill_plane_slice(can, 1, z0, dz, dr, nz, nr, &mut solid);
+        }
         SliceMode::Angle90 => fill_plane_slice(can, 0, z0, dz, dr, nz, nr, &mut solid),
-        SliceMode::OpenClip | SliceMode::AzimuthalAverage => {
+        SliceMode::AzimuthalAverage => {
             fill_azimuth_rule(can, mode, z0, dz, dr, nz, nr, &mut solid);
+            // Azimuthal winding can leave 0.08 mm pinholes. The plane slice stays crisp.
+            close_mask(&mut solid, nz, nr, 2);
         }
     }
-    // Close pinholes and baffle-tip nicks left by the azimuth rule at 0.08 mm.
-    // Clip ports are millimetres wide, so a 2-cell close leaves them open.
-    close_mask(&mut solid, nz, nr, 2);
     paint_stub(can, bore_r, z0, dz, dr, nz, nr, &mut solid);
     // Exterior air is the polarity anchor. A dropped slice hit must never leave
     // the chamber solid and the outer wall empty.
@@ -151,6 +158,11 @@ fn paint_stub(
     }
 }
 
+fn axis_center(can: &LoadedCan) -> (f32, f32) {
+    let c = can.bbox.center();
+    (c[0], c[1])
+}
+
 fn fill_plane_slice(
     can: &LoadedCan,
     plane_axis: usize,
@@ -161,18 +173,83 @@ fn fill_plane_slice(
     nr: usize,
     solid: &mut [bool],
 ) {
-    // Tiny plane offset keeps a vertex that sits on the nominal midplane from
-    // being counted twice or dropped when 876k triangles share that edge.
-    let plane = 2.0e-6;
-    let mut barrier = vec![false; nz * nr];
+    // Slice the true bbox/axis center. STLs are often stored in the positive
+    // octant, so the plane is not the world origin.
+    let (cx, cy) = axis_center(can);
+    let plane = if plane_axis == 1 { cy } else { cx };
+    let radial_origin = if plane_axis == 1 { cx } else { cy };
+    let mut segs: Vec<([f32; 2], [f32; 2])> = Vec::new();
     for t in &can.tris {
-        if let Some((a, b)) = tri_plane_segment(t, plane_axis, plane) {
-            raster_slice_segment(&mut barrier, nz, nr, z0, dz, dr, a, b);
+        if let Some((a, b)) = tri_plane_segment(t, plane_axis, plane, radial_origin) {
+            if let Some(seg) = clip_positive_radial(a, b) {
+                segs.push(seg);
+            }
         }
     }
-    // Air is whatever the exterior flood can reach. Metal is the sealed contour,
-    // so a dropped hit cannot invert the chamber and the outer wall.
-    flood_slice_air(&barrier, nz, nr, solid);
+
+    let loops = chain_closed_loops(&segs, LOOP_GAP);
+    let mut fill = vec![false; nz * nr];
+    fill_even_odd(&loops, z0, dz, dr, nz, nr, &mut fill);
+
+    let mut barrier = vec![false; nz * nr];
+    for (a, b) in &segs {
+        raster_slice_segment(&mut barrier, nz, nr, z0, dz, dr, *a, *b);
+    }
+
+    // flooded[i] is true where the exterior flood cannot reach.
+    let mut flooded = vec![false; nz * nr];
+    flood_slice_air(&barrier, nz, nr, &mut flooded);
+    if loops.is_empty() {
+        // No closed contour: fall back to the sealed-barrier flood.
+        solid.copy_from_slice(&flooded);
+        return;
+    }
+    // Polygon fill is the metal. Cells the exterior flood reaches stay air,
+    // so a microscopic seam cannot leave the bore solid. Barrier stamps are
+    // not painted solid by themselves, so a stray segment cannot draw a
+    // hairline across the muzzle.
+    for i in 0..solid.len() {
+        let exterior_air = !flooded[i];
+        solid[i] = fill[i] && !exterior_air;
+    }
+}
+
+/// Keep the +radial half of the center plane. Folding the opposite half onto
+/// the same radius ORs staggered thread teeth across the bore.
+fn clip_positive_radial(a: [f32; 2], b: [f32; 2]) -> Option<([f32; 2], [f32; 2])> {
+    let eps = 1.0e-7;
+    let ar = a[1];
+    let br = b[1];
+    if ar < -eps && br < -eps {
+        return None;
+    }
+    if ar >= -eps && br >= -eps {
+        let mut a = a;
+        let mut b = b;
+        if a[1] < 0.0 {
+            a[1] = 0.0;
+        }
+        if b[1] < 0.0 {
+            b[1] = 0.0;
+        }
+        // A segment that lies on the axis is the bore centerline, not a wall.
+        if a[1] <= eps && b[1] <= eps {
+            return None;
+        }
+        return Some((a, b));
+    }
+    let u = ar / (ar - br);
+    let mid = [a[0] + u * (b[0] - a[0]), 0.0];
+    if ar >= 0.0 {
+        if (a[0] - mid[0]).hypot(a[1] - mid[1]) <= eps {
+            return None;
+        }
+        Some((a, mid))
+    } else if (b[0] - mid[0]).hypot(b[1] - mid[1]) <= eps {
+        None
+    } else {
+        Some((mid, b))
+    }
 }
 
 fn raster_slice_segment(
@@ -185,18 +262,10 @@ fn raster_slice_segment(
     a: [f32; 2],
     b: [f32; 2],
 ) {
-    // Radial display mirrors ±x onto r, so a segment that crosses the axis is split.
-    if a[1] * b[1] < 0.0 {
-        let u = a[1] / (a[1] - b[1]);
-        let mid = [a[0] + u * (b[0] - a[0]), 0.0];
-        raster_slice_segment(barrier, nz, nr, z0, dz, dr, a, mid);
-        raster_slice_segment(barrier, nz, nr, z0, dz, dr, mid, b);
-        return;
-    }
     let za = a[0];
     let zb = b[0];
-    let ra = a[1].abs();
-    let rb = b[1].abs();
+    let ra = a[1].max(0.0);
+    let rb = b[1].max(0.0);
     let span = ((zb - za) / dz).hypot((rb - ra) / dr);
     let steps = (span * 4.0).ceil().max(1.0) as i32;
     for s in 0..=steps {
@@ -204,6 +273,159 @@ fn raster_slice_segment(
         let z = za + u * (zb - za);
         let r = ra + u * (rb - ra);
         stamp_barrier(barrier, nz, nr, z0, dz, dr, z, r);
+    }
+}
+
+fn dist2(a: [f32; 2], b: [f32; 2]) -> f32 {
+    let dz = a[0] - b[0];
+    let dr = a[1] - b[1];
+    dz * dz + dr * dr
+}
+
+fn chain_closed_loops(segs: &[([f32; 2], [f32; 2])], gap: f32) -> Vec<Vec<[f32; 2]>> {
+    let gap2 = gap * gap;
+    let cell = gap.max(1.0e-6);
+    let mut pts: Vec<[f32; 2]> = Vec::new();
+    let mut bins: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+
+    let key = |p: [f32; 2]| -> (i32, i32) {
+        ((p[0] / cell).floor() as i32, (p[1] / cell).floor() as i32)
+    };
+    let intern =
+        |p: [f32; 2], pts: &mut Vec<[f32; 2]>, bins: &mut HashMap<(i32, i32), Vec<usize>>| {
+            let (kx, ky) = key(p);
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    if let Some(ids) = bins.get(&(kx + dx, ky + dy)) {
+                        for &id in ids {
+                            if dist2(pts[id], p) <= gap2 {
+                                return id;
+                            }
+                        }
+                    }
+                }
+            }
+            let id = pts.len();
+            pts.push(p);
+            bins.entry((kx, ky)).or_default().push(id);
+            id
+        };
+
+    for (a, b) in segs {
+        let ia = intern(*a, &mut pts, &mut bins);
+        let ib = intern(*b, &mut pts, &mut bins);
+        if ia != ib {
+            edges.push((ia, ib));
+        }
+    }
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); pts.len()];
+    for (ei, (a, b)) in edges.iter().enumerate() {
+        adj[*a].push(ei);
+        adj[*b].push(ei);
+    }
+    let mut used = vec![false; edges.len()];
+    let mut loops = Vec::new();
+    for start in 0..edges.len() {
+        if used[start] {
+            continue;
+        }
+        used[start] = true;
+        let (mut prev, mut cur) = edges[start];
+        let origin = prev;
+        let mut poly = vec![pts[prev], pts[cur]];
+        let mut closed = false;
+        for _ in 0..edges.len() {
+            if cur == origin {
+                closed = true;
+                break;
+            }
+            let mut next_edge = None;
+            for &ei in &adj[cur] {
+                if used[ei] {
+                    continue;
+                }
+                let (a, b) = edges[ei];
+                let nxt = if a == cur { b } else { a };
+                if nxt == prev && adj[cur].len() > 1 {
+                    continue;
+                }
+                next_edge = Some((ei, nxt));
+                break;
+            }
+            let Some((ei, nxt)) = next_edge else {
+                break;
+            };
+            used[ei] = true;
+            prev = cur;
+            cur = nxt;
+            poly.push(pts[cur]);
+        }
+        if cur == origin {
+            closed = true;
+        }
+        if closed && poly.len() >= 4 {
+            if poly.first() == poly.last() {
+                poly.pop();
+            }
+            loops.push(poly);
+        }
+    }
+    loops
+}
+
+fn fill_even_odd(
+    loops: &[Vec<[f32; 2]>],
+    z0: f32,
+    dz: f32,
+    dr: f32,
+    nz: usize,
+    nr: usize,
+    fill: &mut [bool],
+) {
+    let mut edges: Vec<([f32; 2], [f32; 2])> = Vec::new();
+    for lp in loops {
+        if lp.len() < 3 {
+            continue;
+        }
+        for i in 0..lp.len() {
+            edges.push((lp[i], lp[(i + 1) % lp.len()]));
+        }
+    }
+    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); nz];
+    for (ei, (a, b)) in edges.iter().enumerate() {
+        let zmin = a[0].min(b[0]);
+        let zmax = a[0].max(b[0]);
+        let i0 = (((zmin - z0) / dz).floor() as i32 - 1).clamp(0, nz as i32 - 1) as usize;
+        let i1 = (((zmax - z0) / dz).ceil() as i32 + 1).clamp(0, nz as i32 - 1) as usize;
+        for bucket in buckets.iter_mut().take(i1 + 1).skip(i0) {
+            bucket.push(ei);
+        }
+    }
+    for iz in 0..nz {
+        let z = z0 + (iz as f32 + 0.5) * dz;
+        let mut hits: Vec<f32> = Vec::new();
+        for &ei in &buckets[iz] {
+            let (a, b) = edges[ei];
+            let (za, ra) = (a[0], a[1]);
+            let (zb, rb) = (b[0], b[1]);
+            if (za <= z && zb > z) || (zb <= z && za > z) {
+                let u = (z - za) / (zb - za);
+                hits.push(ra + u * (rb - ra));
+            }
+        }
+        hits.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mut hi = 0usize;
+        let mut inside = false;
+        for ir in 0..nr {
+            let r = (ir as f32 + 0.5) * dr;
+            while hi < hits.len() && hits[hi] <= r {
+                inside = !inside;
+                hi += 1;
+            }
+            fill[iz * nr + ir] = inside;
+        }
     }
 }
 
@@ -273,7 +495,12 @@ fn flood_slice_air(barrier: &[bool], nz: usize, nr: usize, solid: &mut [bool]) {
     }
 }
 
-fn tri_plane_segment(t: &Tri, plane_axis: usize, plane: f32) -> Option<([f32; 2], [f32; 2])> {
+fn tri_plane_segment(
+    t: &Tri,
+    plane_axis: usize,
+    plane: f32,
+    radial_origin: f32,
+) -> Option<([f32; 2], [f32; 2])> {
     let pts = [t.a, t.b, t.c];
     let radial_axis = if plane_axis == 1 { 0 } else { 1 };
     let mut hits: Vec<[f32; 2]> = Vec::with_capacity(2);
@@ -292,7 +519,7 @@ fn tri_plane_segment(t: &Tri, plane_axis: usize, plane: f32) -> Option<([f32; 2]
             dp / (dp - dq)
         };
         let z = p[2] + u * (q[2] - p[2]);
-        let x = p[radial_axis] + u * (q[radial_axis] - p[radial_axis]);
+        let x = p[radial_axis] + u * (q[radial_axis] - p[radial_axis]) - radial_origin;
         hits.push([z, x]);
     }
     if hits.len() != 2 {
@@ -377,6 +604,7 @@ fn fill_azimuth_rule(
     solid: &mut [bool],
 ) {
     let accel = MeshAccel::new(&can.tris);
+    let (cx, cy) = axis_center(can);
     let samples = 16usize;
     solid.par_chunks_mut(nr).enumerate().for_each(|(iz, row)| {
         let z = z0 + (iz as f32 + 0.5) * dz;
@@ -391,7 +619,7 @@ fn fill_azimuth_rule(
             let mut n_solid = 0usize;
             for s in 0..samples {
                 let th = (s as f32) * std::f32::consts::TAU / samples as f32;
-                let p = [r * th.cos(), r * th.sin(), z];
+                let p = [cx + r * th.cos(), cy + r * th.sin(), z];
                 if accel.inside(p) {
                     n_solid += 1;
                 }
@@ -617,7 +845,10 @@ pub fn self_test_cutaway_polarity() -> Result<(), String> {
         if wall.sample(z, 0.027) {
             return Err(format!("{} exterior inverted to solid", mode.label()));
         }
-        if wall.sample(wall.z0 + wall.dz * 0.5, wall.nr as f32 * wall.dr - wall.dr * 0.5) {
+        if wall.sample(
+            wall.z0 + wall.dz * 0.5,
+            wall.nr as f32 * wall.dr - wall.dr * 0.5,
+        ) {
             return Err(format!("{} slice corner is not air", mode.label()));
         }
     }
@@ -650,7 +881,6 @@ mod tests {
         synthetic_suppressor()
     }
 
-
     fn assert_polarity(wall: &WallOverlay, z: f32, r_wall: f32, r_out: f32, label: &str) {
         assert!(
             !wall.sample(z, 0.0004),
@@ -673,7 +903,10 @@ mod tests {
             }
             r += wall.dr;
         }
-        assert!(saw_edge, "{label}: white outline must sit on the solid fill boundary");
+        assert!(
+            saw_edge,
+            "{label}: white outline must sit on the solid fill boundary"
+        );
     }
 
     #[test]
@@ -737,5 +970,201 @@ mod tests {
             "slice exterior must stay air"
         );
     }
-}
 
+    /// Off-origin tube in the same octant as a millimetre CAD export.
+    /// Helical-like teeth stagger on +X and -X, so a slice that assumes the
+    /// origin or ORs both halves paints hash marks across the bore.
+    fn off_origin_threaded_can() -> LoadedCan {
+        use crate::stl::{BBox, Tri};
+        let n_theta = 64usize;
+        let n_z = 168usize;
+        let cx = 0.025f32;
+        let cy = 0.025f32;
+        let r_out = 0.025f32;
+        let r_groove = 0.0048f32;
+        let tooth = 0.0008f32;
+        let pitch = 0.0016f32;
+        let length = 0.168f32;
+        let r_chamber = 0.020f32;
+        let r_hole = 0.0040f32;
+
+        let inner_r = |z: f32, th: f32| -> f32 {
+            if z < 0.003 || z > length - 0.003 {
+                return r_hole;
+            }
+            // Baffle plates.
+            for &zc in &[0.055f32, 0.090, 0.125] {
+                if (z - zc).abs() <= 0.0012 {
+                    return r_hole;
+                }
+            }
+            if (0.006..0.030).contains(&z) {
+                let phase = z / pitch * std::f32::consts::TAU + th;
+                if phase.sin() > 0.0 {
+                    return r_groove - tooth;
+                }
+                return r_groove;
+            }
+            r_chamber
+        };
+
+        let mut tris = Vec::new();
+        let pt = |r: f32, th: f32, z: f32| [cx + r * th.cos(), cy + r * th.sin(), z];
+        let push_quad =
+            |tris: &mut Vec<Tri>, a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]| {
+                tris.push(Tri {
+                    n: [0.0, 0.0, 1.0],
+                    a,
+                    b,
+                    c,
+                });
+                tris.push(Tri {
+                    n: [0.0, 0.0, 1.0],
+                    a,
+                    b: c,
+                    c: d,
+                });
+            };
+
+        for iz in 0..n_z {
+            let z0 = length * iz as f32 / n_z as f32;
+            let z1 = length * (iz + 1) as f32 / n_z as f32;
+            for it in 0..n_theta {
+                let t0 = std::f32::consts::TAU * it as f32 / n_theta as f32;
+                let t1 = std::f32::consts::TAU * (it + 1) as f32 / n_theta as f32;
+                let i00 = inner_r(z0, t0);
+                let i10 = inner_r(z0, t1);
+                let i01 = inner_r(z1, t0);
+                let i11 = inner_r(z1, t1);
+                // Outer wall, inner wall, and the two end annuli.
+                push_quad(
+                    &mut tris,
+                    pt(r_out, t0, z0),
+                    pt(r_out, t1, z0),
+                    pt(r_out, t1, z1),
+                    pt(r_out, t0, z1),
+                );
+                push_quad(
+                    &mut tris,
+                    pt(i00, t0, z0),
+                    pt(i01, t0, z1),
+                    pt(i11, t1, z1),
+                    pt(i10, t1, z0),
+                );
+            }
+        }
+        for it in 0..n_theta {
+            let t0 = std::f32::consts::TAU * it as f32 / n_theta as f32;
+            let t1 = std::f32::consts::TAU * (it + 1) as f32 / n_theta as f32;
+            let i0 = inner_r(0.0, t0);
+            let i1 = inner_r(0.0, t1);
+            push_quad(
+                &mut tris,
+                pt(i0, t0, 0.0),
+                pt(r_out, t0, 0.0),
+                pt(r_out, t1, 0.0),
+                pt(i1, t1, 0.0),
+            );
+            let j0 = inner_r(length, t0);
+            let j1 = inner_r(length, t1);
+            push_quad(
+                &mut tris,
+                pt(j0, t0, length),
+                pt(j1, t1, length),
+                pt(r_out, t1, length),
+                pt(r_out, t0, length),
+            );
+        }
+
+        let mut bb = BBox::empty();
+        for t in &tris {
+            bb.include(t.a);
+            bb.include(t.b);
+            bb.include(t.c);
+        }
+        LoadedCan {
+            name: "off-origin-threads".into(),
+            tris,
+            bbox: bb,
+            length,
+            od: r_out * 2.0,
+            axis_index: 2,
+            breech_at_input_max: false,
+            flipped_by_user: false,
+        }
+    }
+
+    #[test]
+    fn off_origin_thread_slice_keeps_bore_open() {
+        let can = off_origin_threaded_can();
+        assert!(
+            (can.bbox.min[0] - 0.0).abs() < 1e-4,
+            "fixture stays off origin"
+        );
+        assert!((can.bbox.max[0] - 0.050).abs() < 1e-4);
+        assert!((can.bbox.min[1] - 0.0).abs() < 1e-4);
+        assert!((can.bbox.max[1] - 0.050).abs() < 1e-4);
+        assert!((can.bbox.max[2] - 0.168).abs() < 1e-3);
+        let cy = 0.5 * (can.bbox.min[1] + can.bbox.max[1]);
+        assert!((cy - 0.025).abs() < 1e-5, "true center plane is y = 25 mm");
+
+        for mode in [SliceMode::OpenClip, SliceMode::Angle0, SliceMode::Angle90] {
+            let wall = build_wall_overlay(&can, mode, 0.0028);
+            // Open bore between the thread teeth: no vertical hash or speckles.
+            let mut z = 0.007f32;
+            while z < 0.028 {
+                let mut r = 0.0002f32;
+                while r < 0.0030 {
+                    assert!(
+                        !wall.sample(z, r),
+                        "{}: bore hash at z={z} r={r}",
+                        mode.label()
+                    );
+                    r += wall.dr;
+                }
+                z += wall.dz * 2.0;
+            }
+            // Teeth and grooves alternate on the kept half of the center plane.
+            let mut teeth = 0usize;
+            let mut grooves = 0usize;
+            let mut z = 0.007f32;
+            while z < 0.028 {
+                if wall.sample(z, 0.0044) {
+                    teeth += 1;
+                } else if wall.sample(z, 0.0053) {
+                    grooves += 1;
+                }
+                z += wall.dz;
+            }
+            assert!(
+                teeth > 8,
+                "{}: expected thread teeth, got {teeth}",
+                mode.label()
+            );
+            assert!(
+                grooves > 8,
+                "{}: expected open thread grooves, got {grooves}",
+                mode.label()
+            );
+            // Baffle metal, chamber air, outer wall, muzzle bore.
+            assert!(wall.sample(0.055, 0.012), "{}: baffle solid", mode.label());
+            assert!(
+                !wall.sample(0.055, 0.0015),
+                "{}: baffle hole open",
+                mode.label()
+            );
+            assert!(!wall.sample(0.072, 0.012), "{}: chamber air", mode.label());
+            assert!(wall.sample(0.072, 0.023), "{}: outer wall", mode.label());
+            assert!(
+                !wall.sample(0.1665, 0.0012),
+                "{}: muzzle bore must stay open",
+                mode.label()
+            );
+            assert!(
+                !wall.sample(0.1672, 0.0020),
+                "{}: no hairline across the muzzle bore",
+                mode.label()
+            );
+        }
+    }
+}
