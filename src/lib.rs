@@ -11,6 +11,7 @@ pub mod idle;
 pub mod mesh;
 pub mod metrics;
 pub mod mp4;
+pub mod playback;
 pub mod session;
 pub mod sim;
 pub mod solver;

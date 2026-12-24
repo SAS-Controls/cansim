@@ -161,6 +161,7 @@ fn self_test() -> Result<(), String> {
         let _ = load_can(&v22, &Default::default())?;
     }
     self_test_mp4()?;
+    crate::playback::self_test_playback()?;
     crate::walls::self_test_cutaway_polarity()?;
     crate::walls::self_test_six_hole_slice()?;
     crate::walls::self_test_open_seam_slice()?;
@@ -288,6 +289,7 @@ fn dump_result(result: &crate::sim::SimResult, out: &Path) -> Result<(), String>
         result.mic_r as f32,
         &result.name,
         result.wall.clone(),
+        1.0,
         |_, _| {},
     )
     .map_err(|e| e.to_string())?;
@@ -406,6 +408,7 @@ pub fn e2e(out: &Path) -> Result<(), String> {
         cmp.b.mic_r as f32,
         "V22 Scorpius  OpenFOAM Pro",
         cmp.b.wall.clone(),
+        1.0,
         |_, _| {},
     )
     .map_err(|e| e.to_string())?;

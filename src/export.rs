@@ -1,7 +1,8 @@
 //! PNG, MP4, and CSV export helpers.
 
 use crate::metrics::Trace;
-use crate::mp4::write_mp4;
+use crate::mp4::{write_mp4, write_mp4_timed};
+use crate::playback::{expand_mp4_holds, mp4_timing};
 use crate::viz::{render_scene, ColorMap, CutawayFrame, SceneOverlay};
 use crate::walls::WallOverlay;
 use image::{Rgb, RgbImage};
@@ -59,6 +60,7 @@ pub fn save_mp4(frames: &[CutawayFrame], cmap: ColorMap, path: &Path) -> io::Res
         f32::NAN,
         "CanSim",
         None,
+        1.0,
         |_, _| {},
     )
 }
@@ -72,6 +74,7 @@ pub fn save_mp4_with_trace(
     mic_r: f32,
     title: &str,
     wall: Option<Arc<WallOverlay>>,
+    speed: f32,
     mut progress: impl FnMut(usize, usize),
 ) -> io::Result<()> {
     if frames.is_empty() {
@@ -97,7 +100,7 @@ pub fn save_mp4_with_trace(
         images.push(render_scene(f, cmap, true, &overlay));
         progress(i + 1, total.saturating_mul(2));
     }
-    write_mp4(path, &images, |done, _| {
+    write_speed_mp4(path, &images, speed, |done, _| {
         progress(total + done, total.saturating_mul(2));
     })
 }
@@ -114,6 +117,7 @@ pub fn save_compare_mp4(
     mic_b: (f32, f32),
     wall_a: Option<Arc<WallOverlay>>,
     wall_b: Option<Arc<WallOverlay>>,
+    speed: f32,
     mut progress: impl FnMut(usize, usize),
 ) -> io::Result<()> {
     if frames_a.is_empty() || frames_b.is_empty() {
@@ -168,9 +172,25 @@ pub fn save_compare_mp4(
         images.push(rgb);
         progress(k + 1, total.saturating_mul(2));
     }
-    write_mp4(path, &images, |done, _| {
+    write_speed_mp4(path, &images, speed, |done, _| {
         progress(total + done, total.saturating_mul(2));
     })
+}
+
+fn write_speed_mp4(
+    path: &Path,
+    images: &[RgbImage],
+    speed: f32,
+    progress: impl FnMut(usize, usize),
+) -> io::Result<()> {
+    let held = expand_mp4_holds(images, speed);
+    let (_hold, duration_ms) = mp4_timing(speed);
+    let mut progress = progress;
+    if duration_ms == crate::mp4::FRAME_DURATION_MS && held.len() == images.len() {
+        write_mp4(path, &held, &mut progress)
+    } else {
+        write_mp4_timed(path, &held, duration_ms, &mut progress)
+    }
 }
 
 fn stack_vertical(a: &RgbImage, b: &RgbImage) -> RgbImage {
@@ -237,5 +257,27 @@ mod tests {
         let _ = fs::remove_file(&path);
         assert!(data.len() > 0);
         validate_mp4_bytes(&data).expect("valid mp4");
+    }
+
+    #[test]
+    fn slow_motion_mp4_keeps_a_positive_frame_rate() {
+        let frames: Vec<RgbImage> = (0..3)
+            .map(|i| RgbImage::from_pixel(64, 48, Rgb([40, 50 + i * 20, 80])))
+            .collect();
+        for speed in [0.02f32, 0.05] {
+            let held = crate::playback::expand_mp4_holds(&frames, speed);
+            let (_hold, duration_ms) = crate::playback::mp4_timing(speed);
+            assert!(duration_ms >= 1, "{speed}× MP4 duration must stay positive");
+            assert!(held.len() >= frames.len());
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!("cansim_mp4_slow_{speed}_{stamp}.mp4"));
+            mp4::write_mp4_timed(&path, &held, duration_ms, &mut |_, _| {}).expect("write slow mp4");
+            let data = fs::read(&path).expect("read slow mp4");
+            let _ = fs::remove_file(&path);
+            validate_mp4_bytes(&data).expect("valid slow-motion mp4");
+        }
     }
 }

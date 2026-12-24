@@ -1,6 +1,6 @@
 [package]
 name = "cansim"
-version = "0.2.17"
+version = "0.2.18"
 edition = "2021"
 description = "Portable suppressor muzzle-blast CFD — drop an STL, pick ammo, hit Run"
 license = "MIT"

@@ -548,6 +548,7 @@ impl CanSimApp {
             .as_ref()
             .and_then(|r| r.wall.clone())
             .or_else(|| self.wall_b.clone());
+        let speed = cansim::playback::clamp_play_speed(self.play_speed);
         let (tx, rx) = mpsc::channel();
         self.export_rx = Some(rx);
         self.exporting = true;
@@ -569,6 +570,7 @@ impl CanSimApp {
                     (b.mic_z as f32, b.mic_r as f32),
                     wall_a,
                     wall_b,
+                    speed,
                     |done, total| {
                         let _ = tx_prog.send(ExportMsg::Progress { done, total });
                     },
@@ -583,6 +585,7 @@ impl CanSimApp {
                     result.mic_r as f32,
                     &result.name,
                     wall_a,
+                    speed,
                     |done, total| {
                         let _ = tx_prog.send(ExportMsg::Progress { done, total });
                     },
@@ -1467,8 +1470,9 @@ impl eframe::App for CanSimApp {
         if self.play {
             if let Some(r) = &self.result_a {
                 if !r.frames.is_empty() {
+                    self.play_speed = cansim::playback::clamp_play_speed(self.play_speed);
                     let dt = self.last_tick.elapsed().as_secs_f32();
-                    if dt > 0.036 / self.play_speed.max(0.1) {
+                    if dt > cansim::playback::live_frame_interval_s(self.play_speed) {
                         self.frame_idx += 1;
                         if self.frame_idx >= r.frames.len() {
                             if self.loop_play {
@@ -2182,8 +2186,19 @@ impl eframe::App for CanSimApp {
                             }
                             ui.checkbox(&mut self.loop_play, "Loop")
                                 .on_hover_text("Restart playback from the first frame when the timeline ends.");
-                            ui.add(egui::Slider::new(&mut self.play_speed, 0.25..=4.0).text("Speed"))
-                                .on_hover_text("Playback speed multiplier.");
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.play_speed,
+                                    cansim::playback::PLAY_SPEED_MIN
+                                        ..=cansim::playback::PLAY_SPEED_MAX,
+                                )
+                                .logarithmic(true)
+                                .fixed_decimals(2)
+                                .clamping(egui::SliderClamping::Always)
+                                .text("Speed"),
+                            )
+                            .on_hover_text("Playback speed from 0.02× slow motion to 4.00×. Type a value or drag the log slider.");
+                            self.play_speed = cansim::playback::clamp_play_speed(self.play_speed);
                             egui::ComboBox::from_id_salt("cmap")
                                 .selected_text(self.cmap.label())
                                 .width(280.0)
@@ -2747,7 +2762,7 @@ fn help_guide(ui: &mut egui::Ui) {
     );
     help_body(
         ui,
-        "3. Leave the virtual mic at the same distance and angle for every can you want to compare, then click Run at the bottom of the left sidebar.",
+        "3. Leave the virtual mic at the same distance and angle for every can you want to compare, then click Run at the bottom of the left sidebar. After the run, Speed plays the saved frames from 0.02× slow motion up to 4.00×.",
     );
     help_body(
         ui,

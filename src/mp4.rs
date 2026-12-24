@@ -26,6 +26,16 @@ pub fn write_mp4(
     frames: &[RgbImage],
     mut progress: impl FnMut(usize, usize),
 ) -> io::Result<()> {
+    write_mp4_timed(path, frames, FRAME_DURATION_MS, &mut progress)
+}
+
+/// Encode RGB frames with an explicit sample duration. Duration is clamped to ≥ 1 ms.
+pub fn write_mp4_timed(
+    path: &Path,
+    frames: &[RgbImage],
+    duration_ms: u32,
+    progress: &mut impl FnMut(usize, usize),
+) -> io::Result<()> {
     if frames.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no frames"));
     }
@@ -35,7 +45,7 @@ pub fn write_mp4(
         }
     }
     let file = File::create(path)?;
-    write_mp4_to(file, frames, &mut progress)
+    write_mp4_to_timed(file, frames, duration_ms, progress)
 }
 
 /// Encode frames into any seekable writer. Used by tests and `--self-test`.
@@ -44,9 +54,20 @@ pub fn write_mp4_to<W: Write + Seek>(
     frames: &[RgbImage],
     progress: &mut impl FnMut(usize, usize),
 ) -> io::Result<()> {
+    write_mp4_to_timed(writer, frames, FRAME_DURATION_MS, progress)
+}
+
+/// Encode frames with an explicit sample duration. Used by slow-motion export.
+pub fn write_mp4_to_timed<W: Write + Seek>(
+    writer: W,
+    frames: &[RgbImage],
+    duration_ms: u32,
+    progress: &mut impl FnMut(usize, usize),
+) -> io::Result<()> {
     if frames.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no frames"));
     }
+    let duration_ms = duration_ms.max(1);
 
     let prepared: Vec<RgbImage> = frames.iter().map(prepare_frame).collect();
     let width = prepared[0].width();
@@ -64,7 +85,7 @@ pub fn write_mp4_to<W: Write + Seek>(
         .rate_control_mode(RateControlMode::Off)
         .qp(QpRange::new(10, 28))
         .bitrate(BitRate::from_bps(8_000_000))
-        .max_frame_rate(FrameRate::from_hz(1000.0 / FRAME_DURATION_MS as f32))
+        .max_frame_rate(FrameRate::from_hz(1000.0 / duration_ms as f32))
         .skip_frames(false)
         .profile(Profile::Baseline)
         .complexity(Complexity::Medium)
@@ -141,8 +162,8 @@ pub fn write_mp4_to<W: Write + Seek>(
         mp4.write_sample(
             1,
             &Mp4Sample {
-                start_time: i as u64 * FRAME_DURATION_MS as u64,
-                duration: FRAME_DURATION_MS,
+                start_time: i as u64 * duration_ms as u64,
+                duration: duration_ms,
                 rendering_offset: 0,
                 is_sync,
                 bytes: Bytes::from(bytes),
