@@ -89,6 +89,51 @@ pub struct SceneOverlay {
     pub colorbar_caption: String,
     /// Tighter footer for stacked multi-panel views.
     pub compact: bool,
+    /// When false, the bitmap title, scale bar, and waveform are omitted so the
+    /// desktop UI can draw those labels with crisp fonts.
+    pub hud: bool,
+    /// Optional shared canvas so Compare panels use one width and one mm/pixel.
+    pub canvas: Option<SharedCanvas>,
+    /// Upper bound on the display field width. GUI playback uses a canvas-sized
+    /// cap so smooth interpolation stays a few milliseconds per frame. Export
+    /// leaves this at 0 and keeps the fine default.
+    pub max_field_w: u32,
+}
+
+/// Shared physical window for a pair of Compare panels.
+#[derive(Clone, Copy, Debug)]
+pub struct SharedCanvas {
+    pub z0: f32,
+    pub z_span: f32,
+    pub r_span: f32,
+    pub pitch: f32,
+    pub field_w: u32,
+    pub field_h: u32,
+}
+
+impl SharedCanvas {
+    pub fn for_frames(a: &CutawayFrame, b: &CutawayFrame, pitch: f32) -> Self {
+        Self::for_frames_capped(a, b, pitch, 2400)
+    }
+
+    pub fn for_frames_capped(a: &CutawayFrame, b: &CutawayFrame, pitch: f32, max_w: u32) -> Self {
+        let pitch = pitch.max(1e-6);
+        let z0 = a.z0.min(b.z0);
+        let z1 = (a.z0 + a.nz as f32 * a.dz).max(b.z0 + b.nz as f32 * b.dz);
+        let z_span = (z1 - z0).max(pitch);
+        let r_span = (a.view_nr() as f32 * a.dr).max(b.view_nr() as f32 * b.dr).max(pitch);
+        let field_w = ((z_span / pitch).round() as u32).clamp(480, max_w.clamp(480, 2400));
+        let pitch = z_span / field_w as f32;
+        let field_h = ((2.0 * r_span / pitch).round() as u32).max(8);
+        Self {
+            z0,
+            z_span,
+            r_span,
+            pitch,
+            field_w,
+            field_h,
+        }
+    }
 }
 
 impl Default for SceneOverlay {
@@ -103,6 +148,9 @@ impl Default for SceneOverlay {
             wall: None,
             colorbar_caption: String::new(),
             compact: false,
+            hud: true,
+            canvas: None,
+            max_field_w: 0,
         }
     }
 }
@@ -228,7 +276,7 @@ impl CutawayFrame {
         iz * self.nr + ir
     }
 
-    fn percentile_speed(&self, q: f32) -> f32 {
+    pub fn percentile_speed(&self, q: f32) -> f32 {
         let mut vals: Vec<f32> = self
             .speed
             .iter()
@@ -276,8 +324,9 @@ impl CutawayFrame {
         // Crop unused far-field so the can fills the frame even if the mic
         // sits farther out. Keep enough exterior for the muzzle plume.
         let r_keep = 0.078f32;
-        let nr = ((r_keep / self.dr.max(1e-6)).ceil() as usize).clamp(8, self.nr);
-        nr
+        let hi = self.nr.max(1);
+        let want = ((r_keep / self.dr.max(1e-6)).ceil() as usize).max(1);
+        want.clamp(8.min(hi), hi)
     }
 }
 
@@ -298,46 +347,61 @@ pub fn render_scene(
     }
     let nr = frame.view_nr();
     let rows = if mirror { nr * 2 } else { nr };
-    let pad_l = 18u32;
-    let cbar_w = 210u32;
-    let wave_h = if overlay.wave_t.len() > 1 {
-        92u32
+    let pad_l = 22u32;
+    let cbar_w = 236u32;
+    let wave_h = if !overlay.hud {
+        10u32
+    } else if overlay.wave_t.len() > 1 {
+        108u32
     } else if overlay.compact {
-        8u32
+        16u32
     } else {
-        18u32
+        28u32
     };
     let crisp = overlay.wall.is_some();
-    let (field_w, field_h, scale, pitch) = if crisp {
+    let (field_w, field_h, scale, pitch, z_origin) = if let Some(canvas) = overlay.canvas {
+        (
+            canvas.field_w,
+            canvas.field_h,
+            1u32,
+            canvas.pitch,
+            canvas.z0,
+        )
+    } else {
         let z_span = frame.nz as f32 * frame.dz;
         let r_span = nr as f32 * frame.dr;
-        // Match the STL wall mask so a 1 px edge is not skipped by a coarser display pitch.
+        // Display pitch is finer than the solver cell so bilinear contours stay
+        // smooth. Match the STL mask when one is present so a 1 px edge is kept.
         let pitch = overlay
             .wall
             .as_ref()
             .map(|w| w.dz)
-            .unwrap_or(0.00008)
+            .unwrap_or(0.00010)
             .max(1e-6);
-        let field_w = ((z_span / pitch).round() as u32).clamp(480, 4800);
+        let cap = if overlay.max_field_w == 0 {
+            2400
+        } else {
+            overlay.max_field_w.clamp(480, 2400)
+        };
+        let field_w = ((z_span / pitch).round() as u32)
+            .max(overlay.min_width.saturating_sub(pad_l + cbar_w + 36))
+            .clamp(480, cap);
         let pitch = z_span / field_w as f32;
         let rows_f = if mirror { 2.0 } else { 1.0 };
         let field_h = ((rows_f * r_span / pitch).round() as u32).max(8);
-        (field_w, field_h, 1u32, pitch)
-    } else {
-        let inner_w = frame.nz as u32;
-        let inner_h = rows as u32;
-        let mut scale = 1u32;
-        while pad_l + inner_w * scale + cbar_w + 16 < overlay.min_width.max(640) && scale < 6 {
-            scale += 1;
-        }
-        (inner_w * scale, inner_h * scale, scale, frame.dz / scale.max(1) as f32)
+        (field_w, field_h, 1u32, pitch, frame.z0)
     };
-    let w = pad_l + field_w + cbar_w + 18;
+    let _ = (crisp, rows, scale);
+    let w = pad_l + field_w + cbar_w + 36;
     // Scale overlay text with the canvas so titles stay readable after the
     // viewport fits a large high-resolution frame into the window.
     let text_scale = overlay_text_scale(w);
-    let pad_t = 12 + 9 * text_scale;
-    let pad_b = 16 + 8 * text_scale + wave_h;
+    let pad_t = if overlay.hud { 22 + 12 * text_scale } else { 12 };
+    let pad_b = if overlay.hud {
+        48 + 16 * text_scale + wave_h
+    } else {
+        28
+    };
     let h = pad_t + field_h + pad_b;
     let mut img = RgbImage::from_pixel(w.max(1), h.max(1), Rgb([0x14, 0x14, 0x14]));
 
@@ -345,23 +409,47 @@ pub fn render_scene(
     let gmax = frame.max_grad_rho();
     let (lo, hi) = legend_range(frame, cmap, v_ref);
 
-    if let Some(wall) = overlay.wall.as_ref() {
-        paint_crisp_field(
-            &mut img, frame, wall, cmap, mirror, nr, pad_l, pad_t, field_w, field_h, pitch, v_ref,
-            gmax, lo, hi,
+    if overlay.wall.is_some() || overlay.canvas.is_some() || crisp {
+        paint_smooth_field(
+            &mut img,
+            frame,
+            overlay.wall.as_deref(),
+            cmap,
+            mirror,
+            nr,
+            pad_l,
+            pad_t,
+            field_w,
+            field_h,
+            pitch,
+            z_origin,
+            overlay.canvas.map(|c| c.r_span),
+            v_ref,
+            gmax,
+            lo,
+            hi,
         );
     } else {
-        for iz in 0..frame.nz {
-            for ir in 0..nr {
-                let id = frame.idx(iz, ir);
-                let color = if frame.solid[id] {
-                    solid_color(frame, iz, ir, nr)
-                } else {
-                    cell_color(frame, iz, ir, cmap, v_ref, gmax, lo, hi)
-                };
-                paint_cell(&mut img, pad_l, pad_t, iz, ir, nr, scale, mirror, color);
-            }
-        }
+        paint_smooth_field(
+            &mut img,
+            frame,
+            None,
+            cmap,
+            mirror,
+            nr,
+            pad_l,
+            pad_t,
+            field_w,
+            field_h,
+            pitch,
+            z_origin,
+            None,
+            v_ref,
+            gmax,
+            lo,
+            hi,
+        );
+        let _ = scale;
     }
 
     // Mic crosshair if it falls inside the cropped view.
@@ -369,80 +457,68 @@ pub fn render_scene(
         let iz = ((overlay.mic_z - frame.z0) / frame.dz).round() as i32;
         let ir = (overlay.mic_r / frame.dr).round() as i32;
         if iz >= 0 && (iz as usize) < frame.nz && ir >= 0 && (ir as usize) < nr {
-            let x = if crisp {
-                pad_l + (((overlay.mic_z - frame.z0) / pitch).round() as i32).max(0) as u32
-            } else {
-                pad_l + iz as u32 * scale + scale / 2
-            };
-            let y_up = if crisp {
-                let r_span = nr as f32 * frame.dr;
-                pad_t + (((r_span - overlay.mic_r) / pitch).round() as i32).max(0) as u32
-            } else {
-                pad_t + (nr as u32 - 1 - ir as u32) * scale + scale / 2
-            };
+            let x = pad_l + (((overlay.mic_z - z_origin) / pitch).round() as i32).max(0) as u32;
+            let r_span = overlay
+                .canvas
+                .map(|c| c.r_span)
+                .unwrap_or(nr as f32 * frame.dr);
+            let y_up = pad_t + (((r_span - overlay.mic_r) / pitch).round() as i32).max(0) as u32;
             crosshair(&mut img, x, y_up, Rgb([0xE8, 0x72, 0x2A]));
             if mirror {
-                let y_dn = if crisp {
-                    let r_span = nr as f32 * frame.dr;
-                    pad_t + (((r_span + overlay.mic_r) / pitch).round() as i32).max(0) as u32
-                } else {
-                    pad_t + (nr as u32 + ir as u32) * scale + scale / 2
-                };
+                let y_dn = pad_t + (((r_span + overlay.mic_r) / pitch).round() as i32).max(0) as u32;
                 crosshair(&mut img, x, y_dn, Rgb([0xE8, 0x72, 0x2A]));
             }
         }
     }
 
-    let title = if overlay.title.is_empty() {
-        format!("{}   t = {:.2} ms", cmap.label(), frame.t * 1e3)
-    } else {
-        format!("{}   t = {:.2} ms", overlay.title, frame.t * 1e3)
-    };
-    draw_text(
-        &mut img,
-        12,
-        8,
-        &title,
-        Rgb([0xEA, 0xEA, 0xEA]),
-        text_scale,
-    );
-    if !overlay.compact {
+    if overlay.hud {
+        let title = if overlay.title.is_empty() {
+            format!("{}   t = {:.2} ms", cmap.label(), frame.t * 1e3)
+        } else {
+            format!("{}   t = {:.2} ms", overlay.title, frame.t * 1e3)
+        };
         draw_text(
             &mut img,
+            18,
             12,
-            pad_t + field_h + 4,
-            &format!("z  {:.0} mm", frame.nz as f32 * frame.dz * 1000.0),
-            Rgb([0x99, 0x99, 0x99]),
-            text_scale.saturating_sub(1).max(2),
+            &title,
+            Rgb([0xEA, 0xEA, 0xEA]),
+            text_scale,
         );
-    }
 
-    // Scale bar: 20 mm.
-    let bar_mm = 20.0f32;
-    let bar_px = if crisp {
-        ((bar_mm / 1000.0) / pitch).round() as u32
-    } else {
-        ((bar_mm / 1000.0) / frame.dz * scale as f32).round() as u32
-    };
-    let label_scale = text_scale.saturating_sub(1).max(2);
-    let bx = pad_l + 8;
-    let by = pad_t + field_h - (10 + 8 * label_scale);
-    fill_rect(
-        &mut img,
-        bx,
-        by,
-        bar_px.max(8),
-        (2 * label_scale).max(3),
-        Rgb([0xEA, 0xEA, 0xEA]),
-    );
-    draw_text(
-        &mut img,
-        bx,
-        by.saturating_sub(4 + 7 * label_scale),
-        "20 mm",
-        Rgb([0xEA, 0xEA, 0xEA]),
-        label_scale,
-    );
+        // Scale bar and domain length sit in the reserved footer, never on the field edge.
+        let bar_mm = 20.0f32;
+        let bar_px = ((bar_mm / 1000.0) / pitch).round() as u32;
+        let label_scale = text_scale.saturating_sub(1).max(2);
+        let bx = pad_l + 4;
+        let by = pad_t + field_h + 10 + 8 * label_scale;
+        draw_text(
+            &mut img,
+            bx,
+            pad_t + field_h + 8,
+            "20 mm",
+            Rgb([0xEA, 0xEA, 0xEA]),
+            label_scale,
+        );
+        fill_rect(
+            &mut img,
+            bx,
+            by,
+            bar_px.max(8),
+            (2 * label_scale).max(3),
+            Rgb([0xEA, 0xEA, 0xEA]),
+        );
+        if !overlay.compact {
+            draw_text(
+                &mut img,
+                bx + bar_px.max(8) + 12,
+                pad_t + field_h + 8,
+                &format!("z  {:.0} mm", frame.nz as f32 * frame.dz * 1000.0),
+                Rgb([0x99, 0x99, 0x99]),
+                label_scale,
+            );
+        }
+    }
 
     let caption = if overlay.colorbar_caption.is_empty() {
         cmap.unit()
@@ -459,11 +535,11 @@ pub fn render_scene(
         lo,
         hi,
         caption,
-        2,
+        if overlay.hud { 2 } else { 0 },
     );
 
-    if overlay.wave_t.len() > 1 {
-        let y0 = pad_t + field_h + 10 + 8 * text_scale;
+    if overlay.hud && overlay.wave_t.len() > 1 {
+        let y0 = pad_t + field_h + 30 + 16 * text_scale;
         fill_rect(
             &mut img,
             pad_l,
@@ -519,6 +595,10 @@ pub fn render_scene(
     img
 }
 
+pub fn colorbar_range(frame: &CutawayFrame, cmap: ColorMap) -> (f32, f32) {
+    legend_range(frame, cmap, frame.percentile_speed(0.992))
+}
+
 fn legend_range(frame: &CutawayFrame, cmap: ColorMap, v_ref: f32) -> (f32, f32) {
     match cmap {
         ColorMap::OpenFoamPro | ColorMap::Velocity => (0.0, v_ref),
@@ -553,59 +633,6 @@ impl PipeAdjust for (f32, f32) {
     }
 }
 
-fn cell_color(
-    frame: &CutawayFrame,
-    iz: usize,
-    ir: usize,
-    cmap: ColorMap,
-    v_ref: f32,
-    gmax: f32,
-    lo: f32,
-    hi: f32,
-) -> Rgb<u8> {
-    let id = frame.idx(iz, ir);
-    let sch = schlieren(frame.grad_rho(iz, ir), gmax);
-    match cmap {
-        ColorMap::Schlieren => schlieren_rgb(sch),
-        ColorMap::OpenFoamPro => {
-            let t = (frame.speed[id] / v_ref.max(1.0)).clamp(0.0, 1.0).sqrt();
-            let base = turbo(t);
-            modulate_schlieren(base, sch)
-        }
-        ColorMap::Velocity => {
-            let t = (frame.speed[id] / v_ref.max(1.0)).clamp(0.0, 1.0).sqrt();
-            turbo(t)
-        }
-        ColorMap::Mach => turbo((frame.mach[id] / 2.4).clamp(0.0, 1.0)),
-        ColorMap::LogOverpressure | ColorMap::Pressure => {
-            let dp = (frame.p[id] - P_AMB as f32).abs().max(1.0);
-            let t = ((dp.log10() - lo) / (hi - lo).max(1e-3)).clamp(0.0, 1.0);
-            inferno(t)
-        }
-        ColorMap::Temperature => {
-            let t = ((frame.temp[id] - lo) / (hi - lo).max(1e-3)).clamp(0.0, 1.0);
-            magma(t)
-        }
-        ColorMap::Overpressure => {
-            let dp_bar = (frame.p[id] - P_AMB as f32) / 1.0e5;
-            // Signed log so chamber blast and exterior acoustics both read.
-            let s = dp_bar.signum() * (1.0 + dp_bar.abs()).log10();
-            let t = ((s - (-0.3)) / 1.6).clamp(0.0, 1.0);
-            coolwarm(t)
-        }
-        ColorMap::ThreePanel => cell_color(
-            frame,
-            iz,
-            ir,
-            ColorMap::OpenFoamPro,
-            v_ref,
-            gmax,
-            lo,
-            hi,
-        ),
-    }
-}
-
 fn schlieren(grad: f32, gmax: f32) -> f32 {
     let k = 28.0;
     (-k * (grad / gmax.max(1e-6))).exp()
@@ -633,10 +660,10 @@ fn mix(a: f32, b: f32, t: f32) -> f32 {
     (a * (1.0 - t) + b * t).clamp(0.0, 255.0)
 }
 
-fn paint_crisp_field(
+fn paint_smooth_field(
     img: &mut RgbImage,
     frame: &CutawayFrame,
-    wall: &crate::walls::WallOverlay,
+    wall: Option<&crate::walls::WallOverlay>,
     cmap: ColorMap,
     mirror: bool,
     nr: usize,
@@ -645,13 +672,16 @@ fn paint_crisp_field(
     field_w: u32,
     field_h: u32,
     pitch: f32,
+    z_origin: f32,
+    r_span_override: Option<f32>,
     v_ref: f32,
     gmax: f32,
     lo: f32,
     hi: f32,
 ) {
-    let r_span = nr as f32 * frame.dr;
+    let r_span = r_span_override.unwrap_or(nr as f32 * frame.dr);
     let rows = if mirror { 2.0 * r_span } else { r_span };
+    let sch = schlieren_grid(frame, gmax);
     let mut field = vec![Rgb([0x14, 0x14, 0x14]); (field_w * field_h) as usize];
     field
         .par_chunks_mut(field_w as usize)
@@ -671,34 +701,78 @@ fn paint_crisp_field(
                 r_span - y_m
             };
             for (px, slot) in row.iter_mut().enumerate() {
-                let z = frame.z0 + (px as f32 + 0.5) * pitch;
-                *slot = wall_pixel(wall, frame, z, r, pitch, nr, cmap, v_ref, gmax, lo, hi);
+                let z = z_origin + (px as f32 + 0.5) * pitch;
+                *slot = display_pixel(
+                    wall, frame, &sch, z, r, pitch, nr, cmap, v_ref, lo, hi,
+                );
             }
         });
-    for py in 0..field_h {
-        for px in 0..field_w {
-            let x = pad_l + px;
-            let y = pad_t + py;
-            if x < img.width() && y < img.height() {
-                img.put_pixel(x, y, field[(py * field_w + px) as usize]);
+    let img_w = img.width() as usize;
+    let img_h = img.height() as usize;
+    let buf: &mut [u8] = img;
+    for py in 0..field_h as usize {
+        let y = pad_t as usize + py;
+        if y >= img_h {
+            break;
+        }
+        for px in 0..field_w as usize {
+            let x = pad_l as usize + px;
+            if x >= img_w {
+                break;
             }
+            let c = field[py * field_w as usize + px];
+            let i = (y * img_w + x) * 3;
+            buf[i] = c[0];
+            buf[i + 1] = c[1];
+            buf[i + 2] = c[2];
         }
     }
 }
 
-fn wall_pixel(
-    wall: &crate::walls::WallOverlay,
+fn schlieren_grid(frame: &CutawayFrame, gmax: f32) -> Vec<f32> {
+    let mut sch = vec![1.0f32; frame.nz * frame.nr];
+    for iz in 0..frame.nz {
+        for ir in 0..frame.nr {
+            let id = frame.idx(iz, ir);
+            if !frame.solid[id] {
+                sch[id] = schlieren(frame.grad_rho(iz, ir), gmax);
+            }
+        }
+    }
+    sch
+}
+
+fn display_pixel(
+    wall: Option<&crate::walls::WallOverlay>,
     frame: &CutawayFrame,
+    sch: &[f32],
     z: f32,
     r: f32,
     pitch: f32,
     nr: usize,
     cmap: ColorMap,
     v_ref: f32,
-    gmax: f32,
     lo: f32,
     hi: f32,
 ) -> Rgb<u8> {
+    let fluid = fluid_color_at(frame, sch, z, r, nr, cmap, v_ref, lo, hi)
+        .unwrap_or(Rgb([0x14, 0x14, 0x14]));
+    let Some(wall) = wall else {
+        if coarse_solid_at(frame, z, r, nr) {
+            return Rgb([0x3A, 0x40, 0x48]);
+        }
+        return fluid;
+    };
+    // Most pixels sit in open fluid. Only spend the 2x2 wall coverage near metal.
+    let rr = r.abs();
+    if !wall.sample(z, rr)
+        && !wall.sample(z - pitch, rr)
+        && !wall.sample(z + pitch, rr)
+        && !wall.sample(z, (rr - pitch).max(0.0))
+        && !wall.sample(z, rr + pitch)
+    {
+        return fluid;
+    }
     // 2x2 coverage so baffle cones stay smooth when the mask and the pixel grid differ.
     let mut solid_n = 0u32;
     let mut edge_n = 0u32;
@@ -706,20 +780,15 @@ fn wall_pixel(
     for oy in [-step, step] {
         for ox in [-step, step] {
             let zz = z + ox;
-            let rr = (r + oy).abs();
-            if wall.sample(zz, rr) {
+            let rrw = (r + oy).abs();
+            if wall.sample(zz, rrw) {
                 solid_n += 1;
-                if wall_edge_at(wall, zz, rr, pitch) {
+                if wall_edge_at(wall, zz, rrw, pitch) {
                     edge_n += 1;
                 }
             }
         }
     }
-    let fluid = if let Some((iz, ir)) = fluid_sample(frame, z, r, nr) {
-        cell_color(frame, iz, ir, cmap, v_ref, gmax, lo, hi)
-    } else {
-        Rgb([0x14, 0x14, 0x14])
-    };
     if solid_n == 0 {
         return fluid;
     }
@@ -738,6 +807,177 @@ fn wall_pixel(
             mix(fluid[2] as f32, metal[2] as f32, t) as u8,
         ])
     }
+}
+
+fn coarse_solid_at(frame: &CutawayFrame, z: f32, r: f32, nr: usize) -> bool {
+    let iz = (((z - frame.z0) / frame.dz).floor() as isize).clamp(0, frame.nz as isize - 1) as usize;
+    let ir = ((r / frame.dr).floor() as isize).clamp(0, nr as isize - 1) as usize;
+    if z < frame.z0 || z > frame.z0 + frame.nz as f32 * frame.dz {
+        return false;
+    }
+    frame.solid[frame.idx(iz, ir.min(frame.nr - 1))]
+}
+
+#[derive(Clone, Copy)]
+struct FluidSample {
+    rho: f32,
+    p: f32,
+    speed: f32,
+    mach: f32,
+    temp: f32,
+    sch: f32,
+}
+
+fn fluid_color_at(
+    frame: &CutawayFrame,
+    sch_grid: &[f32],
+    z: f32,
+    r: f32,
+    nr: usize,
+    cmap: ColorMap,
+    v_ref: f32,
+    lo: f32,
+    hi: f32,
+) -> Option<Rgb<u8>> {
+    let sample = sample_fluid_masked(frame, sch_grid, z, r, nr)?;
+    Some(color_from_sample(sample, sample.sch, cmap, v_ref, lo, hi))
+}
+
+fn color_from_sample(
+    sample: FluidSample,
+    sch: f32,
+    cmap: ColorMap,
+    v_ref: f32,
+    lo: f32,
+    hi: f32,
+) -> Rgb<u8> {
+    match cmap {
+        ColorMap::Schlieren => schlieren_rgb(sch),
+        ColorMap::OpenFoamPro => {
+            let t = (sample.speed / v_ref.max(1.0)).clamp(0.0, 1.0).sqrt();
+            modulate_schlieren(turbo(t), sch)
+        }
+        ColorMap::Velocity => {
+            let t = (sample.speed / v_ref.max(1.0)).clamp(0.0, 1.0).sqrt();
+            turbo(t)
+        }
+        ColorMap::Mach => turbo((sample.mach / 2.4).clamp(0.0, 1.0)),
+        ColorMap::LogOverpressure | ColorMap::Pressure => {
+            let dp = (sample.p - P_AMB as f32).abs().max(1.0);
+            let t = ((dp.log10() - lo) / (hi - lo).max(1e-3)).clamp(0.0, 1.0);
+            inferno(t)
+        }
+        ColorMap::Temperature => {
+            let t = ((sample.temp - lo) / (hi - lo).max(1e-3)).clamp(0.0, 1.0);
+            magma(t)
+        }
+        ColorMap::Overpressure => {
+            let dp_bar = (sample.p - P_AMB as f32) / 1.0e5;
+            let s = dp_bar.signum() * (1.0 + dp_bar.abs()).log10();
+            let t = ((s - (-0.3)) / 1.6).clamp(0.0, 1.0);
+            coolwarm(t)
+        }
+        ColorMap::ThreePanel => color_from_sample(sample, sch, ColorMap::OpenFoamPro, v_ref, lo, hi),
+    }
+}
+
+/// Bilinear sample of fluid cells only. Solid neighbors are dropped so the
+/// contour never bleeds pressure or velocity into the wall.
+fn sample_fluid_masked(
+    frame: &CutawayFrame,
+    sch_grid: &[f32],
+    z: f32,
+    r: f32,
+    nr: usize,
+) -> Option<FluidSample> {
+    let r = r.abs();
+    let z1 = frame.z0 + frame.nz as f32 * frame.dz;
+    if z < frame.z0 - frame.dz || z > z1 + frame.dz {
+        return None;
+    }
+    let fz = (z - frame.z0) / frame.dz.max(1e-8) - 0.5;
+    let fr = r / frame.dr.max(1e-8) - 0.5;
+    let iz0 = fz.floor() as isize;
+    let ir0 = fr.floor() as isize;
+    let tz = (fz - iz0 as f32).clamp(0.0, 1.0);
+    let tr = (fr - ir0 as f32).clamp(0.0, 1.0);
+    let corners = [
+        (iz0, ir0, (1.0 - tz) * (1.0 - tr)),
+        (iz0 + 1, ir0, tz * (1.0 - tr)),
+        (iz0, ir0 + 1, (1.0 - tz) * tr),
+        (iz0 + 1, ir0 + 1, tz * tr),
+    ];
+    let mut wsum = 0.0f32;
+    let mut rho = 0.0f32;
+    let mut p = 0.0f32;
+    let mut speed = 0.0f32;
+    let mut mach = 0.0f32;
+    let mut temp = 0.0f32;
+    let mut sch = 0.0f32;
+    for (iz, ir, w) in corners {
+        if w <= 0.0 {
+            continue;
+        }
+        let Some(sample) = fluid_cell(frame, sch_grid, iz, ir, nr) else {
+            continue;
+        };
+        wsum += w;
+        rho += sample.rho * w;
+        p += sample.p * w;
+        speed += sample.speed * w;
+        mach += sample.mach * w;
+        temp += sample.temp * w;
+        sch += sample.sch * w;
+    }
+    if wsum > 1e-4 {
+        let inv = 1.0 / wsum;
+        return Some(FluidSample {
+            rho: rho * inv,
+            p: p * inv,
+            speed: speed * inv,
+            mach: mach * inv,
+            temp: temp * inv,
+            sch: sch * inv,
+        });
+    }
+    // The display point sits on a coarse solid cell that the STL wall opens.
+    // Borrow the nearest fluid cell instead of painting a hole.
+    fluid_sample(frame, z, r, nr).map(|(iz, ir)| {
+        let id = frame.idx(iz, ir.min(frame.nr - 1));
+        FluidSample {
+            rho: frame.rho[id],
+            p: frame.p[id],
+            speed: frame.speed[id],
+            mach: frame.mach[id],
+            temp: frame.temp[id],
+            sch: sch_grid.get(id).copied().unwrap_or(1.0),
+        }
+    })
+}
+
+fn fluid_cell(
+    frame: &CutawayFrame,
+    sch_grid: &[f32],
+    iz: isize,
+    ir: isize,
+    nr: usize,
+) -> Option<FluidSample> {
+    let ir = if ir < 0 { 0 } else { ir };
+    if iz < 0 || iz >= frame.nz as isize || ir >= nr as isize || ir >= frame.nr as isize {
+        return None;
+    }
+    let id = frame.idx(iz as usize, ir as usize);
+    if frame.solid[id] {
+        return None;
+    }
+    Some(FluidSample {
+        rho: frame.rho[id],
+        p: frame.p[id],
+        speed: frame.speed[id],
+        mach: frame.mach[id],
+        temp: frame.temp[id],
+        sch: sch_grid.get(id).copied().unwrap_or(1.0),
+    })
 }
 
 fn wall_edge_at(wall: &crate::walls::WallOverlay, z: f32, r: f32, pitch: f32) -> bool {
@@ -895,63 +1135,6 @@ pub fn render_wall_preview(wall: &crate::walls::WallOverlay) -> RgbImage {
     img
 }
 
-fn solid_color(frame: &CutawayFrame, iz: usize, ir: usize, nr: usize) -> Rgb<u8> {
-    let fluid_near = |z: isize, r: isize| -> bool {
-        if z < 0 || r < 0 {
-            return false;
-        }
-        let z = z as usize;
-        let r = r as usize;
-        if z >= frame.nz || r >= frame.nr || r >= nr {
-            return false;
-        }
-        !frame.solid[frame.idx(z, r)]
-    };
-    let edge = fluid_near(iz as isize - 1, ir as isize)
-        || fluid_near(iz as isize + 1, ir as isize)
-        || fluid_near(iz as isize, ir as isize - 1)
-        || fluid_near(iz as isize, ir as isize + 1);
-    if edge {
-        Rgb([0xC5, 0xCD, 0xD6])
-    } else {
-        Rgb([0x3A, 0x40, 0x48])
-    }
-}
-
-fn paint_cell(
-    img: &mut RgbImage,
-    pad_l: u32,
-    pad_t: u32,
-    iz: usize,
-    ir: usize,
-    nr: usize,
-    scale: u32,
-    mirror: bool,
-    color: Rgb<u8>,
-) {
-    let paint = |img: &mut RgbImage, x0: u32, y0: u32| {
-        for dy in 0..scale {
-            for dx in 0..scale {
-                let x = x0 + dx;
-                let y = y0 + dy;
-                if x < img.width() && y < img.height() {
-                    img.put_pixel(x, y, color);
-                }
-            }
-        }
-    };
-    let x0 = pad_l + iz as u32 * scale;
-    if mirror {
-        let y_up = pad_t + (nr - 1 - ir) as u32 * scale;
-        let y_dn = pad_t + (nr + ir) as u32 * scale;
-        paint(img, x0, y_up);
-        paint(img, x0, y_dn);
-    } else {
-        let y = pad_t + (nr - 1 - ir) as u32 * scale;
-        paint(img, x0, y);
-    }
-}
-
 pub fn render_mask_preview(mask: &crate::mesh::Mask2D, scale: u32) -> RgbImage {
     let w = mask.nz as u32 * scale;
     let h = mask.nr as u32 * 2 * scale;
@@ -1106,6 +1289,9 @@ fn draw_colorbar(
         }
     }
     stroke_rect(img, x, y, w, h, Rgb([0x44, 0x44, 0x44]));
+    if text_scale == 0 {
+        return;
+    }
     let hi_s = format_tick(hi, cmap, caption);
     let lo_s = format_tick(lo, cmap, caption);
     draw_text(img, x + w + 4, y, &hi_s, Rgb([0xEA, 0xEA, 0xEA]), text_scale);
@@ -1460,6 +1646,165 @@ mod tests {
         let triple = render_scene(&frame, ColorMap::ThreePanel, true, &overlay);
         assert!(triple.height() > single.height() * 2);
         assert_eq!(ColorMap::ThreePanel.label(), "3-Panel (Press / Vel / Schlieren)");
+    }
+
+    fn ramp_frame() -> CutawayFrame {
+        let nz = 8;
+        let nr = 4;
+        let n = nz * nr;
+        let mut speed = vec![0.0f32; n];
+        let mut solid = vec![false; n];
+        for iz in 0..nz {
+            for ir in 0..nr {
+                speed[iz * nr + ir] = iz as f32 * 40.0;
+            }
+        }
+        // A solid wall cell must not pull the neighboring fluid sample toward zero.
+        solid[3 * nr + 2] = true;
+        speed[3 * nr + 2] = 0.0;
+        CutawayFrame {
+            nz,
+            nr,
+            z0: 0.0,
+            dz: 0.001,
+            dr: 0.001,
+            solid,
+            rho: vec![1.2; n],
+            p: vec![120_000.0; n],
+            u: vec![40.0; n],
+            v: vec![0.0; n],
+            speed,
+            mach: vec![0.1; n],
+            temp: vec![300.0; n],
+            t: 0.0,
+        }
+    }
+
+    #[test]
+    fn masked_bilinear_smooths_fluid_and_ignores_solid_cells() {
+        let frame = ramp_frame();
+        // Midway between cell centers iz=1 (40) and iz=2 (80).
+        let z = frame.z0 + 2.0 * frame.dz;
+        let r = 0.5 * frame.dr;
+        let sch = schlieren_grid(&frame, frame.max_grad_rho());
+        let sample = sample_fluid_masked(&frame, &sch, z, r, frame.nr).expect("fluid sample");
+        assert!(
+            (sample.speed - 60.0).abs() < 1.0,
+            "bilinear speed should land between the two fluid cells, got {}",
+            sample.speed
+        );
+        // Next to the solid cell at iz=3, ir=2, the fluid sample must stay on fluid values.
+        let near_wall = sample_fluid_masked(&frame, &sch, frame.z0 + 3.5 * frame.dz, 2.5 * frame.dr, frame.nr)
+            .expect("fluid beside wall");
+        assert!(
+            near_wall.speed > 40.0,
+            "solid cell must not drag the fluid sample to the wall value, got {}",
+            near_wall.speed
+        );
+    }
+
+    #[test]
+    fn compare_canvas_lock_gives_both_panels_the_same_width() {
+        let mut a = ramp_frame();
+        let mut b = ramp_frame();
+        b.nz = 5;
+        b.solid.truncate(b.nz * b.nr);
+        b.speed.truncate(b.nz * b.nr);
+        b.rho.truncate(b.nz * b.nr);
+        b.p.truncate(b.nz * b.nr);
+        b.u.truncate(b.nz * b.nr);
+        b.v.truncate(b.nz * b.nr);
+        b.mach.truncate(b.nz * b.nr);
+        b.temp.truncate(b.nz * b.nr);
+        a.z0 = 0.0;
+        let canvas = SharedCanvas::for_frames(&a, &b, 0.0002);
+        let mut oa = SceneOverlay::default();
+        let mut ob = SceneOverlay::default();
+        oa.canvas = Some(canvas);
+        ob.canvas = Some(canvas);
+        let ia = render_scene(&a, ColorMap::Velocity, true, &oa);
+        let ib = render_scene(&b, ColorMap::Velocity, true, &ob);
+        assert_eq!(ia.width(), ib.width());
+        assert_eq!(ia.height(), ib.height());
+    }
+
+    #[test]
+    fn smooth_render_has_gradient_pixels_and_unclipped_hud() {
+        let frame = ramp_frame();
+        let mut overlay = SceneOverlay::default();
+        overlay.title = "CAN A".into();
+        overlay.wave_t = vec![0.0, 0.001, 0.002];
+        overlay.wave_p = vec![101_325.0, 140_000.0, 110_000.0];
+        overlay.min_width = 960;
+        let img = render_scene(&frame, ColorMap::Velocity, true, &overlay);
+        let mut colors = std::collections::HashSet::new();
+        for p in img.pixels() {
+            colors.insert([p[0], p[1], p[2]]);
+        }
+        assert!(
+            colors.len() > 24,
+            "bilinear display sampling should produce a gradient, got {} colors",
+            colors.len()
+        );
+        // Title ink lives below the top edge, and the footer is not the last row.
+        let mut title_ink = false;
+        for y in 8..28 {
+            for x in 16..180 {
+                let p = img.get_pixel(x, y);
+                if p[0] > 180 && p[1] > 180 && p[2] > 180 {
+                    title_ink = true;
+                }
+            }
+        }
+        assert!(title_ink, "title must sit inside the top margin");
+        let bottom = img.height() - 1;
+        let mut footer_ink = false;
+        for y in img.height().saturating_sub(36)..bottom {
+            for x in 20..220 {
+                let p = img.get_pixel(x, y);
+                if p[0] > 40 || p[2] > 40 {
+                    footer_ink = true;
+                }
+            }
+        }
+        assert!(footer_ink, "scale bar or waveform must remain above the bottom edge");
+        let mut big = frame.clone();
+        big.nz = 160;
+        big.nr = 48;
+        let n = big.nz * big.nr;
+        big.solid = vec![false; n];
+        big.rho = vec![1.2; n];
+        big.p = vec![120_000.0; n];
+        big.u = vec![80.0; n];
+        big.v = vec![0.0; n];
+        big.speed = (0..n).map(|i| 40.0 + (i % big.nz) as f32).collect();
+        big.mach = vec![0.2; n];
+        big.temp = vec![320.0; n];
+        big.dz = 0.002;
+        big.dr = 0.002;
+        let mut big_ov = overlay.clone();
+        big_ov.min_width = 1400;
+        let t0 = std::time::Instant::now();
+        let rendered = render_scene(&big, ColorMap::OpenFoamPro, true, &big_ov);
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        eprintln!("smooth display pass {ms:.1} ms for {}x{}", rendered.width(), rendered.height());
+        assert!(rendered.width() >= 960);
+        // Export-resolution frames may take longer than a live GUI frame.
+        assert!(ms < 800.0, "export display interpolation took {ms:.1} ms");
+        big_ov.max_field_w = 1280;
+        let t1 = std::time::Instant::now();
+        let live = render_scene(&big, ColorMap::OpenFoamPro, true, &big_ov);
+        let live_ms = t1.elapsed().as_secs_f64() * 1e3;
+        eprintln!("gui display pass {live_ms:.1} ms for {}x{}", live.width(), live.height());
+        // Loaded CI boxes can stretch this; a regression back to the old
+        // multi-sample path lands well above this bound.
+        assert!(live_ms < 200.0, "GUI display interpolation took {live_ms:.1} ms");
+        let right = img.get_pixel(img.width() - 1, img.height() / 2);
+        assert_eq!(
+            [right[0], right[1], right[2]],
+            [0x14, 0x14, 0x14],
+            "colorbar labels must not run into the right edge"
+        );
     }
 
     #[test]

@@ -29,14 +29,9 @@ fn overlay_for(
     let _ = frame;
     SceneOverlay {
         title: title.to_string(),
-        mic_z: f32::NAN,
-        mic_r: f32::NAN,
-        wave_t: Vec::new(),
-        wave_p: Vec::new(),
         min_width,
         wall,
-        colorbar_caption: String::new(),
-        compact: false,
+        ..SceneOverlay::default()
     }
 }
 
@@ -105,8 +100,7 @@ pub fn save_gif_with_trace(
             wave_p: trace.map(|t| t.p_mic.clone()).unwrap_or_default(),
             min_width: 960,
             wall: wall.clone(),
-            colorbar_caption: String::new(),
-            compact: false,
+            ..SceneOverlay::default()
         };
         let rgb = render_scene(f, cmap, true, &overlay);
         let rgba = image::DynamicImage::ImageRgb8(rgb).into_rgba8();
@@ -150,6 +144,8 @@ pub fn save_compare_gif(
     let indices: Vec<usize> = (0..n).step_by(step).collect();
     let total = indices.len().max(1);
     for (k, &i) in indices.iter().enumerate() {
+        let fb = &frames_b[i.min(frames_b.len() - 1)];
+        let canvas = crate::viz::SharedCanvas::for_frames(&frames_a[i], fb, 0.00010);
         let ia = render_scene(
             &frames_a[i],
             cmap,
@@ -162,12 +158,12 @@ pub fn save_compare_gif(
                 wave_p: trace_a.p_mic.clone(),
                 min_width: 960,
                 wall: wall_a.clone(),
-                colorbar_caption: String::new(),
-                compact: false,
+                canvas: Some(canvas),
+                ..SceneOverlay::default()
             },
         );
         let ib = render_scene(
-            &frames_b[i.min(frames_b.len() - 1)],
+            fb,
             cmap,
             true,
             &SceneOverlay {
@@ -178,8 +174,8 @@ pub fn save_compare_gif(
                 wave_p: trace_b.p_mic.clone(),
                 min_width: 960,
                 wall: wall_b.clone(),
-                colorbar_caption: String::new(),
-                compact: false,
+                canvas: Some(canvas),
+                ..SceneOverlay::default()
             },
         );
         let rgb = if cmap == ColorMap::ThreePanel {

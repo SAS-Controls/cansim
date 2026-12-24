@@ -76,6 +76,23 @@ pub fn run_cli(args: &[String]) -> i32 {
                 }
             }
         }
+        Some("--v027-preview") => {
+            let out = args
+                .iter()
+                .position(|a| a == "--out")
+                .and_then(|i| args.get(i + 1))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    PathBuf::from("/opt/cursor/artifacts/v027_compare_smooth_preview.png")
+                });
+            match v027_preview(&out) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            }
+        }
         Some("--compare-3d-preview") => {
             let out = args
                 .iter()
@@ -114,7 +131,8 @@ fn print_help() {
                       [--ammo 22lr-sv] [--barrel 16] [--mic-dist 35] [--mic-angle 90] [--t-end 3.2] [--out outdir]\n\
                CanSim --e2e --out /opt/cursor/artifacts\n\
                CanSim --self-test\n\
-               CanSim --compare-3d-preview --out /opt/cursor/artifacts/compare_3d_fix_preview.png"
+               CanSim --compare-3d-preview --out /opt/cursor/artifacts/compare_3d_fix_preview.png\n\
+               CanSim --v027-preview --out /opt/cursor/artifacts/v027_compare_smooth_preview.png"
     );
 }
 
@@ -256,8 +274,7 @@ fn scene_overlay(result: &crate::sim::SimResult, title: &str) -> SceneOverlay {
         wave_p: result.trace.p_mic.clone(),
         min_width: 1400,
         wall: result.wall.clone(),
-        colorbar_caption: String::new(),
-        compact: false,
+        ..SceneOverlay::default()
     }
 }
 
@@ -472,6 +489,69 @@ fn threepanel_preview(out: &Path) -> Result<(), String> {
     }
     save_png(&img, out).map_err(|e| e.to_string())?;
     println!("wrote {}  t={:.2} ms", out.display(), frame.t * 1e3);
+    Ok(())
+}
+
+fn v027_preview(out: &Path) -> Result<(), String> {
+    let (v21, v22) = default_testdata();
+    if !v21.exists() || !v22.exists() {
+        return Err("testdata STLs missing".into());
+    }
+    let mut cfg = SimConfig::default();
+    cfg.mode = SimMode::Full3D;
+    cfg.quality = Quality::Standard;
+    cfg.ammo = AmmoPreset::Lr22Standard;
+    cfg.slice = SliceMode::OpenClip;
+    // Standard 3D cells, short enough window that the muzzle plume is visible.
+    cfg.t_end_override = Some(0.00042);
+    let stop = Arc::new(AtomicBool::new(false));
+    println!("running 3D Standard V21 ...");
+    let a = run_simulation(&v21, &cfg, stop.clone(), |_| {})?;
+    println!("running 3D Standard V22 ...");
+    let b = run_simulation(&v22, &cfg, stop, |_| {})?;
+    if a.wall.is_none() || b.wall.is_none() {
+        return Err("3D compare preview is missing a CAD wall overlay".into());
+    }
+    let fa = pick_frame(&a);
+    let fb = pick_frame(&b);
+    let canvas = crate::viz::SharedCanvas::for_frames(&fa, &fb, 0.00010);
+    let mut oa = scene_overlay(&a, "CAN A   V21 Slim");
+    let mut ob = scene_overlay(&b, "CAN B   V22 Scorpius");
+    oa.canvas = Some(canvas);
+    ob.canvas = Some(canvas);
+    oa.min_width = 1400;
+    ob.min_width = 1400;
+    let ia = render_scene(&fa, ColorMap::OpenFoamPro, true, &oa);
+    let ib = render_scene(&fb, ColorMap::OpenFoamPro, true, &ob);
+    if ia.width() != ib.width() || ia.height() != ib.height() {
+        return Err("compare panels are not aligned to one canvas".into());
+    }
+    let header_h = 36u32;
+    let w = ia.width() + 24;
+    let h = header_h + ia.height() + ib.height() + 20;
+    let mut img = RgbImage::from_pixel(w, h, Rgb([0x1E, 0x1E, 0x1E]));
+    draw_text(
+        &mut img,
+        16,
+        12,
+        "CanSim  3D Standard  Open clips   V21 vs V22",
+        Rgb([0xEA, 0xEA, 0xEA]),
+        2,
+    );
+    blit(&mut img, &ia, 12, header_h);
+    blit(&mut img, &ib, 12, header_h + ia.height() + 8);
+    if let Some(dir) = out.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    save_png(&img, out).map_err(|e| e.to_string())?;
+    println!(
+        "wrote {}  A t={:.2} ms  B t={:.2} ms  {}x{}",
+        out.display(),
+        fa.t * 1e3,
+        fb.t * 1e3,
+        ia.width(),
+        ia.height()
+    );
     Ok(())
 }
 
