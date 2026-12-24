@@ -415,10 +415,11 @@ dependencies = [
 
 [[package]]
 name = "cansim"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "eframe",
  "egui",
+ "flate2",
  "image",
  "mp4",
  "openh264",

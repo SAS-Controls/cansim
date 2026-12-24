@@ -1,6 +1,6 @@
 [package]
 name = "cansim"
-version = "0.2.9"
+version = "0.2.10"
 edition = "2021"
 description = "Portable suppressor muzzle-blast CFD — drop an STL, pick ammo, hit Run"
 license = "MIT"
@@ -22,6 +22,7 @@ image = { version = "0.25.5", default-features = false, features = ["png"] }
 mp4 = "0.14.0"
 openh264 = "0.9.10"
 rfd = "0.15"
+flate2 = "1.1"
 
 [profile.release]
 lto = true

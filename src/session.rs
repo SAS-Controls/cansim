@@ -1,0 +1,865 @@
+//! Saved CanSim runs. A `.cansim` file reopens metrics, waveforms, frames, and
+//! the crisp wall mask without the original STL or a second solve.
+
+use crate::ammo::{AmmoPreset, BlastDrive};
+use crate::mesh::{LoadedCan, Mask2D, OrientOptions, SliceMode};
+use crate::metrics::{CompareDelta, Metrics, Trace};
+use crate::sim::{Quality, SimConfig, SimMode, SimResult};
+use crate::stl::BBox;
+use crate::walls::WallOverlay;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use std::fs;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::Arc;
+
+const MAGIC: &[u8; 8] = b"CANSIM01";
+const VERSION: u32 = 1;
+const MAX_DECOMPRESSED: u64 = 768 * 1024 * 1024;
+const MAX_FRAMES: usize = 512;
+const MAX_CELLS: usize = 4_000_000;
+const MAX_WALL_CELLS: usize = 8_000_000;
+
+/// One completed single or Compare run, ready to save or reopen.
+#[derive(Clone, Debug)]
+pub struct SavedSession {
+    pub config: SimConfig,
+    pub compare: bool,
+    pub a: SavedCan,
+    pub b: Option<SavedCan>,
+    pub delta: Option<CompareDelta>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SavedCan {
+    pub stl_name: String,
+    pub bbox_min: [f32; 3],
+    pub bbox_max: [f32; 3],
+    pub length: f32,
+    pub od: f32,
+    pub axis_index: usize,
+    pub breech_at_input_max: bool,
+    pub flipped_by_user: bool,
+    pub result: SimResult,
+}
+
+impl SavedCan {
+    pub fn from_result(can: Option<&LoadedCan>, result: &SimResult) -> Self {
+        if let Some(can) = can {
+            Self {
+                stl_name: can.name.clone(),
+                bbox_min: can.bbox.min,
+                bbox_max: can.bbox.max,
+                length: can.length,
+                od: can.od,
+                axis_index: can.axis_index,
+                breech_at_input_max: can.breech_at_input_max,
+                flipped_by_user: can.flipped_by_user,
+                result: result.clone(),
+            }
+        } else {
+            Self {
+                stl_name: result.name.clone(),
+                bbox_min: [0.0; 3],
+                bbox_max: [0.0; 3],
+                length: 0.0,
+                od: 0.0,
+                axis_index: 2,
+                breech_at_input_max: false,
+                flipped_by_user: false,
+                result: result.clone(),
+            }
+        }
+    }
+
+    pub fn loaded_can(&self) -> LoadedCan {
+        LoadedCan {
+            name: self.stl_name.clone(),
+            tris: Vec::new(),
+            bbox: BBox {
+                min: self.bbox_min,
+                max: self.bbox_max,
+            },
+            length: self.length,
+            od: self.od,
+            axis_index: self.axis_index,
+            breech_at_input_max: self.breech_at_input_max,
+            flipped_by_user: self.flipped_by_user,
+        }
+    }
+}
+
+pub fn save_session(path: &Path, session: &SavedSession) -> Result<(), String> {
+    let mut raw = Vec::new();
+    write_session(&mut raw, session)?;
+    let file = fs::File::create(path).map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+    let mut enc = GzEncoder::new(file, Compression::default());
+    enc.write_all(MAGIC)
+        .and_then(|_| enc.write_all(&VERSION.to_le_bytes()))
+        .and_then(|_| enc.write_all(&raw))
+        .map_err(|e| format!("Could not compress {}: {e}", path.display()))?;
+    enc.finish()
+        .map_err(|e| format!("Could not finish {}: {e}", path.display()))?;
+    Ok(())
+}
+
+pub fn load_session(path: &Path) -> Result<SavedSession, String> {
+    let file = fs::File::open(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+    let mut dec = GzDecoder::new(file);
+    let mut magic = [0u8; 8];
+    if dec.read_exact(&mut magic).is_err() {
+        return Err("This file is not a CanSim session.".into());
+    }
+    if &magic != MAGIC {
+        return Err("This file is not a CanSim session.".into());
+    }
+    let mut ver = [0u8; 4];
+    dec.read_exact(&mut ver)
+        .map_err(|_| "This CanSim session is truncated.".to_string())?;
+    let version = u32::from_le_bytes(ver);
+    if version != VERSION {
+        return Err(format!(
+            "This CanSim session uses format {version}, and this build reads format {VERSION}."
+        ));
+    }
+    let mut raw = Vec::new();
+    dec.take(MAX_DECOMPRESSED + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    if raw.len() as u64 > MAX_DECOMPRESSED {
+        return Err("This CanSim session is too large to open.".into());
+    }
+    read_session(&raw)
+}
+
+pub fn self_test_session() -> Result<(), String> {
+    let dir = std::env::temp_dir();
+    let single = dir.join("cansim_selftest_single.cansim");
+    let compare = dir.join("cansim_selftest_compare.cansim");
+    let one = synthetic_session(false);
+    save_session(&single, &one)?;
+    let loaded = load_session(&single)?;
+    assert_same(&one, &loaded)?;
+    let two = synthetic_session(true);
+    save_session(&compare, &two)?;
+    let loaded_b = load_session(&compare)?;
+    assert_same(&two, &loaded_b)?;
+    let _ = fs::remove_file(&single);
+    let _ = fs::remove_file(&compare);
+    if load_session(Path::new("/no/such/cansim-session.cansim")).is_ok() {
+        return Err("missing session should fail".into());
+    }
+    Ok(())
+}
+
+fn assert_same(a: &SavedSession, b: &SavedSession) -> Result<(), String> {
+    if a.compare != b.compare || a.a.result.frames.len() != b.a.result.frames.len() {
+        return Err("session frame count changed".into());
+    }
+    if (a.a.result.metrics.peak_spl_db - b.a.result.metrics.peak_spl_db).abs() > 1e-9 {
+        return Err("session metrics changed".into());
+    }
+    if a.a.result.trace.p_mic != b.a.result.trace.p_mic {
+        return Err("session waveform changed".into());
+    }
+    let wall_a = a.a.result.wall.as_ref().ok_or("saved wall missing")?;
+    let wall_b = b.a.result.wall.as_ref().ok_or("loaded wall missing")?;
+    if wall_a.solid != wall_b.solid {
+        return Err("session wall mask changed".into());
+    }
+    if a.a.result.frames[0].p != b.a.result.frames[0].p {
+        return Err("session pressure frame changed".into());
+    }
+    if a.compare {
+        let bb = b.b.as_ref().ok_or("compare session lost Can B")?;
+        if bb.result.trace.t != a.b.as_ref().unwrap().result.trace.t {
+            return Err("compare waveform changed".into());
+        }
+        let d0 = a.delta.as_ref().ok_or("compare delta missing")?;
+        let d1 = b.delta.as_ref().ok_or("loaded compare delta missing")?;
+        if (d0.peak_spl_db - d1.peak_spl_db).abs() > 1e-9 {
+            return Err("compare delta changed".into());
+        }
+    }
+    Ok(())
+}
+
+fn synthetic_session(compare: bool) -> SavedSession {
+    let a = synthetic_can("can_a", 162.4, 0.012);
+    let b = if compare {
+        Some(synthetic_can("can_b", 159.1, 0.008))
+    } else {
+        None
+    };
+    let delta = match &b {
+        Some(b) => Some(CompareDelta::b_minus_a(&a.result.metrics, &b.result.metrics)),
+        None => None,
+    };
+    SavedSession {
+        config: SimConfig {
+            ammo: AmmoPreset::Nato556,
+            barrel_in: 16.0,
+            mic_distance_m: 0.035,
+            mic_angle_deg: 90.0,
+            ..SimConfig::default()
+        },
+        compare,
+        a,
+        b,
+        delta,
+    }
+}
+
+fn synthetic_can(name: &str, spl: f64, wall_r: f32) -> SavedCan {
+    let mut trace = Trace::default();
+    trace.push(0.0, 101_325.0, 101_325.0, 0.0);
+    trace.push(0.0004, 101_325.0 + 2400.0, 180_000.0, 220.0);
+    trace.push(0.0012, 101_325.0 - 400.0, 140_000.0, 80.0);
+    let mut metrics = trace.metrics();
+    metrics.peak_spl_db = spl;
+    let wall = WallOverlay {
+        z0: -0.01,
+        dz: 0.00008,
+        dr: 0.00008,
+        nz: 6,
+        nr: 4,
+        solid: vec![
+            false, false, true, false, false, true, true, false, false, false, true, false, false,
+            false, false, false, false, true, true, false, false, false, true, false,
+        ],
+    };
+    let frame = crate::viz::CutawayFrame {
+        nz: 3,
+        nr: 2,
+        z0: 0.0,
+        dz: 0.002,
+        dr: 0.002,
+        solid: vec![false, true, false, false, false, true],
+        rho: vec![1.2, 1.3, 1.1, 1.0, 1.4, 1.25],
+        p: vec![101325.0, 120000.0, 99000.0, 101000.0, 130000.0, 110000.0],
+        u: vec![10.0, 0.0, 40.0, 20.0, 5.0, 0.0],
+        v: vec![0.0; 6],
+        speed: vec![10.0, 0.0, 40.0, 20.0, 5.0, 0.0],
+        mach: vec![0.03, 0.0, 0.12, 0.06, 0.01, 0.0],
+        temp: vec![300.0, 320.0, 290.0, 295.0, 340.0, 310.0],
+        t: 0.0004,
+    };
+    let result = SimResult {
+        name: name.into(),
+        frames: vec![frame],
+        preview: Mask2D {
+            nz: 2,
+            nr: 2,
+            dz: 0.002,
+            dr: 0.002,
+            z0: 0.0,
+            solid: vec![false, true, false, true],
+        },
+        trace,
+        metrics,
+        steps: 12,
+        t_end: 0.0012,
+        wall_s: 1.5,
+        notes: "synthetic".into(),
+        mic_z: 0.18,
+        mic_r: 0.035,
+        wall: Some(Arc::new(wall)),
+    };
+    let _ = wall_r;
+    SavedCan {
+        stl_name: format!("{name}.stl"),
+        bbox_min: [-0.015, -0.015, 0.0],
+        bbox_max: [0.015, 0.015, 0.16],
+        length: 0.16,
+        od: 0.03,
+        axis_index: 2,
+        breech_at_input_max: false,
+        flipped_by_user: false,
+        result,
+    }
+}
+
+fn write_session(out: &mut Vec<u8>, session: &SavedSession) -> Result<(), String> {
+    write_config(out, &session.config);
+    write_u8(out, session.compare as u8);
+    write_can(out, &session.a)?;
+    if session.compare {
+        let b = session
+            .b
+            .as_ref()
+            .ok_or_else(|| "Compare session is missing Can B.".to_string())?;
+        write_can(out, b)?;
+        let d = session.delta.clone().unwrap_or_default();
+        write_f64(out, d.peak_spl_db);
+        write_f64(out, d.a_sel_db);
+        write_f64(out, d.breech_impulse_pa_s);
+        write_f64(out, d.exit_jet_peak_mps);
+    }
+    Ok(())
+}
+
+fn read_session(raw: &[u8]) -> Result<SavedSession, String> {
+    let mut cur = Cursor { raw, pos: 0 };
+    let config = read_config(&mut cur)?;
+    let compare = cur.u8()? != 0;
+    let a = read_can(&mut cur)?;
+    let (b, delta) = if compare {
+        let b = read_can(&mut cur)?;
+        let delta = CompareDelta {
+            peak_spl_db: cur.f64()?,
+            a_sel_db: cur.f64()?,
+            breech_impulse_pa_s: cur.f64()?,
+            exit_jet_peak_mps: cur.f64()?,
+        };
+        (Some(b), Some(delta))
+    } else {
+        (None, None)
+    };
+    if cur.pos != raw.len() {
+        return Err("This CanSim session has trailing data.".into());
+    }
+    Ok(SavedSession {
+        config,
+        compare,
+        a,
+        b,
+        delta,
+    })
+}
+
+fn write_config(out: &mut Vec<u8>, cfg: &SimConfig) {
+    write_u8(out, mode_id(cfg.mode));
+    write_u8(out, quality_id(cfg.quality));
+    write_u8(out, slice_id(cfg.slice));
+    write_u8(out, ammo_id(cfg.ammo));
+    write_f64(out, cfg.barrel_in);
+    write_f64(out, cfg.mic_distance_m);
+    write_f64(out, cfg.mic_angle_deg);
+    write_u8(out, cfg.orient.flip_breech as u8);
+    match cfg.orient.axis_override {
+        Some(axis) => {
+            write_u8(out, 1);
+            write_u8(out, axis as u8);
+        }
+        None => {
+            write_u8(out, 0);
+            write_u8(out, 0);
+        }
+    }
+    if let Some(c) = &cfg.custom {
+        write_u8(out, 1);
+        write_f64(out, c.peak_pressure_pa);
+        write_f64(out, c.gas_temp_k);
+        write_f64(out, c.tau_s);
+        write_f64(out, c.bore_diameter_m);
+        write_f64(out, c.gamma);
+        write_f64(out, c.jet_speed_mps);
+    } else {
+        write_u8(out, 0);
+    }
+}
+
+fn read_config(cur: &mut Cursor<'_>) -> Result<SimConfig, String> {
+    let mode = mode_from(cur.u8()?)?;
+    let quality = quality_from(cur.u8()?)?;
+    let slice = slice_from(cur.u8()?)?;
+    let ammo = ammo_from(cur.u8()?)?;
+    let barrel_in = cur.f64()?;
+    let mic_distance_m = cur.f64()?;
+    let mic_angle_deg = cur.f64()?;
+    let flip_breech = cur.u8()? != 0;
+    let has_axis = cur.u8()? != 0;
+    let axis = cur.u8()? as usize;
+    let axis_override = if has_axis {
+        if axis > 2 {
+            return Err("This CanSim session has an invalid bore axis.".into());
+        }
+        Some(axis)
+    } else {
+        None
+    };
+    let custom = if cur.u8()? != 0 {
+        Some(BlastDrive {
+            preset: AmmoPreset::Custom,
+            peak_pressure_pa: cur.f64()?,
+            gas_temp_k: cur.f64()?,
+            tau_s: cur.f64()?,
+            bore_diameter_m: cur.f64()?,
+            gamma: cur.f64()?,
+            barrel_in,
+            jet_speed_mps: cur.f64()?,
+        })
+    } else {
+        None
+    };
+    Ok(SimConfig {
+        mode,
+        quality,
+        slice,
+        ammo,
+        barrel_in,
+        custom,
+        mic_distance_m,
+        mic_angle_deg,
+        orient: OrientOptions {
+            flip_breech,
+            axis_override,
+        },
+        t_end_override: None,
+        max_steps: None,
+    })
+}
+
+fn write_can(out: &mut Vec<u8>, can: &SavedCan) -> Result<(), String> {
+    write_string(out, &can.stl_name)?;
+    for v in can.bbox_min.into_iter().chain(can.bbox_max) {
+        write_f32(out, v);
+    }
+    write_f32(out, can.length);
+    write_f32(out, can.od);
+    write_u8(out, can.axis_index as u8);
+    write_u8(out, can.breech_at_input_max as u8);
+    write_u8(out, can.flipped_by_user as u8);
+    write_result(out, &can.result)
+}
+
+fn read_can(cur: &mut Cursor<'_>) -> Result<SavedCan, String> {
+    let stl_name = cur.string()?;
+    let mut bbox_min = [0.0f32; 3];
+    let mut bbox_max = [0.0f32; 3];
+    for v in &mut bbox_min {
+        *v = cur.f32()?;
+    }
+    for v in &mut bbox_max {
+        *v = cur.f32()?;
+    }
+    Ok(SavedCan {
+        stl_name,
+        bbox_min,
+        bbox_max,
+        length: cur.f32()?,
+        od: cur.f32()?,
+        axis_index: cur.u8()? as usize,
+        breech_at_input_max: cur.u8()? != 0,
+        flipped_by_user: cur.u8()? != 0,
+        result: read_result(cur)?,
+    })
+}
+
+fn write_result(out: &mut Vec<u8>, result: &SimResult) -> Result<(), String> {
+    write_string(out, &result.name)?;
+    write_u32(out, result.steps as u32);
+    write_f64(out, result.t_end);
+    write_f64(out, result.wall_s);
+    write_string(out, &result.notes)?;
+    write_f64(out, result.mic_z);
+    write_f64(out, result.mic_r);
+    write_metrics(out, &result.metrics);
+    write_trace(out, &result.trace)?;
+    write_mask(out, &result.preview)?;
+    match &result.wall {
+        Some(wall) => {
+            write_u8(out, 1);
+            write_wall(out, wall)?;
+        }
+        None => write_u8(out, 0),
+    }
+    if result.frames.len() > MAX_FRAMES {
+        return Err("This run has too many frames to save.".into());
+    }
+    write_u32(out, result.frames.len() as u32);
+    for frame in &result.frames {
+        write_frame(out, frame)?;
+    }
+    Ok(())
+}
+
+fn read_result(cur: &mut Cursor<'_>) -> Result<SimResult, String> {
+    let name = cur.string()?;
+    let steps = cur.u32()? as usize;
+    let t_end = cur.f64()?;
+    let wall_s = cur.f64()?;
+    let notes = cur.string()?;
+    let mic_z = cur.f64()?;
+    let mic_r = cur.f64()?;
+    let metrics = read_metrics(cur)?;
+    let trace = read_trace(cur)?;
+    let preview = read_mask(cur)?;
+    let wall = if cur.u8()? != 0 {
+        Some(Arc::new(read_wall(cur)?))
+    } else {
+        None
+    };
+    let n = cur.u32()? as usize;
+    if n == 0 || n > MAX_FRAMES {
+        return Err("This CanSim session has an invalid frame count.".into());
+    }
+    let mut frames = Vec::with_capacity(n);
+    for _ in 0..n {
+        frames.push(read_frame(cur)?);
+    }
+    Ok(SimResult {
+        name,
+        frames,
+        preview,
+        trace,
+        metrics,
+        steps,
+        t_end,
+        wall_s,
+        notes,
+        mic_z,
+        mic_r,
+        wall,
+    })
+}
+
+fn write_metrics(out: &mut Vec<u8>, m: &Metrics) {
+    write_f64(out, m.peak_overpressure_pa);
+    write_f64(out, m.peak_spl_db);
+    write_f64(out, m.peak_swing_pa);
+    write_f64(out, m.peak_swing_db);
+    write_f64(out, m.a_sel_db);
+    write_f64(out, m.exit_jet_peak_mps);
+    write_f64(out, m.breech_impulse_pa_s);
+    write_f64(out, m.peak_breech_pa);
+}
+
+fn read_metrics(cur: &mut Cursor<'_>) -> Result<Metrics, String> {
+    Ok(Metrics {
+        peak_overpressure_pa: cur.f64()?,
+        peak_spl_db: cur.f64()?,
+        peak_swing_pa: cur.f64()?,
+        peak_swing_db: cur.f64()?,
+        a_sel_db: cur.f64()?,
+        exit_jet_peak_mps: cur.f64()?,
+        breech_impulse_pa_s: cur.f64()?,
+        peak_breech_pa: cur.f64()?,
+    })
+}
+
+fn write_trace(out: &mut Vec<u8>, trace: &Trace) -> Result<(), String> {
+    let n = trace.t.len();
+    if trace.p_mic.len() != n || trace.p_breech.len() != n || trace.v_exit.len() != n {
+        return Err("Waveform channels have different lengths.".into());
+    }
+    write_u32(out, n as u32);
+    for i in 0..n {
+        write_f64(out, trace.t[i]);
+        write_f64(out, trace.p_mic[i]);
+        write_f64(out, trace.p_breech[i]);
+        write_f64(out, trace.v_exit[i]);
+    }
+    Ok(())
+}
+
+fn read_trace(cur: &mut Cursor<'_>) -> Result<Trace, String> {
+    let n = cur.u32()? as usize;
+    if n > 2_000_000 {
+        return Err("This CanSim session waveform is too large.".into());
+    }
+    let mut trace = Trace::default();
+    for _ in 0..n {
+        trace.push(cur.f64()?, cur.f64()?, cur.f64()?, cur.f64()?);
+    }
+    Ok(trace)
+}
+
+fn write_mask(out: &mut Vec<u8>, mask: &Mask2D) -> Result<(), String> {
+    write_grid(out, mask.nz, mask.nr, mask.z0, mask.dz, mask.dr, &mask.solid)
+}
+
+fn read_mask(cur: &mut Cursor<'_>) -> Result<Mask2D, String> {
+    let (nz, nr, z0, dz, dr, solid) = read_grid(cur, MAX_CELLS)?;
+    Ok(Mask2D {
+        nz,
+        nr,
+        z0,
+        dz,
+        dr,
+        solid,
+    })
+}
+
+fn write_wall(out: &mut Vec<u8>, wall: &WallOverlay) -> Result<(), String> {
+    write_grid(out, wall.nz, wall.nr, wall.z0, wall.dz, wall.dr, &wall.solid)
+}
+
+fn read_wall(cur: &mut Cursor<'_>) -> Result<WallOverlay, String> {
+    let (nz, nr, z0, dz, dr, solid) = read_grid(cur, MAX_WALL_CELLS)?;
+    Ok(WallOverlay {
+        z0,
+        dz,
+        dr,
+        nz,
+        nr,
+        solid,
+    })
+}
+
+fn write_frame(out: &mut Vec<u8>, frame: &crate::viz::CutawayFrame) -> Result<(), String> {
+    write_grid(
+        out,
+        frame.nz,
+        frame.nr,
+        frame.z0,
+        frame.dz,
+        frame.dr,
+        &frame.solid,
+    )?;
+    write_f64(out, frame.t);
+    let n = frame.nz.saturating_mul(frame.nr);
+    for field in [
+        &frame.rho,
+        &frame.p,
+        &frame.u,
+        &frame.v,
+        &frame.speed,
+        &frame.mach,
+        &frame.temp,
+    ] {
+        if field.len() != n {
+            return Err("A simulation frame field does not match the grid.".into());
+        }
+        for v in field {
+            write_f32(out, *v);
+        }
+    }
+    Ok(())
+}
+
+fn read_frame(cur: &mut Cursor<'_>) -> Result<crate::viz::CutawayFrame, String> {
+    let (nz, nr, z0, dz, dr, solid) = read_grid(cur, MAX_CELLS)?;
+    let t = cur.f64()?;
+    let n = nz * nr;
+    let mut fields = Vec::with_capacity(7);
+    for _ in 0..7 {
+        let mut field = Vec::with_capacity(n);
+        for _ in 0..n {
+            field.push(cur.f32()?);
+        }
+        fields.push(field);
+    }
+    Ok(crate::viz::CutawayFrame {
+        nz,
+        nr,
+        z0,
+        dz,
+        dr,
+        solid,
+        rho: fields.remove(0),
+        p: fields.remove(0),
+        u: fields.remove(0),
+        v: fields.remove(0),
+        speed: fields.remove(0),
+        mach: fields.remove(0),
+        temp: fields.remove(0),
+        t,
+    })
+}
+
+fn write_grid(
+    out: &mut Vec<u8>,
+    nz: usize,
+    nr: usize,
+    z0: f32,
+    dz: f32,
+    dr: f32,
+    solid: &[bool],
+) -> Result<(), String> {
+    let n = nz.saturating_mul(nr);
+    if solid.len() != n {
+        return Err("A solid mask does not match its grid.".into());
+    }
+    write_u32(out, nz as u32);
+    write_u32(out, nr as u32);
+    write_f32(out, z0);
+    write_f32(out, dz);
+    write_f32(out, dr);
+    let mut packed = vec![0u8; n.div_ceil(8)];
+    for (i, bit) in solid.iter().enumerate() {
+        if *bit {
+            packed[i / 8] |= 1 << (i % 8);
+        }
+    }
+    out.extend_from_slice(&packed);
+    Ok(())
+}
+
+fn read_grid(cur: &mut Cursor<'_>, max_cells: usize) -> Result<(usize, usize, f32, f32, f32, Vec<bool>), String> {
+    let nz = cur.u32()? as usize;
+    let nr = cur.u32()? as usize;
+    let z0 = cur.f32()?;
+    let dz = cur.f32()?;
+    let dr = cur.f32()?;
+    let n = nz.saturating_mul(nr);
+    if nz == 0 || nr == 0 || n > max_cells {
+        return Err("This CanSim session has an invalid grid.".into());
+    }
+    let nbytes = n.div_ceil(8);
+    let packed = cur.bytes(nbytes)?;
+    let mut solid = vec![false; n];
+    for i in 0..n {
+        solid[i] = packed[i / 8] & (1 << (i % 8)) != 0;
+    }
+    Ok((nz, nr, z0, dz, dr, solid))
+}
+
+fn write_u8(out: &mut Vec<u8>, v: u8) {
+    out.push(v);
+}
+fn write_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn write_f32(out: &mut Vec<u8>, v: f32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn write_f64(out: &mut Vec<u8>, v: f64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn write_string(out: &mut Vec<u8>, s: &str) -> Result<(), String> {
+    if s.len() > 4096 {
+        return Err("A saved name is too long.".into());
+    }
+    write_u32(out, s.len() as u32);
+    out.extend_from_slice(s.as_bytes());
+    Ok(())
+}
+
+struct Cursor<'a> {
+    raw: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn bytes(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| "This CanSim session is truncated.".to_string())?;
+        if end > self.raw.len() {
+            return Err("This CanSim session is truncated.".into());
+        }
+        let slice = &self.raw[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.bytes(1)?[0])
+    }
+    fn u32(&mut self) -> Result<u32, String> {
+        let b = self.bytes(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn f32(&mut self) -> Result<f32, String> {
+        let b = self.bytes(4)?;
+        Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn f64(&mut self) -> Result<f64, String> {
+        let b = self.bytes(8)?;
+        Ok(f64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+    fn string(&mut self) -> Result<String, String> {
+        let n = self.u32()? as usize;
+        if n > 4096 {
+            return Err("This CanSim session has an invalid name.".into());
+        }
+        let b = self.bytes(n)?;
+        String::from_utf8(b.to_vec()).map_err(|_| "This CanSim session has an invalid name.".into())
+    }
+}
+
+fn mode_id(mode: SimMode) -> u8 {
+    match mode {
+        SimMode::Axisymmetric => 0,
+        SimMode::Full3D => 1,
+    }
+}
+fn mode_from(id: u8) -> Result<SimMode, String> {
+    match id {
+        0 => Ok(SimMode::Axisymmetric),
+        1 => Ok(SimMode::Full3D),
+        _ => Err("This CanSim session has an invalid solver mode.".into()),
+    }
+}
+fn quality_id(q: Quality) -> u8 {
+    match q {
+        Quality::Fast => 0,
+        Quality::Standard => 1,
+        Quality::High => 2,
+    }
+}
+fn quality_from(id: u8) -> Result<Quality, String> {
+    match id {
+        0 => Ok(Quality::Fast),
+        1 => Ok(Quality::Standard),
+        2 => Ok(Quality::High),
+        _ => Err("This CanSim session has an invalid quality preset.".into()),
+    }
+}
+fn slice_id(s: SliceMode) -> u8 {
+    match s {
+        SliceMode::Angle0 => 0,
+        SliceMode::Angle90 => 1,
+        SliceMode::AzimuthalAverage => 2,
+        SliceMode::OpenClip => 3,
+    }
+}
+fn slice_from(id: u8) -> Result<SliceMode, String> {
+    match id {
+        0 => Ok(SliceMode::Angle0),
+        1 => Ok(SliceMode::Angle90),
+        2 => Ok(SliceMode::AzimuthalAverage),
+        3 => Ok(SliceMode::OpenClip),
+        _ => Err("This CanSim session has an invalid slice mode.".into()),
+    }
+}
+fn ammo_id(a: AmmoPreset) -> u8 {
+    match a {
+        AmmoPreset::Lr22Quiet => 0,
+        AmmoPreset::Lr22Standard => 1,
+        AmmoPreset::Lr22HighVel => 2,
+        AmmoPreset::Mm9Sub147 => 3,
+        AmmoPreset::Mm9Super115 => 4,
+        AmmoPreset::Blk300Sub => 5,
+        AmmoPreset::Nato556 => 6,
+        AmmoPreset::Custom => 7,
+    }
+}
+fn ammo_from(id: u8) -> Result<AmmoPreset, String> {
+    match id {
+        0 => Ok(AmmoPreset::Lr22Quiet),
+        1 => Ok(AmmoPreset::Lr22Standard),
+        2 => Ok(AmmoPreset::Lr22HighVel),
+        3 => Ok(AmmoPreset::Mm9Sub147),
+        4 => Ok(AmmoPreset::Mm9Super115),
+        5 => Ok(AmmoPreset::Blk300Sub),
+        6 => Ok(AmmoPreset::Nato556),
+        7 => Ok(AmmoPreset::Custom),
+        _ => Err("This CanSim session has an invalid ammo preset.".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_load_roundtrip_keeps_single_and_compare_runs() {
+        self_test_session().expect("session roundtrip");
+    }
+
+    #[test]
+    fn truncated_session_returns_a_clear_error() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("cansim_selftest_bad.cansim");
+        fs::write(&path, b"not a cansim file").unwrap();
+        let err = load_session(&path).unwrap_err();
+        assert!(err.contains("not a CanSim session") || err.contains("truncated") || err.contains("Could not"));
+        let _ = fs::remove_file(&path);
+    }
+}

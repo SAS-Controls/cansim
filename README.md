@@ -23,6 +23,8 @@ The solver is a gas-only compressible Euler blast model (no moving bullet): a ti
 - CAD overlays: gunmetal walls, scale bar, timestamp, colorbar, virtual-mic marker, and a synced mic waveform
 - Virtual-mic waveform, positive peak overpressure (Pa and dB SPL), max |Δp| swing, A-weighted SEL estimate, exit-jet speed, breech backpressure impulse
 - Compare mode: Slot A vs Slot B with Δ dB
+- **Reset** clears the loaded cans and returns to idle without restarting
+- **Save Sim** / **Open Sim** store a finished single or Compare run as a `.cansim` file and reopen it with the same frames, metrics, and crisp walls
 - Export MP4 (H.264), PNG sequence, and CSV waveform
 
 ## Windows

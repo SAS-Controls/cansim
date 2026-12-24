@@ -8,6 +8,7 @@ use cansim::idle::{
     should_request_repaint, view_cache_needs_rebuild, view_cache_stamp, PreviewCacheKey,
     RepaintActivity,
 };
+use cansim::session::{load_session, save_session, SavedCan, SavedSession};
 use cansim::sim::{
     load_can, run_compare, run_simulation, wall_slice_for, Progress, Quality, SimConfig, SimMode,
     SimResult,
@@ -277,13 +278,14 @@ impl CanSimApp {
             None => false,
         };
         if !need_a && !need_b {
-            if key_a.is_none() {
+            // An opened .cansim keeps its wall mask even when the original STL path is gone.
+            if key_a.is_none() && self.result_a.is_none() {
                 self.can_a = None;
                 self.wall_a = None;
                 self.preview_tex = None;
                 self.preview_key_a = None;
             }
-            if key_b.is_none() {
+            if key_b.is_none() && self.result_b.is_none() {
                 self.can_b = None;
                 self.wall_b = None;
                 self.preview_b_tex = None;
@@ -610,6 +612,157 @@ impl CanSimApp {
         self.preview_key_b = None;
         self.view_stamp.clear();
         self.view_b_stamp.clear();
+    }
+
+    fn reset_all(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.running = false;
+        self.rx = None;
+        self.started = None;
+        self.progress = 0.0;
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        self.preview_rx = None;
+        self.export_rx = None;
+        self.exporting = false;
+        self.export_done = 0;
+        self.export_total = 0;
+        self.path_a = None;
+        self.path_b = None;
+        self.can_a = None;
+        self.can_b = None;
+        self.compare = false;
+        self.flip = false;
+        self.axis_override = None;
+        self.mode = SimMode::Axisymmetric;
+        self.quality = Quality::Standard;
+        self.slice = SliceMode::OpenClip;
+        self.ammo = AmmoPreset::Lr22Standard;
+        self.barrel_in = 16.0;
+        self.custom_p_bar = 16.3;
+        self.custom_t = 960.0;
+        self.custom_tau_ms = 1.25;
+        self.custom_bore_mm = 5.60;
+        self.mic_mm = 35.0;
+        self.mic_deg = 90.0;
+        self.live_frame = None;
+        self.live_frame_b = None;
+        self.live_slot = 'A';
+        self.result_a = None;
+        self.result_b = None;
+        self.delta = None;
+        self.play = false;
+        self.frame_idx = 0;
+        self.preview_tex = None;
+        self.preview_b_tex = None;
+        self.view_tex = None;
+        self.view_b_tex = None;
+        self.wall_a = None;
+        self.wall_b = None;
+        self.preview_key_a = None;
+        self.preview_key_b = None;
+        self.saved_path = None;
+        self.view_stamp.clear();
+        self.view_b_stamp.clear();
+        self.status = "IDLE  Drop an STL or click Browse.".into();
+    }
+
+    fn apply_config(&mut self, cfg: &SimConfig) {
+        self.mode = cfg.mode;
+        self.quality = cfg.quality;
+        self.slice = cfg.slice;
+        self.ammo = cfg.ammo;
+        self.barrel_in = cfg.barrel_in as f32;
+        self.mic_mm = (cfg.mic_distance_m * 1000.0) as f32;
+        self.mic_deg = cfg.mic_angle_deg as f32;
+        self.flip = cfg.orient.flip_breech;
+        self.axis_override = cfg.orient.axis_override;
+        if let Some(c) = &cfg.custom {
+            self.custom_p_bar = (c.peak_pressure_pa / 1.0e5) as f32;
+            self.custom_t = c.gas_temp_k as f32;
+            self.custom_tau_ms = (c.tau_s * 1.0e3) as f32;
+            self.custom_bore_mm = (c.bore_diameter_m * 1.0e3) as f32;
+        }
+    }
+
+    fn apply_session(&mut self, session: SavedSession) {
+        self.reset_all();
+        self.apply_config(&session.config);
+        self.compare = session.compare;
+        self.can_a = Some(session.a.loaded_can());
+        self.wall_a = session.a.result.wall.clone();
+        self.result_a = Some(session.a.result);
+        if let Some(b) = session.b {
+            self.can_b = Some(b.loaded_can());
+            self.wall_b = b.result.wall.clone();
+            self.result_b = Some(b.result);
+        }
+        self.delta = session.delta;
+        self.frame_idx = 0;
+        self.play = false;
+        self.progress = 1.0;
+        self.view_stamp.clear();
+        self.view_b_stamp.clear();
+        let name = self
+            .result_a
+            .as_ref()
+            .map(|r| r.name.as_str())
+            .unwrap_or("session");
+        self.status = format!("DONE  Opened {name}");
+    }
+
+    fn save_sim_dialog(&mut self) {
+        if self.running || self.result_a.is_none() {
+            self.status = "Run a simulation before saving.".into();
+            return;
+        }
+        let default = format!("{}.cansim", self.export_stem());
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("CanSim session", &["cansim"])
+            .set_file_name(&default)
+            .save_file()
+        else {
+            return;
+        };
+        let Some(result_a) = self.result_a.as_ref() else {
+            return;
+        };
+        let session = SavedSession {
+            config: self.config(),
+            compare: self.result_b.is_some(),
+            a: SavedCan::from_result(self.can_a.as_ref(), result_a),
+            b: self
+                .result_b
+                .as_ref()
+                .map(|b| SavedCan::from_result(self.can_b.as_ref(), b)),
+            delta: self.delta.clone(),
+        };
+        match save_session(&path, &session) {
+            Ok(()) => {
+                self.saved_path = Some(path.display().to_string());
+                self.status = format!("Saved sim to {}", path.display());
+            }
+            Err(e) => self.status = format!("Save Sim failed: {e}"),
+        }
+    }
+
+    fn open_sim_path(&mut self, path: &std::path::Path) {
+        if self.running {
+            self.stop.store(true, Ordering::Relaxed);
+        }
+        match load_session(path) {
+            Ok(session) => self.apply_session(session),
+            Err(e) => self.status = format!("Open Sim failed: {e}"),
+        }
+    }
+
+    fn open_sim_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("CanSim session", &["cansim"])
+            .pick_file()
+        else {
+            return;
+        };
+        self.open_sim_path(&path);
     }
 
     fn browse(&mut self, slot_b: bool) {
@@ -1016,12 +1169,13 @@ impl eframe::App for CanSimApp {
         ctx.input(|i| {
             if let Some(f) = i.raw.dropped_files.first() {
                 if let Some(path) = &f.path {
-                    if path
+                    let ext = path
                         .extension()
                         .and_then(|e| e.to_str())
-                        .unwrap_or("")
-                        .eq_ignore_ascii_case("stl")
-                    {
+                        .unwrap_or("");
+                    if ext.eq_ignore_ascii_case("cansim") {
+                        self.open_sim_path(path);
+                    } else if ext.eq_ignore_ascii_case("stl") {
                         if self.path_a.is_none() || !self.compare {
                             self.path_a = Some(path.clone());
                         } else if self.path_b.is_none() {
@@ -1083,7 +1237,7 @@ impl eframe::App for CanSimApp {
                         if self.running {
                             status_pill(ui, "RUNNING", STATUS_WARN);
                         } else if self.result_a.is_some() {
-                            status_pill(ui, "READY", STATUS_GOOD);
+                            status_pill(ui, "DONE", STATUS_GOOD);
                         } else {
                             status_pill(ui, "IDLE", TEXT_MUTED);
                         }
@@ -1129,10 +1283,36 @@ impl eframe::App for CanSimApp {
                                 self.compare = true;
                                 self.browse(true);
                             }
+                            if ghost_button(ui, "Reset")
+                                .on_hover_text("Stop any run and clear both cans, previews, frames, waveforms, and metrics so a new STL can be loaded.")
+                                .clicked()
+                            {
+                                self.reset_all();
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if ghost_button(ui, "Save Sim")
+                                .on_hover_text("Save the finished single or Compare run as a .cansim file, including frames, waveforms, metrics, and the crisp wall mask.")
+                                .clicked()
+                            {
+                                self.save_sim_dialog();
+                            }
+                            if ghost_button(ui, "Open Sim")
+                                .on_hover_text("Open a saved .cansim file and inspect the frames, charts, and exports without running the solver again.")
+                                .clicked()
+                            {
+                                self.open_sim_dialog();
+                            }
                         });
                         if let Some(p) = &self.path_a {
                             ui.label(
                                 RichText::new(p.file_name().and_then(|s| s.to_str()).unwrap_or("STL A"))
+                                    .size(11.0)
+                                    .color(TEXT_SECONDARY),
+                            );
+                        } else if let Some(can) = &self.can_a {
+                            ui.label(
+                                RichText::new(&can.name)
                                     .size(11.0)
                                     .color(TEXT_SECONDARY),
                             );
@@ -1960,6 +2140,10 @@ fn help_guide(ui: &mut egui::Ui) {
     help_body(
         ui,
         "4. After the solve, play the frames, switch views, and export an MP4, PNG, or CSV. Load STL B and enable Compare A vs B to screen two designs together.",
+    );
+    help_body(
+        ui,
+        "Save Sim writes the finished single or Compare run to a .cansim file. Open Sim reloads that file with the same frames, waveforms, metrics, and crisp walls, even if the original STL was moved. Reset stops any run and clears both cans so a new STL can be loaded.",
     );
 
     help_heading(ui, "Solver Modes");
