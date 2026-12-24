@@ -162,6 +162,7 @@ fn self_test() -> Result<(), String> {
     }
     self_test_mp4()?;
     crate::walls::self_test_cutaway_polarity()?;
+    crate::walls::self_test_six_hole_slice()?;
     crate::session::self_test_session()?;
     Ok(())
 }
@@ -226,6 +227,24 @@ fn headless(args: &[String]) -> Result<(), String> {
             "avg" | "average" => SliceMode::AzimuthalAverage,
             _ => SliceMode::OpenClip,
         };
+        if cfg.slice == SliceMode::Angle90 {
+            cfg.slice_angle_deg = 90.0;
+        } else if cfg.slice == SliceMode::Angle0 {
+            cfg.slice_angle_deg = 0.0;
+        }
+    }
+    if let Some(a) = arg_val(args, "--slice-angle") {
+        let deg: f32 = a.parse().map_err(|_| "bad --slice-angle")?;
+        cfg.slice_angle_deg = crate::mesh::clamp_slice_angle_deg(deg) as f64;
+        if cfg.slice != SliceMode::AzimuthalAverage && cfg.slice != SliceMode::OpenClip {
+            cfg.slice = if (cfg.slice_angle_deg - 90.0).abs() < 0.5 {
+                SliceMode::Angle90
+            } else {
+                SliceMode::Angle0
+            };
+        } else if cfg.slice == SliceMode::OpenClip {
+            cfg.slice = SliceMode::Angle0;
+        }
     }
     let out = PathBuf::from(arg_val(args, "--out").unwrap_or("out"));
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
@@ -329,11 +348,12 @@ pub fn e2e(out: &Path) -> Result<(), String> {
         let cfg = SimConfig::default();
         let preview = preview_can(&can, &cfg);
         let insert = crate::mesh::resolve_barrel_insert_m(&can, cfg.barrel_insert_m);
-        let wall = std::sync::Arc::new(crate::walls::build_wall_overlay_seated(
+        let wall = std::sync::Arc::new(crate::walls::build_wall_overlay_angled(
             &can,
             cfg.slice,
             cfg.drive().bore_radius() as f32,
             insert,
+            cfg.slice_angle(),
         ));
         let frame = crate::viz::frame_from_mask(&preview);
         let mut overlay = SceneOverlay::default();

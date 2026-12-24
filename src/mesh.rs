@@ -21,6 +21,46 @@ impl SliceMode {
             SliceMode::OpenClip => "Open clips",
         }
     }
+
+    /// Plane cuts, including the Open clips wall, follow `slice_angle_deg`.
+    pub fn uses_plane_angle(self) -> bool {
+        !matches!(self, SliceMode::AzimuthalAverage)
+    }
+}
+
+/// Keep a slice angle inside the 0°–359° control range.
+pub fn clamp_slice_angle_deg(deg: f32) -> f32 {
+    if !deg.is_finite() {
+        return 0.0;
+    }
+    let mut wrapped = deg % 360.0;
+    if wrapped < 0.0 {
+        wrapped += 360.0;
+    }
+    if wrapped >= 360.0 - 1.0e-4 {
+        0.0
+    } else {
+        wrapped.min(359.0)
+    }
+}
+
+/// Angle used for a plane cut. Older callers that only set Slice 90° still cut at 90°.
+pub fn plane_angle_for(mode: SliceMode, angle_deg: f32) -> f32 {
+    let angle = clamp_slice_angle_deg(angle_deg);
+    if mode == SliceMode::Angle90 && angle < 0.5 {
+        90.0
+    } else {
+        angle
+    }
+}
+
+/// Short canvas label, for example `SLICE 30°`.
+pub fn slice_angle_label(mode: SliceMode, angle_deg: f32) -> String {
+    if mode == SliceMode::AzimuthalAverage {
+        "AZIMUTHAL".into()
+    } else {
+        format!("SLICE {:.0}°", plane_angle_for(mode, angle_deg))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -653,16 +693,29 @@ impl Mask2D {
 }
 
 pub fn extract_cutaway(grid: &Grid3, mode: SliceMode) -> Mask2D {
+    let angle = if mode == SliceMode::Angle90 { 90.0 } else { 0.0 };
+    extract_cutaway_angled(grid, mode, angle)
+}
+
+/// 2D wall mask from the STL voxel grid.
+///
+/// Plane modes sample the cross-section at `angle_deg` around the bore.
+/// Open clips and azimuthal average keep their circumferential rules.
+pub fn extract_cutaway_angled(grid: &Grid3, mode: SliceMode, angle_deg: f32) -> Mask2D {
     let nr = (grid.nx / 2).max(4);
     let nz = grid.nz;
     let mut solid = vec![false; nz * nr];
+    let angle = plane_angle_for(mode, angle_deg);
+    let th = angle.to_radians();
+    let (ct, st) = (th.cos(), th.sin());
     for iz in 0..nz {
         for ir in 0..nr {
             let r = (ir as f32 + 0.5) * grid.dx;
             let z = grid.origin[2] + (iz as f32 + 0.5) * grid.dx;
             let is_solid = match mode {
-                SliceMode::Angle0 => grid.sample_solid(r, 0.0, z) || grid.sample_solid(-r, 0.0, z),
-                SliceMode::Angle90 => grid.sample_solid(0.0, r, z) || grid.sample_solid(0.0, -r, z),
+                SliceMode::Angle0 | SliceMode::Angle90 => {
+                    grid.sample_solid(r * ct, r * st, z) || grid.sample_solid(-r * ct, -r * st, z)
+                }
                 SliceMode::AzimuthalAverage => {
                     let samples = 16;
                     let mut n_solid = 0;
@@ -723,12 +776,23 @@ pub fn preview_mask(can: &LoadedCan, bore_r: f32, mode: SliceMode) -> Mask2D {
 }
 
 pub fn preview_mask_seated(can: &LoadedCan, bore_r: f32, mode: SliceMode, insert_m: f32) -> Mask2D {
+    let angle = if mode == SliceMode::Angle90 { 90.0 } else { 0.0 };
+    preview_mask_seated_angled(can, bore_r, mode, insert_m, angle)
+}
+
+pub fn preview_mask_seated_angled(
+    can: &LoadedCan,
+    bore_r: f32,
+    mode: SliceMode,
+    insert_m: f32,
+    angle_deg: f32,
+) -> Mask2D {
     let r_max = can.od * 0.5 + 0.008;
     let domain = make_domain(can, 0.012, 0.020, r_max);
     let dx = (can.length / 420.0).clamp(0.00032, 0.00070);
     let mut grid = voxelize(can, &domain, dx, bore_r);
     seat_barrel_insert(&mut grid, can, bore_r, insert_m);
-    extract_cutaway(&grid, mode)
+    extract_cutaway_angled(&grid, mode, angle_deg)
 }
 
 fn point_tri_dist(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {

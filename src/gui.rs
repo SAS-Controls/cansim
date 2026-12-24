@@ -6,7 +6,9 @@ use cansim::idle::{
     should_request_repaint, view_cache_needs_rebuild, view_cache_stamp, PreviewCacheKey,
     RepaintActivity,
 };
-use cansim::mesh::{LoadedCan, OrientOptions, SliceMode};
+use cansim::mesh::{
+    clamp_slice_angle_deg, slice_angle_label, LoadedCan, OrientOptions, SliceMode,
+};
 use cansim::metrics::{CompareDelta, Metrics};
 use cansim::session::{load_session, save_session, SavedCan, SavedSession};
 use cansim::sim::{
@@ -90,6 +92,7 @@ pub struct CanSimApp {
     quality: Quality,
     slice: SliceMode,
     slice_plain: SliceMode,
+    slice_angle_deg: f32,
     ammo: AmmoPreset,
     barrel_in: f32,
     simulate_bullet: bool,
@@ -156,6 +159,7 @@ impl Default for CanSimApp {
             quality: Quality::Standard,
             slice: SliceMode::OpenClip,
             slice_plain: SliceMode::OpenClip,
+            slice_angle_deg: 0.0,
             ammo: AmmoPreset::Lr22Standard,
             barrel_in: 16.0,
             simulate_bullet: true,
@@ -223,6 +227,7 @@ impl CanSimApp {
         cfg.mode = self.mode;
         cfg.quality = self.quality;
         cfg.slice = self.slice;
+        cfg.slice_angle_deg = clamp_slice_angle_deg(self.slice_angle_deg) as f64;
         cfg.ammo = self.ammo;
         cfg.barrel_in = self.barrel_in as f64;
         cfg.simulate_bullet = self.simulate_bullet;
@@ -255,7 +260,11 @@ impl CanSimApp {
             path.display().to_string(),
             self.flip,
             self.axis_override,
-            self.slice.label(),
+            format!(
+                "{}|{:.0}",
+                self.slice.label(),
+                clamp_slice_angle_deg(self.slice_angle_deg)
+            ),
             self.config().drive().bore_radius() as f32,
             self.mode == SimMode::Axisymmetric,
             insert_m,
@@ -323,6 +332,7 @@ impl CanSimApp {
         let path_b = if need_b { self.path_b.clone() } else { None };
         let orient = self.orient();
         let slice = self.slice;
+        let slice_angle = clamp_slice_angle_deg(self.slice_angle_deg);
         let bore = self.config().drive().bore_radius() as f32;
         let cfg = self.config();
         let insert_a = if self.thread_auto_a {
@@ -341,8 +351,12 @@ impl CanSimApp {
         let (tx, rx) = mpsc::channel();
         self.preview_rx = Some(rx);
         thread::spawn(move || {
-            let a = path_a.map(|p| build_preview_slot(&p, &orient, slice, bore, &cfg, insert_a));
-            let b = path_b.map(|p| build_preview_slot(&p, &orient, slice, bore, &cfg, insert_b));
+            let a = path_a.map(|p| {
+                build_preview_slot(&p, &orient, slice, slice_angle, bore, &cfg, insert_a)
+            });
+            let b = path_b.map(|p| {
+                build_preview_slot(&p, &orient, slice, slice_angle, bore, &cfg, insert_b)
+            });
             let _ = tx.send(PreviewMsg::Ready {
                 gen,
                 key_a,
@@ -382,13 +396,16 @@ impl CanSimApp {
                         slot.can.od * 1000.0
                     );
                     self.preview_tex = Some(Self::texture_from_rgb(ctx, "preview", &slot.image));
-                    self.wall_a = slot.wall;
+                    self.wall_a = slot.wall.clone();
                     self.can_a = Some(slot.can);
                     if self.thread_auto_a {
                         self.thread_mm_a = slot.insert_m * 1000.0;
                         self.thread_auto_a = false;
                     }
                     self.preview_key_a = self.slot_key(&self.path_a, self.thread_mm_a, false);
+                    if let Some(result) = self.result_a.as_mut() {
+                        result.wall = slot.wall.clone();
+                    }
                     self.view_stamp.clear();
                 }
                 Err(e) => {
@@ -401,13 +418,16 @@ impl CanSimApp {
             match result {
                 Ok(slot) => {
                     self.preview_b_tex = Some(Self::texture_from_rgb(ctx, "previewb", &slot.image));
-                    self.wall_b = slot.wall;
+                    self.wall_b = slot.wall.clone();
                     self.can_b = Some(slot.can);
                     if self.thread_auto_b {
                         self.thread_mm_b = slot.insert_m * 1000.0;
                         self.thread_auto_b = false;
                     }
                     self.preview_key_b = self.slot_key(&self.path_b, self.thread_mm_b, false);
+                    if let Some(result) = self.result_b.as_mut() {
+                        result.wall = slot.wall.clone();
+                    }
                     self.view_b_stamp.clear();
                     if self.can_a.is_some() {
                         self.status = format!(
@@ -667,6 +687,51 @@ impl CanSimApp {
         self.view_b_stamp.clear();
     }
 
+    fn slice_is_plane(&self) -> bool {
+        matches!(self.slice, SliceMode::Angle0 | SliceMode::Angle90)
+    }
+
+    fn set_plane_angle(&mut self, angle_deg: f32) {
+        self.slice_angle_deg = clamp_slice_angle_deg(angle_deg);
+        self.slice = if (self.slice_angle_deg - 90.0).abs() < 0.5 {
+            SliceMode::Angle90
+        } else {
+            SliceMode::Angle0
+        };
+        self.slice_plain = self.slice;
+        self.invalidate_preview();
+        self.apply_slice_to_results();
+    }
+
+    fn apply_slice_to_results(&mut self) {
+        let angle = clamp_slice_angle_deg(self.slice_angle_deg);
+        let mut need_rerun = false;
+        let mut resliced = false;
+        if let Some(result) = self.result_a.as_mut() {
+            if result.volumes.is_some() {
+                resliced |= result.reslice_3d(angle);
+            } else if (result.solved_slice_angle_deg - angle).abs() > 0.5 {
+                need_rerun = true;
+            }
+        }
+        if let Some(result) = self.result_b.as_mut() {
+            if result.volumes.is_some() {
+                resliced |= result.reslice_3d(angle);
+            } else if (result.solved_slice_angle_deg - angle).abs() > 0.5 {
+                need_rerun = true;
+            }
+        }
+        if resliced {
+            self.status = format!("Re-sliced 3D cutaway at {angle:.0}°");
+        } else if need_rerun {
+            self.status = format!(
+                "Slice {angle:.0}°. Re-run to solve the fluid on this cut. Saved frames stay on the original slice."
+            );
+        }
+        self.view_stamp.clear();
+        self.view_b_stamp.clear();
+    }
+
     fn reset_all(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.running = false;
@@ -690,6 +755,7 @@ impl CanSimApp {
         self.quality = Quality::Standard;
         self.slice = SliceMode::OpenClip;
         self.slice_plain = SliceMode::OpenClip;
+        self.slice_angle_deg = 0.0;
         self.ammo = AmmoPreset::Lr22Standard;
         self.barrel_in = 16.0;
         self.simulate_bullet = true;
@@ -732,6 +798,7 @@ impl CanSimApp {
         if cfg.slice != SliceMode::AzimuthalAverage {
             self.slice_plain = cfg.slice;
         }
+        self.slice_angle_deg = clamp_slice_angle_deg(cfg.slice_angle());
         self.ammo = cfg.ammo;
         self.barrel_in = cfg.barrel_in as f32;
         self.simulate_bullet = cfg.simulate_bullet;
@@ -984,23 +1051,24 @@ impl CanSimApp {
     }
 
     fn compare_slot_title(&self, slot: char) -> String {
+        let slice = slice_angle_label(self.slice, self.slice_angle_deg);
         if !self.running || self.result_b.is_some() {
             return if slot == 'B' {
-                "Can B".into()
+                format!("Can B   {slice}")
             } else {
-                "Can A".into()
+                format!("Can A   {slice}")
             };
         }
         if slot == 'A' {
             if self.live_slot == 'B' {
-                "CAN A   DONE".into()
+                format!("CAN A   DONE   {slice}")
             } else {
-                "CAN A   RUNNING".into()
+                format!("CAN A   RUNNING   {slice}")
             }
         } else if self.live_slot == 'B' || self.live_frame_b.is_some() {
-            "CAN B   RUNNING".into()
+            format!("CAN B   RUNNING   {slice}")
         } else {
-            "CAN B   QUEUED".into()
+            format!("CAN B   QUEUED   {slice}")
         }
     }
 
@@ -1071,7 +1139,10 @@ impl CanSimApp {
                 .or_else(|| self.wall_a.clone())
         };
         SceneOverlay {
-            title: title.to_string(),
+            title: format!(
+                "{title}   {}",
+                slice_angle_label(self.slice, self.slice_angle_deg)
+            ),
             mic_z,
             mic_r,
             wave_t,
@@ -1101,6 +1172,7 @@ fn build_preview_slot(
     path: &std::path::Path,
     orient: &OrientOptions,
     slice: SliceMode,
+    slice_angle: f32,
     bore: f32,
     cfg: &SimConfig,
     insert_m: f32,
@@ -1113,15 +1185,20 @@ fn build_preview_slot(
     };
     // 2D and 3D both draw the crisp STL cutaway. 3D uses the midplane that
     // matches the solver slice so the idle preview and the live frame agree.
-    let wall = Arc::new(cansim::walls::build_wall_overlay_seated(
+    let wall = Arc::new(cansim::walls::build_wall_overlay_angled(
         &can,
         wall_slice_for(cfg.mode, slice),
         bore,
         insert,
+        slice_angle,
     ));
     let frame = frame_from_wall(&wall);
     let mut overlay = SceneOverlay::default();
-    overlay.title = format!("{}   Cutaway preview", can.name);
+    overlay.title = format!(
+        "{}   Cutaway preview   {}",
+        can.name,
+        slice_angle_label(slice, slice_angle)
+    );
     overlay.wall = Some(wall.clone());
     let image = render_scene(&frame, ColorMap::OpenFoamPro, true, &overlay);
     Ok(PreviewSlot {
@@ -1763,15 +1840,84 @@ impl eframe::App for CanSimApp {
                                                 SliceMode::Angle90 => "Literal flat cut through the true axis center, Y-Z.",
                                                 SliceMode::AzimuthalAverage => "",
                                             };
-                                            let selected = self.slice == s;
+                                            let selected = match s {
+                                                SliceMode::OpenClip => self.slice == SliceMode::OpenClip,
+                                                SliceMode::Angle0 => {
+                                                    self.slice_is_plane()
+                                                        && self.slice_angle_deg < 0.5
+                                                }
+                                                SliceMode::Angle90 => {
+                                                    self.slice_is_plane()
+                                                        && (self.slice_angle_deg - 90.0).abs() < 0.5
+                                                }
+                                                SliceMode::AzimuthalAverage => false,
+                                            };
                                             if ui
                                                 .selectable_label(selected, s.label())
                                                 .on_hover_text(tip)
                                                 .clicked()
                                             {
-                                                self.slice = s;
-                                                self.slice_plain = s;
-                                                self.invalidate_preview();
+                                                match s {
+                                                    SliceMode::Angle0 => self.set_plane_angle(0.0),
+                                                    SliceMode::Angle90 => self.set_plane_angle(90.0),
+                                                    _ => {
+                                                        self.slice = s;
+                                                        self.slice_plain = s;
+                                                        self.invalidate_preview();
+                                                        self.apply_slice_to_results();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+                                    let angle_tip = "Rotate the cutaway around the bore so the slice passes through ports, clips, or bypass holes. 2D Axi solves the STL cross-section at this angle.";
+                                    let prev_angle = self.slice_angle_deg;
+                                    let angle_txt = format!("{:.0}°", self.slice_angle_deg);
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized(
+                                            Vec2::new(72.0, 22.0),
+                                            egui::Label::new(
+                                                RichText::new("Slice angle")
+                                                    .size(12.0)
+                                                    .color(TEXT_SECONDARY),
+                                            ),
+                                        )
+                                        .on_hover_text(angle_tip);
+                                        let readout_w = 42.0;
+                                        let slider_w =
+                                            (ui.available_width() - readout_w - 6.0).max(72.0);
+                                        ui.spacing_mut().slider_width = slider_w;
+                                        ui.add(
+                                            egui::Slider::new(&mut self.slice_angle_deg, 0.0..=359.0)
+                                                .step_by(1.0)
+                                                .show_value(false),
+                                        )
+                                        .on_hover_text(angle_tip);
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(angle_txt)
+                                                        .size(12.0)
+                                                        .color(TEXT_PRIMARY),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    if (self.slice_angle_deg - prev_angle).abs() > 0.1 {
+                                        self.set_plane_angle(self.slice_angle_deg);
+                                    }
+                                    ui.horizontal_wrapped(|ui| {
+                                        for preset in [0.0f32, 30.0, 45.0, 60.0, 90.0] {
+                                            let selected = self.slice_is_plane()
+                                                && (self.slice_angle_deg - preset).abs() < 0.5;
+                                            let label = format!("{preset:.0}°");
+                                            if ui
+                                                .selectable_label(selected, label)
+                                                .on_hover_text(angle_tip)
+                                                .clicked()
+                                            {
+                                                self.set_plane_angle(preset);
                                             }
                                         }
                                     });
@@ -1801,9 +1947,11 @@ impl eframe::App for CanSimApp {
                                         );
                                     } else {
                                         ui.label(
-                                            RichText::new("3D cutaway uses a midplane slice.")
-                                                .size(11.0)
-                                                .color(TEXT_MUTED),
+                                            RichText::new(
+                                                "3D cutaway uses a midplane slice. Drag Slice angle to line up ports.",
+                                            )
+                                            .size(11.0)
+                                            .color(TEXT_MUTED),
                                         );
                                     }
                                     ui.add_space(4.0);
@@ -2631,7 +2779,7 @@ fn help_guide(ui: &mut egui::Ui) {
     );
     help_body(
         ui,
-        "Open clips, Slice 0 deg, and Slice 90 deg draw one flat cut through the true axis center, so threads and baffle throats stay sharp. Azimuthal average is a 360 degree circumferential average of the solid wall.",
+        "Open clips, Slice 0 deg, and Slice 90 deg draw one flat cut through the true axis center, so threads and baffle throats stay sharp. Slice angle rotates that cut from 0 deg to 359 deg, so you can line the plane up with ports or bypass holes before Run. Azimuthal average is a 360 degree circumferential average of the solid wall.",
     );
 
     help_heading(ui, "Virtual Mic Placement");

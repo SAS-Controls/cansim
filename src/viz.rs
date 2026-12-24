@@ -1,6 +1,203 @@
 //! ParaView-style colormaps, numerical Schlieren, and engineering overlays.
 
 use crate::gas::{sound_speed, Prim, GAMMA_AIR, P_AMB};
+
+/// Compact 3D snapshot used to re-slice a finished 3D run without solving again.
+#[derive(Clone, Debug)]
+pub struct VolumeSnap {
+    pub nx: usize,
+    pub ny: usize,
+    pub nz: usize,
+    pub dx: f32,
+    pub origin: [f32; 3],
+    pub t: f64,
+    pub gamma: f64,
+    pub solid: Vec<bool>,
+    pub rho: Vec<f32>,
+    pub p: Vec<f32>,
+    pub u: Vec<f32>,
+    pub v: Vec<f32>,
+    pub w: Vec<f32>,
+}
+
+impl VolumeSnap {
+    pub fn from_field(field: &crate::euler3d::Field3D, gamma: f64, t: f64) -> Self {
+        let n = field.w.len();
+        let mut rho = vec![0.0f32; n];
+        let mut p = vec![0.0f32; n];
+        let mut u = vec![0.0f32; n];
+        let mut v = vec![0.0f32; n];
+        let mut wvel = vec![0.0f32; n];
+        for (i, prim) in field.w.iter().enumerate() {
+            rho[i] = prim.rho as f32;
+            p[i] = prim.p as f32;
+            u[i] = prim.u as f32;
+            v[i] = prim.v as f32;
+            wvel[i] = prim.w as f32;
+        }
+        Self {
+            nx: field.nx,
+            ny: field.ny,
+            nz: field.nz,
+            dx: field.dx as f32,
+            origin: [
+                field.origin[0] as f32,
+                field.origin[1] as f32,
+                field.origin[2] as f32,
+            ],
+            t,
+            gamma,
+            solid: field.solid.clone(),
+            rho,
+            p,
+            u,
+            v,
+            w: wvel,
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.solid.len()
+            + (self.rho.len() + self.p.len() + self.u.len() + self.v.len() + self.w.len()) * 4
+    }
+
+    fn idx(&self, i: usize, j: usize, k: usize) -> usize {
+        (k * self.ny + j) * self.nx + i
+    }
+
+    fn sample(&self, x: f32, y: f32, z: f32) -> (Prim, bool) {
+        let i = (((x - self.origin[0]) / self.dx).floor() as isize).clamp(0, self.nx as isize - 1)
+            as usize;
+        let j = (((y - self.origin[1]) / self.dx).floor() as isize).clamp(0, self.ny as isize - 1)
+            as usize;
+        let k = (((z - self.origin[2]) / self.dx).floor() as isize).clamp(0, self.nz as isize - 1)
+            as usize;
+        let id = self.idx(i, j, k);
+        (
+            Prim {
+                rho: self.rho[id] as f64,
+                u: self.u[id] as f64,
+                v: self.v[id] as f64,
+                w: self.w[id] as f64,
+                p: self.p[id] as f64,
+            },
+            self.solid[id],
+        )
+    }
+
+    /// Re-cut this snapshot onto the display plane at `angle_deg`.
+    pub fn cut(&self, angle_deg: f32) -> CutawayFrame {
+        let angle = crate::mesh::clamp_slice_angle_deg(angle_deg);
+        let center_x = (((0.0 - self.origin[0]) / self.dx).floor() as isize)
+            .clamp(0, self.nx as isize - 1) as usize;
+        let nr = (self.nx - center_x).max(1);
+        let nz = self.nz;
+        let n = nz * nr;
+        let mut solid = vec![false; n];
+        let mut rho = vec![0.0f32; n];
+        let mut p = vec![0.0f32; n];
+        let mut u = vec![0.0f32; n];
+        let mut v = vec![0.0f32; n];
+        let mut speed = vec![0.0f32; n];
+        let mut mach = vec![0.0f32; n];
+        let mut temp = vec![0.0f32; n];
+        let th = angle.to_radians();
+        let (ct, st) = (th.cos(), th.sin());
+        let axis_aligned_0 = angle < 0.5;
+        let axis_aligned_90 = (angle - 90.0).abs() < 0.5;
+        let center_y = (((0.0 - self.origin[1]) / self.dx).floor() as isize)
+            .clamp(0, self.ny as isize - 1) as usize;
+        for k in 0..nz {
+            for ir in 0..nr {
+                let id = k * nr + ir;
+                let (prim, is_solid, radial) = if axis_aligned_0 {
+                    let i = (center_x + ir).min(self.nx - 1);
+                    let sid = self.idx(i, center_y, k);
+                    (
+                        Prim {
+                            rho: self.rho[sid] as f64,
+                            u: self.u[sid] as f64,
+                            v: self.v[sid] as f64,
+                            w: self.w[sid] as f64,
+                            p: self.p[sid] as f64,
+                        },
+                        self.solid[sid],
+                        self.u[sid],
+                    )
+                } else if axis_aligned_90 {
+                    let j = (center_y + ir).min(self.ny - 1);
+                    let sid = self.idx(center_x, j, k);
+                    (
+                        Prim {
+                            rho: self.rho[sid] as f64,
+                            u: self.u[sid] as f64,
+                            v: self.v[sid] as f64,
+                            w: self.w[sid] as f64,
+                            p: self.p[sid] as f64,
+                        },
+                        self.solid[sid],
+                        self.v[sid],
+                    )
+                } else {
+                    let r = (ir as f32 + 0.5) * self.dx;
+                    let z = self.origin[2] + (k as f32 + 0.5) * self.dx;
+                    let (prim, is_solid) = self.sample(r * ct, r * st, z);
+                    let radial = prim.u as f32 * ct + prim.v as f32 * st;
+                    (prim, is_solid, radial)
+                };
+                solid[id] = is_solid;
+                rho[id] = prim.rho as f32;
+                p[id] = prim.p as f32;
+                u[id] = prim.w as f32;
+                v[id] = radial;
+                speed[id] = prim.speed() as f32;
+                mach[id] = prim.mach(self.gamma) as f32;
+                temp[id] = crate::gas::temperature(prim.rho, prim.p) as f32;
+            }
+        }
+        CutawayFrame {
+            nz,
+            nr,
+            z0: self.origin[2],
+            dz: self.dx,
+            dr: self.dx,
+            solid,
+            rho,
+            p,
+            u,
+            v,
+            speed,
+            mach,
+            temp,
+            t: self.t,
+            bullet_nose_m: None,
+            bullet_len_m: 0.0,
+            bullet_radius_m: 0.0,
+        }
+    }
+}
+
+fn sample_field3(field: &crate::euler3d::Field3D, x: f64, y: f64, z: f64) -> (Prim, bool) {
+    let i = (((x - field.origin[0]) / field.dx).floor() as isize).clamp(0, field.nx as isize - 1)
+        as usize;
+    let j = (((y - field.origin[1]) / field.dx).floor() as isize).clamp(0, field.ny as isize - 1)
+        as usize;
+    let k = (((z - field.origin[2]) / field.dx).floor() as isize).clamp(0, field.nz as isize - 1)
+        as usize;
+    let id = field.idx(i, j, k);
+    (field.w[id], field.solid[id])
+}
+
+/// Keep 3D re-slice snapshots inside this memory budget.
+pub const VOLUME_SNAP_BUDGET: usize = 160 * 1024 * 1024;
+
+/// Pick a snapshot stride so about `frames` cuts fit in the budget.
+pub fn volume_snap_stride(cells: usize, frames: usize) -> usize {
+    let per = cells.saturating_mul(21).max(1);
+    let fit = (VOLUME_SNAP_BUDGET / per).max(1);
+    let frames = frames.max(1);
+    frames.div_ceil(fit).max(1)
+}
 use image::{Rgb, RgbImage};
 use rayon::prelude::*;
 
@@ -346,6 +543,74 @@ impl CutawayFrame {
             z0: field.origin[2] as f32,
             dz: dx as f32,
             dr: dx as f32,
+            solid,
+            rho,
+            p,
+            u,
+            v,
+            speed,
+            mach,
+            temp,
+            t,
+            bullet_nose_m: None,
+            bullet_len_m: 0.0,
+            bullet_radius_m: 0.0,
+        }
+    }
+
+    /// Radial half of a 3D cut at `angle_deg` around the bore.
+    /// 0° and 90° keep the original axis-aligned midplane walk.
+    pub fn from_3d_cut_angle(
+        field: &crate::euler3d::Field3D,
+        gamma: f64,
+        t: f64,
+        angle_deg: f32,
+    ) -> Self {
+        let angle = crate::mesh::clamp_slice_angle_deg(angle_deg);
+        if angle < 0.5 {
+            return Self::from_3d_cut(field, gamma, t, false);
+        }
+        if (angle - 90.0).abs() < 0.5 {
+            return Self::from_3d_cut(field, gamma, t, true);
+        }
+        let axis = Self::from_3d_cut(field, gamma, t, false);
+        let nr = axis.nr;
+        let nz = field.nz;
+        let n = nz * nr;
+        let mut solid = vec![false; n];
+        let mut rho = vec![0.0f32; n];
+        let mut p = vec![0.0f32; n];
+        let mut u = vec![0.0f32; n];
+        let mut v = vec![0.0f32; n];
+        let mut speed = vec![0.0f32; n];
+        let mut mach = vec![0.0f32; n];
+        let mut temp = vec![0.0f32; n];
+        let th = (angle as f64).to_radians();
+        let (ct, st) = (th.cos(), th.sin());
+        for k in 0..nz {
+            let z = field.origin[2] + (k as f64 + 0.5) * field.dx;
+            for ir in 0..nr {
+                let r = (ir as f64 + 0.5) * field.dx;
+                let x = r * ct;
+                let y = r * st;
+                let id = k * nr + ir;
+                let (w, is_solid) = sample_field3(field, x, y, z);
+                solid[id] = is_solid;
+                rho[id] = w.rho as f32;
+                p[id] = w.p as f32;
+                u[id] = w.w as f32;
+                v[id] = (w.u * ct + w.v * st) as f32;
+                speed[id] = w.speed() as f32;
+                mach[id] = w.mach(gamma) as f32;
+                temp[id] = crate::gas::temperature(w.rho, w.p) as f32;
+            }
+        }
+        Self {
+            nz,
+            nr,
+            z0: field.origin[2] as f32,
+            dz: field.dx as f32,
+            dr: field.dx as f32,
             solid,
             rho,
             p,
@@ -1827,6 +2092,7 @@ fn glyph5x7(ch: char) -> [u8; 5] {
         ')' => [0x00, 0x41, 0x22, 0x1C, 0x00],
         '%' => [0x23, 0x13, 0x08, 0x64, 0x62],
         '|' => [0x00, 0x00, 0x7F, 0x00, 0x00],
+        '°' => [0x00, 0x06, 0x09, 0x09, 0x06],
         _ => [0x00, 0x00, 0x00, 0x00, 0x00],
     }
 }

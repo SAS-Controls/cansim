@@ -16,7 +16,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"CANSIM01";
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
+const VERSION_THREAD: u32 = 3;
 const VERSION_BULLET: u32 = 2;
 const VERSION_LEGACY: u32 = 1;
 const MAX_DECOMPRESSED: u64 = 768 * 1024 * 1024;
@@ -127,7 +128,11 @@ pub fn load_session(path: &Path) -> Result<SavedSession, String> {
     dec.read_exact(&mut ver)
         .map_err(|_| "This CanSim session is truncated.".to_string())?;
     let version = u32::from_le_bytes(ver);
-    if version != VERSION && version != VERSION_BULLET && version != VERSION_LEGACY {
+    if version != VERSION
+        && version != VERSION_THREAD
+        && version != VERSION_BULLET
+        && version != VERSION_LEGACY
+    {
         return Err(format!(
             "This CanSim session uses format {version}, and this build reads format {VERSION}."
         ));
@@ -185,6 +190,9 @@ fn assert_same(a: &SavedSession, b: &SavedSession) -> Result<(), String> {
     }
     if (a.a.barrel_insert_m - b.a.barrel_insert_m).abs() > 1e-6 {
         return Err("session thread depth changed".into());
+    }
+    if (a.config.slice_angle_deg - b.config.slice_angle_deg).abs() > 1e-3 {
+        return Err("session slice angle changed".into());
     }
     if a.a.result.frames[0].bullet_x_mm() != b.a.result.frames[0].bullet_x_mm() {
         return Err("session bullet position changed".into());
@@ -289,6 +297,8 @@ fn synthetic_can(name: &str, spl: f64, wall_r: f32) -> SavedCan {
         mic_z: 0.18,
         mic_r: 0.035,
         wall: Some(Arc::new(wall)),
+        volumes: None,
+        solved_slice_angle_deg: 0.0,
     };
     let _ = wall_r;
     SavedCan {
@@ -331,6 +341,10 @@ fn write_session(out: &mut Vec<u8>, session: &SavedSession) -> Result<(), String
             .unwrap_or(0.0);
         write_f32(out, insert_b.clamp(0.0, crate::mesh::BARREL_INSERT_MAX_M));
     }
+    write_f32(
+        out,
+        crate::mesh::clamp_slice_angle_deg(session.config.slice_angle_deg as f32),
+    );
     Ok(())
 }
 
@@ -358,7 +372,7 @@ fn read_session(raw: &[u8], version: u32) -> Result<SavedSession, String> {
         (None, None)
     };
     let mut b = b;
-    if version >= VERSION {
+    if version >= VERSION_THREAD {
         a.barrel_insert_m = cur.f32()?.clamp(0.0, crate::mesh::BARREL_INSERT_MAX_M);
         if let Some(can_b) = b.as_mut() {
             can_b.barrel_insert_m = cur.f32()?.clamp(0.0, crate::mesh::BARREL_INSERT_MAX_M);
@@ -376,6 +390,21 @@ fn read_session(raw: &[u8], version: u32) -> Result<SavedSession, String> {
         }
         config.barrel_insert_m = 0.0;
         config.barrel_insert_b_m = 0.0;
+    }
+    if version >= VERSION {
+        config.slice_angle_deg = crate::mesh::clamp_slice_angle_deg(cur.f32()?) as f64;
+    } else {
+        // Older sessions stored only the named slice. Slice 90° reopens at 90°.
+        config.slice_angle_deg = if config.slice == SliceMode::Angle90 {
+            90.0
+        } else {
+            0.0
+        };
+    }
+    let solved = config.slice_angle();
+    a.result.solved_slice_angle_deg = solved;
+    if let Some(can_b) = b.as_mut() {
+        can_b.result.solved_slice_angle_deg = solved;
     }
     if cur.pos != raw.len() {
         return Err("This CanSim session has trailing data.".into());
@@ -472,6 +501,7 @@ fn read_config(cur: &mut Cursor<'_>) -> Result<SimConfig, String> {
         simulate_bullet: false,
         barrel_insert_m: 0.0,
         barrel_insert_b_m: 0.0,
+        slice_angle_deg: 0.0,
     })
 }
 
@@ -577,6 +607,8 @@ fn read_result(cur: &mut Cursor<'_>, version: u32) -> Result<SimResult, String> 
         mic_z,
         mic_r,
         wall,
+        volumes: None,
+        solved_slice_angle_deg: 0.0,
     })
 }
 
@@ -979,6 +1011,26 @@ mod tests {
         let old = load_session(&legacy).expect("load legacy");
         assert_eq!(old.a.barrel_insert_m, 0.0);
         assert_eq!(old.config.barrel_insert_m, 0.0);
+        assert_eq!(old.config.slice_angle_deg, 0.0);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&legacy);
+    }
+
+    #[test]
+    fn slice_angle_roundtrip_and_legacy_default() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("cansim_selftest_slice_angle.cansim");
+        let mut session = synthetic_session(false);
+        session.config.slice = SliceMode::Angle0;
+        session.config.slice_angle_deg = 30.0;
+        save_session(&path, &session).expect("save slice angle");
+        let loaded = load_session(&path).expect("load slice angle");
+        assert!((loaded.config.slice_angle_deg - 30.0).abs() < 1e-3);
+
+        let legacy = dir.join("cansim_selftest_slice_angle_legacy.cansim");
+        save_legacy_v1(&legacy, &synthetic_session(false)).expect("save legacy");
+        let old = load_session(&legacy).expect("load legacy slice");
+        assert_eq!(old.config.slice_angle_deg, 0.0);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&legacy);
     }

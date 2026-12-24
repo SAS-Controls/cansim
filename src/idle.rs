@@ -8,7 +8,7 @@
 ///
 /// Window size is intentionally absent: resizing only rescales the cached
 /// texture. STL voxelization and the CAD wall mask stay put until the path,
-/// orientation, slice, bore, or solver mode changes.
+/// orientation, slice, slice angle, bore, or solver mode changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreviewCacheKey {
     pub path: String,

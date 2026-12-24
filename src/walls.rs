@@ -4,7 +4,7 @@
 //! mesh axis center, so baffle cones and threads draw as CAD edges instead of
 //! voxel stairs or an azimuthal smear.
 
-use crate::mesh::{LoadedCan, SliceMode};
+use crate::mesh::{plane_angle_for, LoadedCan, SliceMode};
 use crate::stl::Tri;
 use rayon::prelude::*;
 use std::collections::{HashMap, VecDeque};
@@ -70,6 +70,18 @@ pub fn build_wall_overlay_seated(
     bore_r: f32,
     insert_m: f32,
 ) -> WallOverlay {
+    let angle = if mode == SliceMode::Angle90 { 90.0 } else { 0.0 };
+    build_wall_overlay_angled(can, mode, bore_r, insert_m, angle)
+}
+
+/// Crisp wall mask for one plane cut at `angle_deg` around the bore axis.
+pub fn build_wall_overlay_angled(
+    can: &LoadedCan,
+    mode: SliceMode,
+    bore_r: f32,
+    insert_m: f32,
+    angle_deg: f32,
+) -> WallOverlay {
     let z0 = can.bbox.min[2] - STUB;
     let z1 = can.bbox.max[2] + 0.004;
     let r_max = can.od * 0.5 + 0.003;
@@ -80,16 +92,16 @@ pub fn build_wall_overlay_seated(
     let mut solid = vec![false; nz * nr];
 
     match mode {
-        // One flat cut through the true axis center. Slice 0° and Open clips
-        // use the plane y = cy, with radial coordinate x - cx.
-        SliceMode::Angle0 | SliceMode::OpenClip => {
-            fill_plane_slice(can, 1, z0, dz, dr, nz, nr, &mut solid);
-        }
-        SliceMode::Angle90 => fill_plane_slice(can, 0, z0, dz, dr, nz, nr, &mut solid),
         SliceMode::AzimuthalAverage => {
             fill_azimuth_rule(can, mode, z0, dz, dr, nz, nr, &mut solid);
             // Azimuthal winding can leave 0.08 mm pinholes. The plane slice stays crisp.
             close_mask(&mut solid, nz, nr, 2);
+        }
+        // One flat cut through the true axis center, rotated by Slice angle.
+        // 0° is the X-Z plane and 90° is the Y-Z plane.
+        SliceMode::Angle0 | SliceMode::Angle90 | SliceMode::OpenClip => {
+            let angle = plane_angle_for(mode, angle_deg);
+            fill_plane_slice_angle(can, angle, z0, dz, dr, nz, nr, &mut solid);
         }
     }
     paint_stub(can, bore_r, insert_m, z0, dz, dr, nz, nr, &mut solid);
@@ -184,9 +196,9 @@ fn axis_center(can: &LoadedCan) -> (f32, f32) {
     (c[0], c[1])
 }
 
-fn fill_plane_slice(
+fn fill_plane_slice_angle(
     can: &LoadedCan,
-    plane_axis: usize,
+    angle_deg: f32,
     z0: f32,
     dz: f32,
     dr: f32,
@@ -197,11 +209,11 @@ fn fill_plane_slice(
     // Slice the true bbox/axis center. STLs are often stored in the positive
     // octant, so the plane is not the world origin.
     let (cx, cy) = axis_center(can);
-    let plane = if plane_axis == 1 { cy } else { cx };
-    let radial_origin = if plane_axis == 1 { cx } else { cy };
+    let th = angle_deg.to_radians();
+    let (ct, st) = (th.cos(), th.sin());
     let mut segs: Vec<([f32; 2], [f32; 2])> = Vec::new();
     for t in &can.tris {
-        if let Some((a, b)) = tri_plane_segment(t, plane_axis, plane, radial_origin) {
+        if let Some((a, b)) = tri_plane_segment_angle(t, cx, cy, ct, st) {
             if let Some(seg) = clip_positive_radial(a, b) {
                 segs.push(seg);
             }
@@ -516,20 +528,24 @@ fn flood_slice_air(barrier: &[bool], nz: usize, nr: usize, solid: &mut [bool]) {
     }
 }
 
-fn tri_plane_segment(
+/// Intersect a triangle with the plane through `(cx, cy)` whose radial axis is
+/// `(cos, sin)`. Returns the segment as `[z, radial]`.
+fn tri_plane_segment_angle(
     t: &Tri,
-    plane_axis: usize,
-    plane: f32,
-    radial_origin: f32,
+    cx: f32,
+    cy: f32,
+    ct: f32,
+    st: f32,
 ) -> Option<([f32; 2], [f32; 2])> {
     let pts = [t.a, t.b, t.c];
-    let radial_axis = if plane_axis == 1 { 0 } else { 1 };
+    let signed = |p: [f32; 3]| -(p[0] - cx) * st + (p[1] - cy) * ct;
+    let radial = |p: [f32; 3]| (p[0] - cx) * ct + (p[1] - cy) * st;
     let mut hits: Vec<[f32; 2]> = Vec::with_capacity(2);
     for i in 0..3 {
         let p = pts[i];
         let q = pts[(i + 1) % 3];
-        let dp = p[plane_axis] - plane;
-        let dq = q[plane_axis] - plane;
+        let dp = signed(p);
+        let dq = signed(q);
         // Half-open: the shared vertex is owned by exactly one of the two edges.
         if (dp < 0.0) == (dq < 0.0) {
             continue;
@@ -540,8 +556,12 @@ fn tri_plane_segment(
             dp / (dp - dq)
         };
         let z = p[2] + u * (q[2] - p[2]);
-        let x = p[radial_axis] + u * (q[radial_axis] - p[radial_axis]) - radial_origin;
-        hits.push([z, x]);
+        let hit = [
+            p[0] + u * (q[0] - p[0]),
+            p[1] + u * (q[1] - p[1]),
+            z,
+        ];
+        hits.push([z, radial(hit)]);
     }
     if hits.len() != 2 {
         return None;
@@ -849,6 +869,187 @@ pub(crate) fn synthetic_suppressor() -> LoadedCan {
         breech_at_input_max: false,
         flipped_by_user: false,
     }
+}
+
+/// Hollow baffle disc with six radial bypass holes, one every 60°.
+///
+/// Hole centers sit at 30°, 90°, 150°, 210°, 270°, and 330°, so a 0° cut
+/// lands on solid wall and a 30° cut passes through open holes.
+pub fn synthetic_six_hole_baffle() -> LoadedCan {
+    use crate::stl::{BBox, Tri};
+    let r_bore = 0.0055f32;
+    let r_out = 0.0160f32;
+    let z0 = 0.0100f32;
+    let z1 = 0.0160f32;
+    let zmid = 0.0130f32;
+    let hole_r = 0.0023f32;
+    let holes = [30.0f32, 90.0, 150.0, 210.0, 270.0, 330.0];
+    let n_theta = 144usize;
+    let n_z = 28usize;
+    let n_hole = 28usize;
+
+    let in_hole = |radius: f32, th: f32, z: f32| -> bool {
+        let x = radius * th.cos();
+        let y = radius * th.sin();
+        for deg in holes {
+            let a = deg.to_radians();
+            let (ct, st) = (a.cos(), a.sin());
+            // Distance from the radial hole axis through the origin.
+            let along = x * ct + y * st;
+            if along < r_bore - hole_r || along > r_out + hole_r {
+                continue;
+            }
+            let px = x - along * ct;
+            let py = y - along * st;
+            let pz = z - zmid;
+            if px * px + py * py + pz * pz <= hole_r * hole_r {
+                return true;
+            }
+        }
+        false
+    };
+
+    let mut tris = Vec::new();
+    let push_quad = |tris: &mut Vec<Tri>, a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]| {
+        tris.push(Tri {
+            n: [0.0, 0.0, 1.0],
+            a,
+            b,
+            c,
+        });
+        tris.push(Tri {
+            n: [0.0, 0.0, 1.0],
+            a,
+            b: c,
+            c: d,
+        });
+    };
+
+    // Outer and inner cylinders, with the hole mouths left open for the tubes.
+    for &(radius, outward) in &[(r_out, true), (r_bore, false)] {
+        for iz in 0..n_z {
+            let za = z0 + (z1 - z0) * iz as f32 / n_z as f32;
+            let zb = z0 + (z1 - z0) * (iz + 1) as f32 / n_z as f32;
+            let zc = 0.5 * (za + zb);
+            for it in 0..n_theta {
+                let t0 = std::f32::consts::TAU * it as f32 / n_theta as f32;
+                let t1 = std::f32::consts::TAU * (it + 1) as f32 / n_theta as f32;
+                let tc = 0.5 * (t0 + t1);
+                if in_hole(radius, tc, zc) {
+                    continue;
+                }
+                let p = |th: f32, z: f32| [radius * th.cos(), radius * th.sin(), z];
+                if outward {
+                    push_quad(&mut tris, p(t0, za), p(t1, za), p(t1, zb), p(t0, zb));
+                } else {
+                    push_quad(&mut tris, p(t0, za), p(t0, zb), p(t1, zb), p(t1, za));
+                }
+            }
+        }
+    }
+
+    // Annular end faces. Radial holes do not pierce these caps.
+    let n_rad = 10usize;
+    for &(z, up) in &[(z0, false), (z1, true)] {
+        for ir in 0..n_rad {
+            let ra = r_bore + (r_out - r_bore) * ir as f32 / n_rad as f32;
+            let rb = r_bore + (r_out - r_bore) * (ir + 1) as f32 / n_rad as f32;
+            for it in 0..n_theta {
+                let t0 = std::f32::consts::TAU * it as f32 / n_theta as f32;
+                let t1 = std::f32::consts::TAU * (it + 1) as f32 / n_theta as f32;
+                let p = |r: f32, th: f32| [r * th.cos(), r * th.sin(), z];
+                if up {
+                    push_quad(&mut tris, p(ra, t0), p(rb, t0), p(rb, t1), p(ra, t1));
+                } else {
+                    push_quad(&mut tris, p(ra, t0), p(ra, t1), p(rb, t1), p(rb, t0));
+                }
+            }
+        }
+    }
+
+    // Hole tubes from the bore wall to the outside.
+    for deg in holes {
+        let a = deg.to_radians();
+        let (ct, st) = (a.cos(), a.sin());
+        // Local frame: radial axis, and two perpendiculars.
+        let ux = -st;
+        let uy = ct;
+        for ir in 0..12 {
+            let r0 = r_bore + (r_out - r_bore) * ir as f32 / 12.0;
+            let r1 = r_bore + (r_out - r_bore) * (ir + 1) as f32 / 12.0;
+            for ih in 0..n_hole {
+                let p0 = std::f32::consts::TAU * ih as f32 / n_hole as f32;
+                let p1 = std::f32::consts::TAU * (ih + 1) as f32 / n_hole as f32;
+                let pt = |r: f32, ph: f32| {
+                    let ox = hole_r * ph.cos();
+                    let oy = hole_r * ph.sin();
+                    [
+                        r * ct + ox * ux,
+                        r * st + ox * uy,
+                        zmid + oy,
+                    ]
+                };
+                // Inward winding so the tube interior stays air.
+                push_quad(
+                    &mut tris,
+                    pt(r0, p0),
+                    pt(r0, p1),
+                    pt(r1, p1),
+                    pt(r1, p0),
+                );
+            }
+        }
+    }
+
+    LoadedCan {
+        name: "six-hole-baffle".into(),
+        tris,
+        bbox: BBox {
+            min: [-r_out, -r_out, z0],
+            max: [r_out, r_out, z1],
+        },
+        length: z1 - z0,
+        od: r_out * 2.0,
+        axis_index: 2,
+        breech_at_input_max: false,
+        flipped_by_user: false,
+    }
+}
+
+/// 0° must hit the wall between holes; 30° must cut through a bypass hole.
+pub fn self_test_six_hole_slice() -> Result<(), String> {
+    let can = synthetic_six_hole_baffle();
+    let z = 0.0130;
+    let r_hole = 0.0110;
+    let wall0 = build_wall_overlay_angled(&can, SliceMode::Angle0, 0.0028, 0.0, 0.0);
+    let wall30 = build_wall_overlay_angled(&can, SliceMode::Angle0, 0.0028, 0.0, 30.0);
+    if !wall0.sample(z, r_hole) {
+        return Err("0° slice missed the solid wall between bypass holes".into());
+    }
+    if wall30.sample(z, r_hole) {
+        return Err("30° slice did not cut through the open bypass hole".into());
+    }
+    if wall0.sample(z, 0.0004) || wall30.sample(z, 0.0004) {
+        return Err("six-hole baffle bore inverted to solid".into());
+    }
+
+    let r_max = can.od * 0.5 + 0.008;
+    let domain = crate::mesh::make_domain(&can, 0.004, 0.004, r_max);
+    let grid = crate::mesh::voxelize(&can, &domain, 0.00055, 0.0028);
+    let mask0 = crate::mesh::extract_cutaway_angled(&grid, SliceMode::Angle0, 0.0);
+    let mask30 = crate::mesh::extract_cutaway_angled(&grid, SliceMode::Angle0, 30.0);
+    let solid_at = |mask: &crate::mesh::Mask2D, radius: f32| -> bool {
+        let iz = (((z - mask.z0) / mask.dz).floor() as i32).clamp(0, mask.nz as i32 - 1) as usize;
+        let ir = ((radius / mask.dr).floor() as i32).clamp(0, mask.nr as i32 - 1) as usize;
+        mask.is_solid(iz, ir)
+    };
+    if !solid_at(&mask0, r_hole) {
+        return Err("0° solver slice missed the solid wall between bypass holes".into());
+    }
+    if solid_at(&mask30, r_hole) {
+        return Err("30° solver slice did not cut through the open bypass hole".into());
+    }
+    Ok(())
 }
 
 /// Fast polarity check: chamber and bore stay air, the tube wall stays solid.
@@ -1185,6 +1386,29 @@ mod tests {
                 !wall.sample(0.1672, 0.0020),
                 "{}: no hairline across the muzzle bore",
                 mode.label()
+            );
+        }
+    }
+
+    #[test]
+    fn six_hole_baffle_slice_hits_wall_at_0_and_hole_at_30() {
+        self_test_six_hole_slice().expect("six-hole slice");
+        let can = synthetic_six_hole_baffle();
+        let z = 0.0130;
+        let r_hole = 0.0110;
+        // The other five holes sit on the same 60° spacing.
+        for angle in [30.0, 90.0, 150.0, 210.0, 270.0, 330.0] {
+            let wall = build_wall_overlay_angled(&can, SliceMode::Angle0, 0.0028, 0.0, angle);
+            assert!(
+                !wall.sample(z, r_hole),
+                "{angle}° should cut through a bypass hole"
+            );
+        }
+        for angle in [0.0, 60.0, 120.0, 180.0, 240.0, 300.0] {
+            let wall = build_wall_overlay_angled(&can, SliceMode::Angle0, 0.0028, 0.0, angle);
+            assert!(
+                wall.sample(z, r_hole),
+                "{angle}° should land on solid wall between holes"
             );
         }
     }

@@ -4,7 +4,8 @@ use crate::ammo::{AmmoPreset, BlastDrive};
 use crate::axi::AxiSolver;
 use crate::euler3d::Euler3D;
 use crate::mesh::{
-    extract_cutaway, make_domain, voxelize, LoadedCan, OrientOptions, SliceMode,
+    extract_cutaway_angled, make_domain, plane_angle_for, voxelize, LoadedCan, OrientOptions,
+    SliceMode,
 };
 use crate::metrics::{CompareDelta, Metrics, Trace};
 use crate::stl::load_stl;
@@ -51,6 +52,8 @@ pub struct SimConfig {
     pub mode: SimMode,
     pub quality: Quality,
     pub slice: SliceMode,
+    /// Plane-cut angle around the bore, 0°–359°. Older sessions default to 0°.
+    pub slice_angle_deg: f64,
     pub ammo: AmmoPreset,
     pub barrel_in: f64,
     pub custom: Option<BlastDrive>,
@@ -74,6 +77,7 @@ impl Default for SimConfig {
             mode: SimMode::Axisymmetric,
             quality: Quality::Standard,
             slice: SliceMode::OpenClip,
+            slice_angle_deg: 0.0,
             ammo: AmmoPreset::Lr22Standard,
             barrel_in: 16.0,
             custom: None,
@@ -98,6 +102,10 @@ impl SimConfig {
         }
         BlastDrive::from_preset(self.ammo, self.barrel_in)
     }
+
+    pub fn slice_angle(&self) -> f32 {
+        plane_angle_for(self.slice, self.slice_angle_deg as f32)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -115,6 +123,57 @@ pub struct SimResult {
     pub mic_r: f64,
     /// High-resolution STL wall mask for display. Solver grid is unchanged.
     pub wall: Option<std::sync::Arc<crate::walls::WallOverlay>>,
+    /// Lightweight 3D snapshots for live re-slice. Not written to `.cansim`.
+    pub volumes: Option<std::sync::Arc<Vec<crate::viz::VolumeSnap>>>,
+    /// Slice angle used for the stored fluid frames.
+    pub solved_slice_angle_deg: f32,
+}
+
+impl SimResult {
+    /// Re-cut stored 3D snapshots onto `angle_deg`. Returns false when this
+    /// result only has a 2D slice and a new solve is required.
+    pub fn reslice_3d(&mut self, angle_deg: f32) -> bool {
+        let Some(volumes) = self.volumes.as_ref() else {
+            return false;
+        };
+        if volumes.is_empty() || self.frames.is_empty() {
+            return false;
+        }
+        let angle = crate::mesh::clamp_slice_angle_deg(angle_deg);
+        for frame in &mut self.frames {
+            let snap = nearest_volume(volumes, frame.t);
+            let bullet = (
+                frame.bullet_nose_m,
+                frame.bullet_len_m,
+                frame.bullet_radius_m,
+            );
+            let t = frame.t;
+            let mut cut = snap.cut(angle);
+            cut.t = t;
+            cut.bullet_nose_m = bullet.0;
+            cut.bullet_len_m = bullet.1;
+            cut.bullet_radius_m = bullet.2;
+            *frame = cut;
+        }
+        self.solved_slice_angle_deg = angle;
+        true
+    }
+}
+
+fn nearest_volume<'a>(
+    volumes: &'a [crate::viz::VolumeSnap],
+    t: f64,
+) -> &'a crate::viz::VolumeSnap {
+    let mut best = 0usize;
+    let mut best_dt = (volumes[0].t - t).abs();
+    for (i, snap) in volumes.iter().enumerate().skip(1) {
+        let dt = (snap.t - t).abs();
+        if dt < best_dt {
+            best = i;
+            best_dt = dt;
+        }
+    }
+    &volumes[best]
 }
 
 #[derive(Clone, Debug)]
@@ -140,7 +199,13 @@ pub fn load_can(path: &Path, orient: &OrientOptions) -> Result<LoadedCan, String
 
 pub fn preview_can(can: &LoadedCan, cfg: &SimConfig) -> crate::mesh::Mask2D {
     let insert = crate::mesh::resolve_barrel_insert_m(can, cfg.barrel_insert_m);
-    crate::mesh::preview_mask_seated(can, cfg.drive().bore_radius() as f32, cfg.slice, insert)
+    crate::mesh::preview_mask_seated_angled(
+        can,
+        cfg.drive().bore_radius() as f32,
+        cfg.slice,
+        insert,
+        cfg.slice_angle(),
+    )
 }
 
 /// Slice used for the crisp display wall. 3D fluid frames are a midplane cut,
@@ -245,10 +310,13 @@ pub fn run_simulation(
     let mut trace = Trace::default();
     let mut steps = 0usize;
     let mut last_snap = 0.0f64;
+    let mut volumes: Vec<crate::viz::VolumeSnap> = Vec::new();
+    let mut volume_stride = 1usize;
+    let mut volume_i = 1usize;
 
     match cfg.mode {
         SimMode::Axisymmetric => {
-            let mut mask = extract_cutaway(&grid, cfg.slice);
+            let mut mask = extract_cutaway_angled(&grid, cfg.slice, cfg.slice_angle());
             let nr_need = ((r_max / dx).ceil() as usize).max(mask.nr);
             mask = crate::mesh::extend_mask_radius(&mask, nr_need);
             let mic_r = mic_r.min((mask.nr as f64 - 1.5) * mask.dr as f64);
@@ -329,11 +397,21 @@ pub fn run_simulation(
             if cfg.simulate_bullet {
                 solver.enable_bullet(bullet);
             }
-            let yz_plane = cfg.slice == SliceMode::Angle90;
+            let slice_angle = cfg.slice_angle();
+            volume_stride = crate::viz::volume_snap_stride(solver.field.w.len(), 110);
             {
-                let mut frame =
-                    CutawayFrame::from_3d_cut(&solver.field, solver.gamma, solver.t, yz_plane);
+                let mut frame = CutawayFrame::from_3d_cut_angle(
+                    &solver.field,
+                    solver.gamma,
+                    solver.t,
+                    slice_angle,
+                );
                 frame.set_bullet(solver.bullet_pose());
+                volumes.push(crate::viz::VolumeSnap::from_field(
+                    &solver.field,
+                    solver.gamma,
+                    solver.t,
+                ));
                 on_progress(Progress {
                     t: solver.t,
                     t_end,
@@ -371,9 +449,21 @@ pub fn run_simulation(
                     );
                 }
                 if solver.t - last_snap >= snap_every_t || solver.t >= t_end {
-                    let mut frame =
-                        CutawayFrame::from_3d_cut(&solver.field, solver.gamma, solver.t, yz_plane);
+                    let mut frame = CutawayFrame::from_3d_cut_angle(
+                        &solver.field,
+                        solver.gamma,
+                        solver.t,
+                        slice_angle,
+                    );
                     frame.set_bullet(solver.bullet_pose());
+                    if volume_i % volume_stride == 0 || solver.t >= t_end {
+                        volumes.push(crate::viz::VolumeSnap::from_field(
+                            &solver.field,
+                            solver.gamma,
+                            solver.t,
+                        ));
+                    }
+                    volume_i += 1;
                     on_progress(Progress {
                         t: solver.t,
                         t_end,
@@ -404,12 +494,19 @@ pub fn run_simulation(
     let metrics = trace.metrics();
     // Display mask only. Built after the solve so the CFD grid and step loop stay unchanged.
     // 3D uses the same crisp STL cutaway as 2D; the fluid slice stays on the matching midplane.
-    let wall = Some(std::sync::Arc::new(crate::walls::build_wall_overlay_seated(
+    let wall = Some(std::sync::Arc::new(crate::walls::build_wall_overlay_angled(
         &can,
         wall_slice_for(cfg.mode, cfg.slice),
         drive.bore_radius() as f32,
         insert_m,
+        cfg.slice_angle(),
     )));
+    let slice_note = format!(" | slice {:.0}°", cfg.slice_angle());
+    let volume_note = if cfg.mode == SimMode::Full3D && volume_stride > 1 {
+        format!(" | 3D re-slice uses every {volume_stride} frame")
+    } else {
+        String::new()
+    };
     Ok(SimResult {
         name: can.name,
         frames,
@@ -420,7 +517,7 @@ pub fn run_simulation(
         t_end,
         wall_s: t0.elapsed().as_secs_f64(),
         notes: format!(
-            "{} | {} | dx={:.2} mm | steps={} | t={:.2} ms",
+            "{} | {} | dx={:.2} mm | steps={} | t={:.2} ms{slice_note}{volume_note}",
             cfg.mode.label(),
             cfg.quality.label(),
             dx * 1000.0,
@@ -430,6 +527,12 @@ pub fn run_simulation(
         mic_z,
         mic_r,
         wall,
+        volumes: if volumes.is_empty() {
+            None
+        } else {
+            Some(std::sync::Arc::new(volumes))
+        },
+        solved_slice_angle_deg: cfg.slice_angle(),
     })
 }
 

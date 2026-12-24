@@ -21,6 +21,7 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 - **Simulate bullet**, on by default, with a copper bullet silhouette in the cutaway, 3-Panel, Compare, and exports. Gas-only remains available for older-run comparison
 - **Thread depth** seats the stub barrel inside the rear thread socket, so the blast chamber and bullet start at the barrel muzzle instead of the rear face
 - Cutaway modes: **Open clips**, **Slice 0°**, **Slice 90°**, and **Azimuthal average**
+- **Slice angle** rotates the cutaway from 0° to 359° so the plane can pass through ports, clips, or bypass holes before Run
 - Cutaway Preview, **Open clips**, **Slice 0°**, and **Slice 90°** draw one flat cut through the true axis center, so threads, baffle throats, and the muzzle bore stay sharp on off-origin STLs
 - Single-can cutaway fills a widescreen window without stretching millimetres. The mic waveform spans the full viewport under the image
 - Smooth masked bilinear rendering with a razor-sharp STL wall overlay, so baffle cones and threads stay crisp on top of the coarse solver grid
@@ -80,6 +81,7 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 | **Quality: Fast / Standard / High** | 2D cell size about 0.50 mm, 0.35 mm, and 0.25 mm. Crisp CAD walls render in all three. |
 | **View slice: Open clips** | Keeps clips, ports, and lattice passages open in the 2D cutaway. |
 | **Slice 0°** / **Slice 90°** | Literal flat X-Z or Y-Z cut through the suppressor. |
+| **Slice angle** | Continuous 0°–359° rotation of the cutaway around the bore. Presets: 0°, 30°, 45°, 60°, 90°. The canvas title shows the current angle, for example `SLICE 30°`. |
 | **Azimuthal avg** | 360° circumferential average of the solid wall. |
 | **Distance** | Range from the muzzle exit to the virtual mic. Default 35 mm. Keep it identical between cans. |
 | **Angle** | 0° is straight downrange in the jet. 90° is beside the muzzle and is the default. |
@@ -106,7 +108,7 @@ Absolute dB depends on the STL, the ammo and barrel assumptions, the mic placeme
 
 **Save Sim** writes the completed run, single or Compare, to a compressed `.cansim` file. The file stores:
 
-- Solver settings: ammo, barrel length, mode, quality, slice, mic distance and angle, and whether the bullet was simulated
+- Solver settings: ammo, barrel length, mode, quality, slice, slice angle, mic distance and angle, and whether the bullet was simulated
 - Per-frame bullet nose position when the bullet was on
 - STL name, bounds, and metadata
 - The crisp cutaway wall mask, so the reopened view keeps sharp walls even if the original STL was moved or deleted
@@ -145,7 +147,7 @@ CanSim --headless --stl mycan.stl --no-bullet --out out
 CanSim --help
 ```
 
-`--mic-dist` is the mic distance in millimetres. `--mic-angle` is the mic angle in degrees. `--no-bullet` turns off the moving bullet for a gas-only solve. `--self-test` checks the shock tube, axisymmetric conservation, MP4 writer, cutaway polarity, and `.cansim` round-trip without opening the window.
+`--mic-dist` is the mic distance in millimetres. `--mic-angle` is the mic angle in degrees. `--no-bullet` turns off the moving bullet for a gas-only solve. `--self-test` checks the shock tube, axisymmetric conservation, MP4 writer, cutaway polarity, the six-hole slice check, and `.cansim` round-trip without opening the window.
 
 ## Test STLs
 
@@ -158,6 +160,7 @@ Both files are stored threads-up (`Z = 180` breech, `Z = 0` muzzle). CanSim flip
 
 ## Changelog
 
+- **v0.2.16** — Slice angle rotates the cutaway from 0° to 359°. The preview updates while you drag, 2D Axi solves the STL cross-section at that angle, and a finished 3D run can re-slice without solving again. Older `.cansim` files reopen at 0°, or at 90° when they were saved as Slice 90°.
 - **v0.2.15** — The stub barrel seats inside the rear threads. Thread depth is measured from the STL, shown in Ballistics, and saved in `.cansim` files. Older sessions reopen with a flush rear face.
 - **v0.2.14** — Single-can view fills the widescreen pane. The cutaway keeps a 1:1 millimetre scale, unused far-field sky is cropped while the tube, mic, and plume stay in frame, and the mic waveform spans the full viewport width.
 - **v0.2.13** — Cutaway Preview, Open clips, Slice 0°, and Slice 90° use one flat slice through the true axis center. Thread teeth, baffle throats, and the muzzle bore stay open and sharp, including on STLs that are not centered at the origin.
