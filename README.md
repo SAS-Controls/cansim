@@ -28,9 +28,11 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 - Single-can cutaway fills a widescreen window without stretching millimetres. The mic waveform spans the full viewport under the image
 - Smooth masked bilinear rendering with a razor-sharp STL wall overlay, so baffle cones and threads stay crisp on top of the coarse solver grid
 - **Compare A vs B** with both cans on the same ammo, barrel, mic distance, and mic angle
+- **Saved comparison**: keep a finished can as a baseline, simulate a new STL against it, or open two `.cansim` files and play them side by side on one shared timestamp
 - **3-Panel** view that stacks three field modes at once. The slots start as Pressure, Velocity, and Schlieren, and each slot can be switched to any field mode
 - **Reset** stops a run and clears both cans so a new STL can be loaded without restarting
 - **Save Sim** / **Open Sim** store a finished single or Compare run as a `.cansim` file
+- **Keep Baseline**, **Open 2nd Sim**, and **Open Two Sims** reuse a saved run so the same can does not have to be solved again
 - Self-contained **H.264 MP4** export, plus PNG frames and CSV waveforms
 - Built-in **? Help** guide and hover tooltips on the controls
 - Numbered left sidebar with a pinned **Run** / **Stop** dock, so the solve controls stay visible at 1280×800
@@ -74,6 +76,11 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 | **Reset** | Stop any run and clear loaded STLs, previews, frames, waveforms, metrics, and Compare deltas. Status returns to **IDLE**. |
 | **Save Sim** | Write the finished single or Compare run to a `.cansim` file. |
 | **Open Sim** | Reopen a `.cansim` file in the viewer. Frames, charts, playback, and export work without the solver. |
+| **Keep Baseline** | Hold the current Can A result. The next **Run** solves only Can B and matches the saved frames to the live timestamp. |
+| **Open 2nd Sim** | Load a second `.cansim` into Can B and compare it with the current baseline. |
+| **Open Two Sims** | Open two saved simulations and compare them without solving again. |
+| **Close Compare** | Leave comparison mode and return to the single-can view. Can A stays loaded. |
+| **Stacked / Side by side** | Choose the Compare layout. Stacked keeps long suppressors readable; side by side places the cutaways in two columns. |
 | **Flip Breech / Muzzle** | Swap the ends if the cutaway shows the muzzle on the left. |
 | **Axis** | Auto uses the longest STL axis. X, Y, or Z forces the bore axis. |
 | **Load / Caliber** | Presets: `.22 LR` Quiet / Standard / High Velocity, `9mm` 147 gr subsonic, `9mm` 115 gr supersonic, `.300 BLK` subsonic, `5.56 NATO`, and Custom. Custom exposes peak pressure, gas temperature, blowdown time, and bore diameter. |
@@ -120,6 +127,8 @@ Absolute dB depends on the STL, the ammo and barrel assumptions, the mic placeme
 
 **Open Sim** loads that file straight into the **DONE** viewer. You can switch Pressure, Velocity, Schlieren, and 3-Panel, pick the field in each 3-Panel slot, scrub or play the animation, and export MP4, PNG, or CSV without running the solver again. A damaged or incompatible `.cansim` file shows an error in the status line. Files saved by v0.2.10 and v0.2.11 still open; those runs load as gas-only, with no bullet.
 
+To reuse a saved can as a baseline, open it, click **Keep Baseline**, load a new STL with **Browse B**, and click **Run**. CanSim solves only the new design and shows the saved frames at the live timestamp. After the new run finishes, Play, step, Loop, Speed, and the timeline keep both cans on the same physical time `t`. **Open 2nd Sim** or **Open Two Sims** does the same comparison with two saved files. Both panels share the current colormap. Each caption shows the can name, cartridge, mode, quality, and timestamp. A **Settings differ** badge appears when cartridge, barrel, 2D/3D mode, Fast/Standard/High, bullet, or mic placement do not match. The metrics strip lists both cans and the **B − A** deltas, including peak dB and breech pressure. **Close Compare** returns to the single-can view.
+
 ## Building from source
 
 Native release build:
@@ -163,6 +172,7 @@ Both files are stored threads-up (`Z = 180` breech, `Z = 0` muzzle). CanSim flip
 
 ## Changelog
 
+- **v0.2.20** — Saved simulations can be reused as a baseline. Keep a finished can, simulate a new STL against it, or open two `.cansim` files and compare them on one shared timestamp, with metric deltas and a settings-mismatch badge.
 - **v0.2.19** — The window title shows `CanSim v0.2.19`. Slice angle sits in its own Solver panel with a short note that it rotates the can to show different view angles. After a 3D run, that control re-cuts the stored volume during playback. Setting hover tooltips are larger, higher-contrast, and easier to read. The seated barrel is a true cylinder at the thread opening. It no longer widens into the blast chamber, auto-detect stops at the thread shoulder instead of a downstream taper, and the cutaway preview shows the barrel in a distinct color with a gold muzzle mark. Insertion depth updates live from the slider, a typed millimetre value, 1/2×28 and 5/8×24 presets, or a click on the preview.
 - **v0.2.18** — Playback Speed goes down to 0.02× on a logarithmic slider. Slow-motion values can be typed directly, live playback advances on the matching frame interval, and Export MP4 repeats frames so the clip stays a valid slow-motion movie.
 - **v0.2.17** — Rotated slices keep the outer shell, baffles, and white outline. The cutaway fills from every plane-triangle segment, including slightly open or T-junction meshes, instead of dropping any chain that fails to close.

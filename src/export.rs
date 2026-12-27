@@ -144,17 +144,24 @@ pub fn save_compare_mp4(
     if frames_a.is_empty() || frames_b.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no frames"));
     }
-    let n = frames_a.len().min(frames_b.len());
+    let times_a: Vec<f64> = frames_a.iter().map(|f| f.t).collect();
+    let times_b: Vec<f64> = frames_b.iter().map(|f| f.t).collect();
+    let timeline = crate::compare::merged_timeline(&times_a, &times_b);
+    let n = timeline.len().max(1);
     let target = 96usize;
     let step = (n / target).max(1);
     let indices: Vec<usize> = (0..n).step_by(step).collect();
     let total = indices.len().max(1);
     let mut images = Vec::with_capacity(indices.len());
     for (k, &i) in indices.iter().enumerate() {
-        let fb = &frames_b[i.min(frames_b.len() - 1)];
-        let canvas = crate::viz::SharedCanvas::for_frames(&frames_a[i], fb, 0.00010);
+        let t = timeline.get(i).copied().unwrap_or(0.0);
+        let ia_idx = crate::compare::frame_index_at_time(&times_a, t);
+        let ib_idx = crate::compare::frame_index_at_time(&times_b, t);
+        let fa = &frames_a[ia_idx.min(frames_a.len() - 1)];
+        let fb = &frames_b[ib_idx.min(frames_b.len() - 1)];
+        let canvas = crate::viz::SharedCanvas::for_frames(fa, fb, 0.00010);
         let ia = render_scene(
-            &frames_a[i],
+            fa,
             cmap,
             true,
             &SceneOverlay {
