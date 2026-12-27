@@ -1438,6 +1438,54 @@ mod tests {
     }
 
     #[test]
+    fn barrel_muzzle_z_is_strictly_monotonic_with_insertion_mm() {
+        let can = threaded_socket_can(0.019);
+        let bore = 0.0028f32;
+        let breech = can.bbox.min[2];
+        let depths_mm = [0.0_f32, 15.0, 20.0, 22.0, 25.0, 26.5, 27.0];
+        let mut prev_z = f32::NEG_INFINITY;
+        let mut prev_wall_z = f32::NEG_INFINITY;
+        for mm in depths_mm {
+            let insert = mm / 1000.0;
+            let z = barrel_muzzle_z(&can, insert);
+            assert!(
+                (z - (breech + insert)).abs() < 1e-6,
+                "{mm:.1} mm must place the muzzle exactly {mm:.1} mm past the breech face, got {:.4} mm",
+                (z - breech) * 1000.0
+            );
+            assert!(
+                z > prev_z,
+                "barrel muzzle Z must increase with insertion: {mm:.1} mm produced {z:.6}, previous {prev_z:.6}"
+            );
+            prev_z = z;
+
+            let wall = crate::walls::build_wall_overlay_angled(
+                &can,
+                SliceMode::Angle0,
+                bore,
+                insert,
+                0.0,
+            );
+            assert!(
+                (wall.muzzle_z - z).abs() < 1e-6,
+                "cutaway muzzle at {mm:.1} mm must match barrel_muzzle_z"
+            );
+            assert!(
+                wall.muzzle_z > prev_wall_z,
+                "cutaway muzzle Z must increase with insertion at {mm:.1} mm"
+            );
+            prev_wall_z = wall.muzzle_z;
+        }
+
+        let z20 = barrel_muzzle_z(&can, 0.020);
+        let z25 = barrel_muzzle_z(&can, 0.025);
+        let z265 = barrel_muzzle_z(&can, 0.0265);
+        let z27 = barrel_muzzle_z(&can, 0.027);
+        assert!(z20 < z25 && z25 < z265 && z265 < z27);
+        assert!((z27 - z20 - 0.007).abs() < 1e-6);
+    }
+
+    #[test]
     fn seated_stub_seals_the_rear_thread_socket() {
         let can = threaded_socket_can(0.019);
         let bore = 0.0028f32;

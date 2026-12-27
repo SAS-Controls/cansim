@@ -1,8 +1,8 @@
-# CanSim v0.2.20 User Guide
+# CanSim v0.2.21 User Guide
 
 How to set up CanSim, what every setting does, and how to choose between 2D and 3D and between the four quality levels.
 
-CanSim v0.2.20 · Windows 10/11 · Portable desktop app
+CanSim v0.2.21 · Windows 10/11 · Portable desktop app
 
 ## Contents
 
@@ -80,7 +80,7 @@ A closed, clean mesh gives the most reliable walls. The display can still draw s
 | --- | --- | --- |
 | Load / Caliber | .22 LR Standard Velocity (1070 fps) by default | Sets muzzle gas pressure, gas temperature, blowdown time, bore diameter, and bullet properties. |
 | Barrel | 3–20 in; default 16 in | Adjusts preset gas conditions and bullet speed. A shorter barrel gives higher pressure and a sharper blast; a longer barrel gives the gas more time to expand. |
-| Thread (Thread A in Compare) | 0–35 mm; measured from the STL | Sets how far the simulated barrel enters the rear thread socket. The blast chamber and bullet start at the end of this barrel. Set 0 if the barrel sits flush with the rear face. |
+| Thread (Thread A in Compare) | 0–35 mm; measured from the STL | Sets how far the simulated barrel enters the rear thread socket. 0 mm is flush with the breech face, and X mm places the barrel muzzle exactly X mm into the can. Type a value and press Enter, drag the slider, or pick a preset. The blast chamber and bullet start at the end of this barrel. |
 | Thread B | 0–35 mm; measured from Can B | Separate thread depth for Can B in Compare mode. |
 | Simulate bullet | On by default | Moves a rigid bullet along the bore. The bullet blocks each baffle hole as it passes and pushes a precursor wave ahead of it. High-pressure gas follows after the bullet base clears the barrel. Turn it off for a gas-only run or to match older CanSim versions. |
 
@@ -343,4 +343,4 @@ Command-line runs detect orientation and thread depth automatically. They have n
 
 ---
 
-Based on the CanSim v0.2.20 README and source code.
+Based on the CanSim v0.2.21 README and source code.

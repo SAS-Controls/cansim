@@ -7,7 +7,8 @@ use cansim::compare::{
 };
 use cansim::export::{save_compare_mp4, save_csv, save_mp4_with_trace, save_png};
 use cansim::idle::{
-    should_request_repaint, view_cache_needs_rebuild, view_cache_stamp, PreviewCacheKey,
+    parse_thread_mm, preview_job_is_current, rendered_insert_matches, should_request_repaint,
+    thread_mm_to_insert_m, view_cache_needs_rebuild, view_cache_stamp, PreviewCacheKey,
     RepaintActivity,
 };
 use cansim::mesh::{clamp_slice_angle_deg, slice_angle_label, LoadedCan, OrientOptions, SliceMode};
@@ -159,6 +160,11 @@ pub struct CanSimApp {
     cutaway_key_b: Option<String>,
     preview_key_a: Option<PreviewCacheKey>,
     preview_key_b: Option<PreviewCacheKey>,
+    /// Insertion depth actually painted into the current cutaway texture.
+    rendered_insert_a: Option<f32>,
+    rendered_insert_b: Option<f32>,
+    preview_job_key_a: Option<PreviewCacheKey>,
+    preview_job_key_b: Option<PreviewCacheKey>,
     preview_rx: Option<Receiver<PreviewMsg>>,
     preview_gen: u64,
     export_rx: Option<Receiver<ExportMsg>>,
@@ -239,6 +245,10 @@ impl Default for CanSimApp {
             cutaway_key_b: None,
             preview_key_a: None,
             preview_key_b: None,
+            rendered_insert_a: None,
+            rendered_insert_b: None,
+            preview_job_key_a: None,
+            preview_job_key_b: None,
             preview_rx: None,
             preview_gen: 0,
             export_rx: None,
@@ -274,12 +284,12 @@ impl CanSimApp {
         cfg.barrel_insert_m = if self.thread_auto_a {
             -1.0
         } else {
-            (self.thread_mm_a as f64 / 1000.0).clamp(0.0, 0.035)
+            thread_mm_to_insert_m(self.thread_mm_a) as f64
         };
         cfg.barrel_insert_b_m = if self.thread_auto_b {
             -1.0
         } else {
-            (self.thread_mm_b as f64 / 1000.0).clamp(0.0, 0.035)
+            thread_mm_to_insert_m(self.thread_mm_b) as f64
         };
         cfg.mic_distance_m = self.mic_mm as f64 / 1000.0;
         cfg.mic_angle_deg = self.mic_deg as f64;
@@ -323,7 +333,11 @@ impl CanSimApp {
         let path = path.as_ref()?;
         // Auto stays encoded as a negative insert. The slider shows the detected
         // millimetres, but filling that readout must not rebuild the cutaway.
-        let insert_m = if auto { -1.0 } else { insert_mm / 1000.0 };
+        let insert_m = if auto {
+            -1.0
+        } else {
+            thread_mm_to_insert_m(insert_mm)
+        };
         Some(PreviewCacheKey::new(
             path.display().to_string(),
             self.flip,
@@ -343,6 +357,25 @@ impl CanSimApp {
         self.preview_rx.is_some()
     }
 
+    fn live_preview_insert_m(&self, slot_b: bool) -> f32 {
+        if slot_b {
+            thread_mm_to_insert_m(self.thread_mm_b)
+        } else {
+            thread_mm_to_insert_m(self.thread_mm_a)
+        }
+    }
+
+    fn preview_insert_out_of_sync(&self) -> bool {
+        let stale_a = self.preview_tex.is_some()
+            && !self.thread_auto_a
+            && !rendered_insert_matches(self.rendered_insert_a, self.live_preview_insert_m(false));
+        let stale_b = self.compare
+            && self.preview_b_tex.is_some()
+            && !self.thread_auto_b
+            && !rendered_insert_matches(self.rendered_insert_b, self.live_preview_insert_m(true));
+        stale_a || stale_b
+    }
+
     fn preview_needs_rebuild(&self) -> bool {
         let key_a = self.slot_key(&self.path_a, self.thread_mm_a, self.thread_auto_a);
         let key_b = if self.compare {
@@ -358,25 +391,46 @@ impl CanSimApp {
             Some(key) => PreviewCacheKey::needs_rebuild(self.preview_key_b.as_ref(), key),
             None => false,
         };
-        need_a || need_b
+        need_a || need_b || self.preview_insert_out_of_sync()
     }
 
     fn refresh_preview(&mut self) {
-        if self.preview_rx.is_some() {
-            return;
-        }
         let key_a = self.slot_key(&self.path_a, self.thread_mm_a, self.thread_auto_a);
         let key_b = if self.compare {
             self.slot_key(&self.path_b, self.thread_mm_b, self.thread_auto_b)
         } else {
             None
         };
+        if self.preview_rx.is_some() {
+            // Thread depth can change while a reseat is still running. Abandon
+            // that job so its image cannot land under the newer millimetre value.
+            if self.preview_job_key_a != key_a || self.preview_job_key_b != key_b {
+                self.preview_gen = self.preview_gen.wrapping_add(1);
+            }
+            return;
+        }
         let need_a = match &key_a {
-            Some(key) => PreviewCacheKey::needs_rebuild(self.preview_key_a.as_ref(), key),
+            Some(key) => {
+                PreviewCacheKey::needs_rebuild(self.preview_key_a.as_ref(), key)
+                    || (!self.thread_auto_a
+                        && self.preview_tex.is_some()
+                        && !rendered_insert_matches(
+                            self.rendered_insert_a,
+                            self.live_preview_insert_m(false),
+                        ))
+            }
             None => false,
         };
         let need_b = match &key_b {
-            Some(key) => PreviewCacheKey::needs_rebuild(self.preview_key_b.as_ref(), key),
+            Some(key) => {
+                PreviewCacheKey::needs_rebuild(self.preview_key_b.as_ref(), key)
+                    || (!self.thread_auto_b
+                        && self.preview_b_tex.is_some()
+                        && !rendered_insert_matches(
+                            self.rendered_insert_b,
+                            self.live_preview_insert_m(true),
+                        ))
+            }
             None => false,
         };
         if !need_a && !need_b {
@@ -388,6 +442,7 @@ impl CanSimApp {
                 self.cutaway_key_a = None;
                 self.preview_tex = None;
                 self.preview_key_a = None;
+                self.rendered_insert_a = None;
             }
             if key_b.is_none() && self.result_b.is_none() {
                 self.can_b = None;
@@ -396,6 +451,7 @@ impl CanSimApp {
                 self.cutaway_key_b = None;
                 self.preview_b_tex = None;
                 self.preview_key_b = None;
+                self.rendered_insert_b = None;
             }
             return;
         }
@@ -420,12 +476,12 @@ impl CanSimApp {
         let insert_a = if self.thread_auto_a {
             -1.0
         } else {
-            self.thread_mm_a / 1000.0
+            thread_mm_to_insert_m(self.thread_mm_a)
         };
         let insert_b = if self.thread_auto_b {
             -1.0
         } else {
-            self.thread_mm_b / 1000.0
+            thread_mm_to_insert_m(self.thread_mm_b)
         };
         let cut_key = self.cutaway_cache_key(&self.path_a);
         let cut_key_b = self.cutaway_cache_key(&self.path_b);
@@ -441,6 +497,8 @@ impl CanSimApp {
         };
         self.preview_gen = self.preview_gen.wrapping_add(1);
         let gen = self.preview_gen;
+        self.preview_job_key_a = key_a.clone();
+        self.preview_job_key_b = key_b.clone();
         if !self.has_frames() {
             self.status = "Building cutaway preview...".into();
         }
@@ -498,37 +556,53 @@ impl CanSimApp {
             return;
         };
         self.preview_rx = None;
+        self.preview_job_key_a = None;
+        self.preview_job_key_b = None;
         if gen != self.preview_gen {
-            // A newer load superseded this job. Rebuild from the current paths.
+            // A newer load or Thread edit superseded this job. Rebuild from live inputs.
             self.preview_key_a = None;
             self.preview_key_b = None;
             return;
         }
+        let live_a = self.slot_key(&self.path_a, self.thread_mm_a, self.thread_auto_a);
+        let live_b = if self.compare {
+            self.slot_key(&self.path_b, self.thread_mm_b, self.thread_auto_b)
+        } else {
+            None
+        };
         if let Some(result) = a {
             match result {
                 Ok(slot) => {
-                    if !self.has_frames() {
-                        self.status = format!(
-                            "Loaded {}   {:.0} mm OAL   {:.1} mm OD   breech at inlet",
-                            slot.can.name,
-                            slot.can.length * 1000.0,
-                            slot.can.od * 1000.0
-                        );
+                    if !preview_job_is_current(key_a.as_ref(), live_a.as_ref()) {
+                        // Slider, typed millimetres, or Auto moved on while this
+                        // reseat was running. Keep the previous texture and rebuild.
+                        self.preview_key_a = None;
+                    } else {
+                        if !self.has_frames() {
+                            self.status = format!(
+                                "Loaded {}   {:.0} mm OAL   {:.1} mm OD   breech at inlet",
+                                slot.can.name,
+                                slot.can.length * 1000.0,
+                                slot.can.od * 1000.0
+                            );
+                        }
+                        self.preview_tex = Some(Self::texture_from_rgb(ctx, "preview", &slot.image));
+                        self.wall_a = slot.wall.clone();
+                        self.cutaway_a = slot.cutaway.clone();
+                        self.cutaway_key_a = Some(slot.cutaway_key.clone());
+                        self.can_a = Some(slot.can);
+                        if self.thread_auto_a {
+                            self.thread_mm_a = slot.insert_m * 1000.0;
+                        }
+                        self.rendered_insert_a = Some(slot.insert_m);
+                        // Cache the key this job actually built, never the live
+                        // Thread value. Stamping the live key hid stale barrels.
+                        self.preview_key_a = key_a;
+                        if let Some(result) = self.result_a.as_mut() {
+                            result.wall = slot.wall.clone();
+                        }
+                        self.view_stamp.clear();
                     }
-                    self.preview_tex = Some(Self::texture_from_rgb(ctx, "preview", &slot.image));
-                    self.wall_a = slot.wall.clone();
-                    self.cutaway_a = slot.cutaway.clone();
-                    self.cutaway_key_a = Some(slot.cutaway_key.clone());
-                    self.can_a = Some(slot.can);
-                    if self.thread_auto_a {
-                        self.thread_mm_a = slot.insert_m * 1000.0;
-                    }
-                    self.preview_key_a =
-                        self.slot_key(&self.path_a, self.thread_mm_a, self.thread_auto_a);
-                    if let Some(result) = self.result_a.as_mut() {
-                        result.wall = slot.wall.clone();
-                    }
-                    self.view_stamp.clear();
                 }
                 Err(e) => {
                     self.status = e;
@@ -539,26 +613,31 @@ impl CanSimApp {
         if let Some(result) = b {
             match result {
                 Ok(slot) => {
-                    self.preview_b_tex = Some(Self::texture_from_rgb(ctx, "previewb", &slot.image));
-                    self.wall_b = slot.wall.clone();
-                    self.cutaway_b = slot.cutaway.clone();
-                    self.cutaway_key_b = Some(slot.cutaway_key.clone());
-                    self.can_b = Some(slot.can);
-                    if self.thread_auto_b {
-                        self.thread_mm_b = slot.insert_m * 1000.0;
-                    }
-                    self.preview_key_b =
-                        self.slot_key(&self.path_b, self.thread_mm_b, self.thread_auto_b);
-                    if let Some(result) = self.result_b.as_mut() {
-                        result.wall = slot.wall.clone();
-                    }
-                    self.view_b_stamp.clear();
-                    if self.can_a.is_some() && !self.has_frames() {
-                        self.status = format!(
-                            "Compare ready   A {}   B {}",
-                            self.can_a.as_ref().map(|c| c.name.as_str()).unwrap_or("A"),
-                            self.can_b.as_ref().map(|c| c.name.as_str()).unwrap_or("B")
-                        );
+                    if !preview_job_is_current(key_b.as_ref(), live_b.as_ref()) {
+                        self.preview_key_b = None;
+                    } else {
+                        self.preview_b_tex =
+                            Some(Self::texture_from_rgb(ctx, "previewb", &slot.image));
+                        self.wall_b = slot.wall.clone();
+                        self.cutaway_b = slot.cutaway.clone();
+                        self.cutaway_key_b = Some(slot.cutaway_key.clone());
+                        self.can_b = Some(slot.can);
+                        if self.thread_auto_b {
+                            self.thread_mm_b = slot.insert_m * 1000.0;
+                        }
+                        self.rendered_insert_b = Some(slot.insert_m);
+                        self.preview_key_b = key_b;
+                        if let Some(result) = self.result_b.as_mut() {
+                            result.wall = slot.wall.clone();
+                        }
+                        self.view_b_stamp.clear();
+                        if self.can_a.is_some() && !self.has_frames() {
+                            self.status = format!(
+                                "Compare ready   A {}   B {}",
+                                self.can_a.as_ref().map(|c| c.name.as_str()).unwrap_or("A"),
+                                self.can_b.as_ref().map(|c| c.name.as_str()).unwrap_or("B")
+                            );
+                        }
                     }
                 }
                 Err(e) => {
@@ -571,6 +650,7 @@ impl CanSimApp {
             self.wall_b = None;
             self.preview_b_tex = None;
             self.preview_key_b = None;
+            self.rendered_insert_b = None;
         }
     }
 
@@ -807,6 +887,8 @@ impl CanSimApp {
         self.preview_gen = self.preview_gen.wrapping_add(1);
         self.preview_key_a = None;
         self.preview_key_b = None;
+        self.rendered_insert_a = None;
+        self.rendered_insert_b = None;
         self.view_stamp.clear();
         self.view_b_stamp.clear();
     }
@@ -946,6 +1028,8 @@ impl CanSimApp {
         self.cutaway_key_b = None;
         self.preview_key_a = None;
         self.preview_key_b = None;
+        self.rendered_insert_a = None;
+        self.rendered_insert_b = None;
         self.saved_path = None;
         self.view_stamp.clear();
         self.view_b_stamp.clear();
@@ -1112,6 +1196,7 @@ impl CanSimApp {
         self.preview_b_tex = None;
         self.view_b_tex = None;
         self.preview_key_b = None;
+        self.rendered_insert_b = None;
         self.config_b = None;
         self.saved_b = false;
         self.view_stamp.clear();
@@ -1999,7 +2084,11 @@ fn thread_depth_controls(
                     .range(0.0..=35.0)
                     .speed(0.1)
                     .suffix(" mm")
-                    .max_decimals(1),
+                    .max_decimals(1)
+                    // Commit on Enter or focus loss. Live keystrokes would reseat
+                    // the barrel at partial values such as 2 mm while typing 20.
+                    .update_while_editing(false)
+                    .custom_parser(|text| parse_thread_mm(text).map(|mm| mm as f64)),
             )
             .hover_tip("Type the exact barrel insertion depth in millimetres.");
         });
