@@ -235,7 +235,8 @@ As a real timing reference, one 3D Standard run of a 30 × 180 mm can on a Core 
 | Temperature (K) | View | Gas temperature in kelvin. |
 | Numerical Schlieren | View | Magnitude of density changes, which makes shock waves visible. |
 | Overpressure Δp | View | Signed difference from ambient pressure, in bar, including the negative phase. |
-| 3-Panel (Press / Vel / Schlieren) | View | Stacks synchronized pressure, velocity, and Schlieren images. |
+| 3-Panel (Press / Vel / Schlieren) | View | Stacks three synchronized field images. The slots start as Pressure, Velocity, and Schlieren. |
+| Panel 1 / 2 / 3 | Shown in 3-Panel | Chooses the field mode in each stacked slot. Any field view can go in any slot. Live view, playback, PNG, and MP4 follow the chosen slots. |
 
 ### Metrics
 
@@ -256,8 +257,8 @@ Use CanSim to rank designs run under identical conditions. Absolute decibel valu
 | --- | --- | --- |
 | Save Sim | .cansim | Saves a finished single or Compare run: settings, recorded frames, waveforms, metrics, and wall display. |
 | Open Sim | .cansim | Reopens a saved run for viewing and export without the original STL. Reload the STL if you want to run the simulation again. |
-| MP4 / Export MP4 | H.264 .mp4 | Exports the current view as an animation, including Compare and 3-Panel, at the selected playback Speed. |
-| PNG / Export Frame (PNG) | .png | Saves the current frame. |
+| MP4 / Export MP4 | H.264 .mp4 | Exports the current view as an animation, including Compare and the chosen 3-Panel slots, at the selected playback Speed. |
+| PNG / Export Frame (PNG) | .png | Saves the current frame, including the chosen 3-Panel slots. |
 | CSV / Export CSV | .csv | Saves time in seconds, microphone pressure, microphone overpressure, breech pressure, and exit velocity. |
 
 The CSV columns are `t_s`, `p_mic_Pa`, `dp_mic_Pa`, `p_breech_Pa`, and `v_exit_m_s`. Saved files from v0.2.10 and v0.2.11 reopen as gas-only runs. Sessions saved before thread detection was added reopen with the barrel flush against the rear face.
