@@ -227,6 +227,19 @@ impl ColorMap {
         ColorMap::ThreePanel,
     ];
 
+    /// Field modes that can fill one 3-Panel slot. 3-Panel itself is a layout,
+    /// not a field, so it is omitted here.
+    pub const FIELD: [ColorMap; 8] = [
+        ColorMap::OpenFoamPro,
+        ColorMap::Velocity,
+        ColorMap::Mach,
+        ColorMap::LogOverpressure,
+        ColorMap::Pressure,
+        ColorMap::Temperature,
+        ColorMap::Schlieren,
+        ColorMap::Overpressure,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             ColorMap::OpenFoamPro => "OpenFOAM Pro",
@@ -252,6 +265,77 @@ impl ColorMap {
             ColorMap::Overpressure => "bar",
             ColorMap::ThreePanel => "3-panel",
         }
+    }
+
+    /// True for a single-field view that can occupy one 3-Panel slot.
+    pub fn is_field_mode(self) -> bool {
+        self != ColorMap::ThreePanel
+    }
+
+    /// Bitmap title drawn on a 3-Panel slot. The three default slots keep the
+    /// original Pressure / Velocity / Schlieren captions.
+    pub fn three_panel_title(self) -> &'static str {
+        match self {
+            ColorMap::LogOverpressure => "PRESSURE (kPa)",
+            ColorMap::OpenFoamPro | ColorMap::Velocity => "VELOCITY (m/s)",
+            ColorMap::Schlieren => "SCHLIEREN |grad rho|",
+            ColorMap::Mach => "MACH NUMBER",
+            ColorMap::Pressure => "PRESSURE (bar)",
+            ColorMap::Temperature => "TEMPERATURE (K)",
+            ColorMap::Overpressure => "OVERPRESSURE (bar)",
+            ColorMap::ThreePanel => "3-PANEL",
+        }
+    }
+
+    /// Colorbar caption for a 3-Panel slot. Log-pressure slots keep kPa ticks.
+    pub fn three_panel_caption(self) -> &'static str {
+        match self {
+            ColorMap::LogOverpressure | ColorMap::Pressure => "PRESSURE (kPa)",
+            other => other.three_panel_title(),
+        }
+    }
+}
+
+/// Modes shown in the three stacked 3-Panel slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreePanelModes {
+    pub panels: [ColorMap; 3],
+}
+
+impl Default for ThreePanelModes {
+    fn default() -> Self {
+        Self {
+            panels: [
+                ColorMap::LogOverpressure,
+                ColorMap::OpenFoamPro,
+                ColorMap::Schlieren,
+            ],
+        }
+    }
+}
+
+impl ThreePanelModes {
+    /// Replace a nested 3-Panel choice with that slot's default field mode.
+    pub fn sanitize(self) -> Self {
+        let fallback = Self::default();
+        let mut panels = self.panels;
+        for (slot, cmap) in panels.iter_mut().enumerate() {
+            if !cmap.is_field_mode() {
+                *cmap = fallback.panels[slot];
+            }
+        }
+        Self { panels }
+    }
+
+    /// Compact stamp so the viewport cache rebuilds when a slot changes.
+    pub fn cache_key(self) -> String {
+        let modes = self.sanitize();
+        format!(
+            "{}|{}|{}",
+            modes.panels[0].label(),
+            modes.panels[1].label(),
+            modes.panels[2].label()
+        )
     }
 }
 
@@ -318,6 +402,9 @@ pub struct SceneOverlay {
     /// cap so smooth interpolation stays a few milliseconds per frame. Export
     /// leaves this at 0 and keeps the fine default.
     pub max_field_w: u32,
+    /// Field mode for each 3-Panel slot. Defaults to Pressure, Velocity, and
+    /// Schlieren so existing 3-Panel renders stay unchanged.
+    pub three_panel: ThreePanelModes,
 }
 
 /// Shared physical window for a pair of Compare panels.
@@ -429,6 +516,7 @@ impl Default for SceneOverlay {
             hud: true,
             canvas: None,
             max_field_w: 0,
+            three_panel: ThreePanelModes::default(),
         }
     }
 }
@@ -1629,21 +1717,11 @@ fn overlay_text_scale(img_w: u32) -> u32 {
 }
 
 fn render_three_panel(frame: &CutawayFrame, mirror: bool, overlay: &SceneOverlay) -> RgbImage {
-    let panels = [
-        (
-            ColorMap::LogOverpressure,
-            "PRESSURE (kPa)",
-            "PRESSURE (kPa)",
-        ),
-        (ColorMap::OpenFoamPro, "VELOCITY (m/s)", "VELOCITY (m/s)"),
-        (
-            ColorMap::Schlieren,
-            "SCHLIEREN |grad rho|",
-            "SCHLIEREN |grad rho|",
-        ),
-    ];
+    let modes = overlay.three_panel.sanitize();
     let mut images = Vec::with_capacity(3);
-    for (cmap, title, caption) in panels {
+    for cmap in modes.panels {
+        let title = cmap.three_panel_title();
+        let caption = cmap.three_panel_caption();
         let mut ov = overlay.clone();
         ov.title = if overlay.title.is_empty() {
             title.to_string()
@@ -2144,6 +2222,77 @@ mod tests {
             ColorMap::ThreePanel.label(),
             "3-Panel (Press / Vel / Schlieren)"
         );
+        let defaults = ThreePanelModes::default();
+        assert_eq!(
+            defaults.panels,
+            [
+                ColorMap::LogOverpressure,
+                ColorMap::OpenFoamPro,
+                ColorMap::Schlieren
+            ]
+        );
+        overlay.three_panel = defaults;
+        let explicit = render_scene(&frame, ColorMap::ThreePanel, true, &overlay);
+        assert_eq!(triple.as_raw(), explicit.as_raw());
+    }
+
+    #[test]
+    fn three_panel_slots_follow_the_chosen_field_modes() {
+        let nz = 24;
+        let nr = 8;
+        let n = nz * nr;
+        let frame = CutawayFrame {
+            nz,
+            nr,
+            z0: 0.0,
+            dz: 0.001,
+            dr: 0.001,
+            solid: vec![false; n],
+            rho: vec![1.2; n],
+            p: vec![120_000.0; n],
+            u: vec![40.0; n],
+            v: vec![0.0; n],
+            speed: vec![40.0; n],
+            mach: vec![0.1; n],
+            temp: vec![300.0; n],
+            t: 0.00042,
+            bullet_nose_m: None,
+            bullet_len_m: 0.0,
+            bullet_radius_m: 0.0,
+        };
+        let overlay = SceneOverlay::default();
+        let default_img = render_scene(&frame, ColorMap::ThreePanel, true, &overlay);
+        let mut custom = overlay.clone();
+        custom.three_panel = ThreePanelModes {
+            panels: [
+                ColorMap::Temperature,
+                ColorMap::Mach,
+                ColorMap::Overpressure,
+            ],
+        };
+        let custom_img = render_scene(&frame, ColorMap::ThreePanel, true, &custom);
+        assert_eq!(default_img.width(), custom_img.width());
+        assert_eq!(default_img.height(), custom_img.height());
+        assert_ne!(
+            default_img.as_raw(),
+            custom_img.as_raw(),
+            "custom 3-Panel slots must change the stacked render"
+        );
+        assert_eq!(ColorMap::Temperature.three_panel_title(), "TEMPERATURE (K)");
+        assert_eq!(ColorMap::Mach.three_panel_caption(), "MACH NUMBER");
+        assert_eq!(
+            ColorMap::Overpressure.three_panel_title(),
+            "OVERPRESSURE (bar)"
+        );
+        let nested = ThreePanelModes {
+            panels: [ColorMap::ThreePanel, ColorMap::Mach, ColorMap::ThreePanel],
+        }
+        .sanitize();
+        assert_eq!(nested.panels[0], ColorMap::LogOverpressure);
+        assert_eq!(nested.panels[1], ColorMap::Mach);
+        assert_eq!(nested.panels[2], ColorMap::Schlieren);
+        assert!(!ColorMap::FIELD.contains(&ColorMap::ThreePanel));
+        assert_eq!(ColorMap::FIELD.len(), 8);
     }
 
     #[test]
@@ -2523,6 +2672,74 @@ mod tests {
         );
         assert!(!frame.solid[frame.idx(0, 0)], "bore axis stays open");
     }
+}
+
+/// Fast check used by `--self-test`.
+pub fn self_test_three_panel() -> Result<(), String> {
+    let defaults = ThreePanelModes::default();
+    if defaults.panels
+        != [
+            ColorMap::LogOverpressure,
+            ColorMap::OpenFoamPro,
+            ColorMap::Schlieren,
+        ]
+    {
+        return Err("3-Panel defaults drifted from Pressure / Velocity / Schlieren".into());
+    }
+    if ColorMap::FIELD.contains(&ColorMap::ThreePanel) {
+        return Err("3-Panel layout leaked into the field-mode list".into());
+    }
+    let nested = ThreePanelModes {
+        panels: [ColorMap::ThreePanel, ColorMap::Mach, ColorMap::ThreePanel],
+    }
+    .sanitize();
+    if nested.panels
+        != [
+            ColorMap::LogOverpressure,
+            ColorMap::Mach,
+            ColorMap::Schlieren,
+        ]
+    {
+        return Err("nested 3-Panel slots were not sanitized".into());
+    }
+    let n = 12 * 6;
+    let frame = CutawayFrame {
+        nz: 12,
+        nr: 6,
+        z0: 0.0,
+        dz: 0.001,
+        dr: 0.001,
+        solid: vec![false; n],
+        rho: vec![1.2; n],
+        p: vec![130_000.0; n],
+        u: vec![55.0; n],
+        v: vec![0.0; n],
+        speed: vec![55.0; n],
+        mach: vec![0.16; n],
+        temp: vec![310.0; n],
+        t: 0.0003,
+        bullet_nose_m: None,
+        bullet_len_m: 0.0,
+        bullet_radius_m: 0.0,
+    };
+    let overlay = SceneOverlay::default();
+    let default_img = render_scene(&frame, ColorMap::ThreePanel, true, &overlay);
+    let mut custom = overlay.clone();
+    custom.three_panel = ThreePanelModes {
+        panels: [
+            ColorMap::Temperature,
+            ColorMap::Mach,
+            ColorMap::Overpressure,
+        ],
+    };
+    let custom_img = render_scene(&frame, ColorMap::ThreePanel, true, &custom);
+    if default_img.as_raw() == custom_img.as_raw() {
+        return Err("custom 3-Panel modes rendered the default stack".into());
+    }
+    if ColorMap::Temperature.three_panel_title() != "TEMPERATURE (K)" {
+        return Err("Temperature slot title was wrong".into());
+    }
+    Ok(())
 }
 
 #[allow(dead_code)]

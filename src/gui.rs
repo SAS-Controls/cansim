@@ -15,7 +15,7 @@ use cansim::sim::{
 };
 use cansim::viz::{
     frame_from_wall, frame_from_wall_like, render_scene, single_can_view_radius, ColorMap,
-    CutawayFrame, SceneOverlay, SharedCanvas,
+    CutawayFrame, SceneOverlay, SharedCanvas, ThreePanelModes,
 };
 use cansim::walls::WallOverlay;
 use eframe::egui::{
@@ -105,6 +105,7 @@ pub struct CanSimApp {
     mic_mm: f32,
     mic_deg: f32,
     cmap: ColorMap,
+    three_panel: ThreePanelModes,
     running: bool,
     stop: Arc<AtomicBool>,
     rx: Option<Receiver<WorkerMsg>>,
@@ -172,6 +173,7 @@ impl Default for CanSimApp {
             mic_mm: 35.0,
             mic_deg: 90.0,
             cmap: ColorMap::OpenFoamPro,
+            three_panel: ThreePanelModes::default(),
             running: false,
             stop: Arc::new(AtomicBool::new(false)),
             rx: None,
@@ -578,6 +580,7 @@ impl CanSimApp {
         };
         let result_b = self.result_b.clone();
         let cmap = self.cmap;
+        let three_panel = self.three_panel.sanitize();
         let wall_a = result.wall.clone().or_else(|| self.wall_a.clone());
         let wall_b = result_b
             .as_ref()
@@ -606,6 +609,7 @@ impl CanSimApp {
                     wall_a,
                     wall_b,
                     speed,
+                    three_panel,
                     |done, total| {
                         let _ = tx_prog.send(ExportMsg::Progress { done, total });
                     },
@@ -621,6 +625,7 @@ impl CanSimApp {
                     &result.name,
                     wall_a,
                     speed,
+                    three_panel,
                     |done, total| {
                         let _ = tx_prog.send(ExportMsg::Progress { done, total });
                     },
@@ -831,6 +836,7 @@ impl CanSimApp {
         self.custom_bore_mm = 5.60;
         self.mic_mm = 35.0;
         self.mic_deg = 90.0;
+        self.three_panel = ThreePanelModes::default();
         self.live_frame = None;
         self.live_frame_b = None;
         self.live_slot = 'A';
@@ -1222,6 +1228,15 @@ impl CanSimApp {
             canvas: None,
             // Keep the live texture near the viewport size. Export still renders finer.
             max_field_w: 1600,
+            three_panel: self.three_panel.sanitize(),
+        }
+    }
+
+    fn view_mode_key(&self) -> String {
+        if self.cmap == ColorMap::ThreePanel {
+            format!("{}|{}", self.cmap.label(), self.three_panel.cache_key())
+        } else {
+            self.cmap.label().to_string()
         }
     }
 
@@ -2345,6 +2360,48 @@ impl eframe::App for CanSimApp {
                                     .hover_tip("Scrub through the saved blast frames.");
                             }
                         });
+                        if self.cmap == ColorMap::ThreePanel {
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new("3-Panel")
+                                        .size(12.0)
+                                        .color(TEXT_SECONDARY)
+                                        .strong(),
+                                )
+                                .hover_tip(
+                                    "Choose the field shown in each stacked 3-Panel slot. Defaults stay Pressure, Velocity, and Schlieren.",
+                                );
+                                for i in 0..3 {
+                                    ui.label(
+                                        RichText::new(format!("Panel {}", i + 1))
+                                            .size(12.0)
+                                            .color(TEXT_MUTED),
+                                    );
+                                    let mut slot = self.three_panel.panels[i];
+                                    egui::ComboBox::from_id_salt(("three-panel-slot", i))
+                                        .selected_text(slot.label())
+                                        .width(180.0)
+                                        .show_ui(ui, |ui| {
+                                            for c in ColorMap::FIELD {
+                                                ui.selectable_value(&mut slot, c, c.label())
+                                                    .hover_tip(colormap_tip(c));
+                                            }
+                                        })
+                                        .response
+                                        .hover_tip(format!(
+                                            "Field shown in 3-Panel slot {}.",
+                                            i + 1
+                                        ));
+                                    if slot != self.three_panel.panels[i] {
+                                        self.three_panel.panels[i] = slot;
+                                        self.three_panel = self.three_panel.sanitize();
+                                        self.view_stamp.clear();
+                                        self.view_b_stamp.clear();
+                                    }
+                                }
+                            });
+                        }
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
                             let ready = self.has_frames() && !self.exporting;
@@ -2414,7 +2471,7 @@ impl eframe::App for CanSimApp {
                                 self.live_slot,
                                 a_t,
                                 b_t,
-                                self.cmap.label(),
+                                self.view_mode_key(),
                                 self.wall_a.is_some(),
                                 self.wall_b.is_some(),
                                 self.slice_angle_deg as i32
@@ -2570,9 +2627,10 @@ impl eframe::App for CanSimApp {
                             } else {
                                 ui.available_height()
                             };
+                            let mode_key = self.view_mode_key();
                             let mut stamp = view_cache_stamp(
                                 self.frame_idx,
-                                self.cmap.label(),
+                                &mode_key,
                                 frame_t,
                                 self.result_b.is_some(),
                                 wall_ready,
@@ -2669,7 +2727,7 @@ impl eframe::App for CanSimApp {
                                     ) {
                                         let stamp_b = view_cache_stamp(
                                             self.frame_idx,
-                                            self.cmap.label(),
+                                            &self.view_mode_key(),
                                             fb.t,
                                             true,
                                             rb.wall.is_some() || self.wall_b.is_some(),
@@ -2846,7 +2904,7 @@ fn colormap_tip(cmap: ColorMap) -> &'static str {
             "OpenFOAM Pro: gas speed in m/s with a Turbo colormap and light Schlieren edge contrast."
         }
         ColorMap::ThreePanel => {
-            "3-Panel: synced Pressure, Velocity, and Numerical Schlieren stacked in one view."
+            "3-Panel: three synced field views stacked together. Each slot starts as Pressure, Velocity, or Schlieren and can be switched to any field mode."
         }
         ColorMap::LogOverpressure | ColorMap::Pressure => {
             "Pressure: blast overpressure on a log scale so the muzzle pulse and the weaker far field both stay visible."
@@ -2946,7 +3004,7 @@ fn help_guide(ui: &mut egui::Ui) {
     );
     help_body(
         ui,
-        "3-Panel stacks synced Pressure, Velocity, and Numerical Schlieren in one view, with the mic waveform underneath.",
+        "3-Panel stacks three synced field views in one view, with the mic waveform underneath. The slots start as Pressure, Velocity, and Numerical Schlieren. Use the Panel 1 / 2 / 3 menus to put any field mode in any slot.",
     );
     help_body(
         ui,
