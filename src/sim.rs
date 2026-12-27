@@ -36,6 +36,7 @@ pub enum Quality {
     Standard,
     High,
     Ultra,
+    Max,
 }
 
 impl Quality {
@@ -45,6 +46,7 @@ impl Quality {
             Quality::Standard => "Standard",
             Quality::High => "High",
             Quality::Ultra => "Ultra",
+            Quality::Max => "Max",
         }
     }
 }
@@ -239,55 +241,107 @@ pub fn wall_slice_for(mode: SimMode, slice: SliceMode) -> SliceMode {
     }
 }
 
+/// Active-cell budget used to size a 3D Cartesian grid.
+pub fn quality_3d_active_budget(gpu: bool, quality: Quality) -> f32 {
+    match (gpu, quality) {
+        (true, Quality::Fast) => 420_000.0,
+        (true, Quality::Standard) => 1_100_000.0,
+        (true, Quality::High) => 4_000_000.0,
+        (true, Quality::Ultra) => 10_000_000.0,
+        (true, Quality::Max) => 18_000_000.0,
+        (false, Quality::Fast) => 180_000.0,
+        (false, Quality::Standard) => 340_000.0,
+        (false, Quality::High) => 620_000.0,
+        (false, Quality::Ultra) => 860_000.0,
+        (false, Quality::Max) => 1_200_000.0,
+    }
+}
+
+/// Cell-size floor and ceiling for a 3D quality preset, in metres.
+pub fn quality_3d_dx_limits(gpu: bool, quality: Quality) -> (f32, f32) {
+    if gpu {
+        match quality {
+            Quality::Fast => (0.00095, 0.0026),
+            Quality::Standard => (0.00075, 0.0022),
+            Quality::High => (0.00050, 0.0018),
+            Quality::Ultra => (0.00040, 0.0015),
+            Quality::Max => (0.00032, 0.0014),
+        }
+    } else {
+        match quality {
+            Quality::Fast => (0.00115, 0.0028),
+            Quality::Standard => (0.00100, 0.0024),
+            Quality::High => (0.00088, 0.0020),
+            Quality::Ultra => (0.00080, 0.0018),
+            Quality::Max => (0.00070, 0.0016),
+        }
+    }
+}
+
+/// Allocated Cartesian cells for `dx`, matching `voxelize`.
+pub fn cartesian_cells(domain: &crate::mesh::Domain, dx: f32) -> usize {
+    let dx = dx.max(1.0e-6);
+    let nx = (((domain.x1 - domain.x0) / dx).ceil() as usize).max(4);
+    let ny = (((domain.y1 - domain.y0) / dx).ceil() as usize).max(4);
+    let nz = (((domain.z1 - domain.z0) / dx).ceil() as usize).max(8);
+    nx.saturating_mul(ny).saturating_mul(nz)
+}
+
+/// Grow `dx` until the allocated 3D grid fits `max_cells`. GPU safety wins over
+/// the quality ceiling so a small adapter coarsens instead of failing.
+pub fn clamp_dx_to_cell_limit(
+    dx: f32,
+    domain: &crate::mesh::Domain,
+    max_cells: usize,
+) -> f32 {
+    if max_cells == 0 {
+        return dx;
+    }
+    let mut dx = dx.max(1.0e-6);
+    for _ in 0..48 {
+        if cartesian_cells(domain, dx) <= max_cells {
+            return dx;
+        }
+        dx *= 1.035;
+    }
+    dx
+}
+
 fn dx_for(
     cfg: &SimConfig,
     can: &LoadedCan,
+    domain: &crate::mesh::Domain,
     r_max: f32,
     z_span: f32,
     active_vol: f32,
     gpu: bool,
+    gpu_max_cells: Option<usize>,
 ) -> f32 {
-    match (cfg.mode, cfg.quality) {
+    let dx = match (cfg.mode, cfg.quality) {
         (SimMode::Axisymmetric, Quality::Fast) => 0.00050,
         (SimMode::Axisymmetric, Quality::Standard) => 0.00035,
         (SimMode::Axisymmetric, Quality::High) => 0.00025,
         (SimMode::Axisymmetric, Quality::Ultra) => 0.00022,
+        (SimMode::Axisymmetric, Quality::Max) => 0.00020,
         (SimMode::Full3D, q) => {
-            let budget = match (gpu, q) {
-                (true, Quality::Fast) => 420_000.0,
-                (true, Quality::Standard) => 1_100_000.0,
-                (true, Quality::High) => 2_400_000.0,
-                (true, Quality::Ultra) => 4_000_000.0,
-                (false, Quality::Fast) => 180_000.0,
-                (false, Quality::Standard) => 340_000.0,
-                (false, Quality::High) => 620_000.0,
-                (false, Quality::Ultra) => 860_000.0,
-            };
+            let budget = quality_3d_active_budget(gpu, q);
             let vol = if active_vol > 0.0 {
                 active_vol
             } else {
                 (2.0 * r_max) * (2.0 * r_max) * z_span
             };
             let dx = (vol / budget).cbrt();
-            let (lo, hi) = if gpu {
-                match q {
-                    Quality::Fast => (0.00095, 0.0026),
-                    Quality::Standard => (0.00075, 0.0022),
-                    Quality::High => (0.00060, 0.0018),
-                    Quality::Ultra => (0.00055, 0.0015),
-                }
-            } else {
-                match q {
-                    Quality::Fast => (0.00115, 0.0028),
-                    Quality::Standard => (0.00100, 0.0024),
-                    Quality::High => (0.00088, 0.0020),
-                    Quality::Ultra => (0.00080, 0.0018),
-                }
-            };
+            let (lo, hi) = quality_3d_dx_limits(gpu, q);
             dx.clamp(lo, hi)
         }
     }
-    .max(can.length / 900.0)
+    .max(can.length / 900.0);
+    if cfg.mode == SimMode::Full3D {
+        if let Some(max_cells) = gpu_max_cells {
+            return clamp_dx_to_cell_limit(dx, domain, max_cells);
+        }
+    }
+    dx
 }
 
 fn mic_zr(cfg: &SimConfig, muzzle_z: f64) -> (f64, f64) {
@@ -332,6 +386,7 @@ pub fn run_simulation(
         (SimMode::Axisymmetric, Quality::Standard) => 0.082,
         (SimMode::Axisymmetric, Quality::High) => 0.096,
         (SimMode::Axisymmetric, Quality::Ultra) => 0.104,
+        (SimMode::Axisymmetric, Quality::Max) => 0.112,
         (SimMode::Full3D, _) => shell_r + 0.004,
     };
     let r_max = match cfg.mode {
@@ -348,13 +403,35 @@ pub fn run_simulation(
     let domain = make_domain(&can, stub, exterior, r_vox);
     let z_span = domain.z1 - domain.z0;
     let gpu_ready = cfg.mode == SimMode::Full3D && crate::euler3d_gpu::gpu_available();
+    let gpu_max_cells = if gpu_ready {
+        crate::euler3d_gpu::gpu_max_grid_cells()
+    } else {
+        None
+    };
     let active_vol = if cfg.mode == SimMode::Full3D {
         crate::mesh::active_domain_volume(r_max, domain.z0, domain.z1, shell_r, z_blast)
     } else {
         0.0
     };
-    let dx = dx_for(cfg, &can, r_max, z_span, active_vol, gpu_ready);
+    let mut dx = dx_for(
+        cfg,
+        &can,
+        &domain,
+        r_max,
+        z_span,
+        active_vol,
+        gpu_ready,
+        gpu_max_cells,
+    );
     let mut grid = voxelize(&can, &domain, dx, drive.bore_radius() as f32);
+    if let Some(max_cells) = gpu_max_cells {
+        let mut guard = 0u32;
+        while grid.solid.len() > max_cells && guard < 24 {
+            dx *= 1.035;
+            grid = voxelize(&can, &domain, dx, drive.bore_radius() as f32);
+            guard += 1;
+        }
+    }
     crate::mesh::seat_barrel_insert(&mut grid, &can, drive.bore_radius() as f32, insert_m);
     let active_mask = if cfg.mode == SimMode::Full3D {
         crate::mesh::body_exterior_active(&grid, shell_r, z_blast)
@@ -661,4 +738,71 @@ pub fn default_testdata() -> (PathBuf, PathBuf) {
         PathBuf::from("testdata/V21_Slim_CF_30mm_180mm_9baffle_PRINT_threads_up.stl"),
         PathBuf::from("testdata/V22_Scorpius_CF_30mm_180mm_PRINT_threads_up.stl"),
     )
+}
+
+/// Rebuild the crisp STL wall overlay for a finished run at `angle_deg`.
+pub fn rebuild_display_wall(
+    can: &LoadedCan,
+    cfg: &SimConfig,
+    insert_m: f32,
+    angle_deg: f32,
+) -> crate::walls::WallOverlay {
+    crate::walls::build_wall_overlay_angled(
+        can,
+        wall_slice_for(cfg.mode, cfg.slice),
+        cfg.drive().bore_radius() as f32,
+        insert_m,
+        angle_deg,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::Domain;
+
+    fn box_domain() -> Domain {
+        Domain {
+            x0: -0.049,
+            y0: -0.049,
+            z0: -0.014,
+            x1: 0.049,
+            y1: 0.049,
+            z1: 0.216,
+        }
+    }
+
+    #[test]
+    fn max_quality_is_finer_than_ultra_on_gpu_3d() {
+        assert_eq!(Quality::Max.label(), "Max");
+        assert!(quality_3d_active_budget(true, Quality::High) >= 4_000_000.0);
+        assert!(quality_3d_active_budget(true, Quality::Ultra) >= 10_000_000.0);
+        assert!(quality_3d_active_budget(true, Quality::Max) >= 18_000_000.0);
+        assert!(quality_3d_dx_limits(true, Quality::High).0 <= 0.00050 + 1e-9);
+        assert!(quality_3d_dx_limits(true, Quality::Ultra).0 <= 0.00040 + 1e-9);
+        assert!(quality_3d_dx_limits(true, Quality::Max).0 <= 0.00032 + 1e-9);
+        assert!(quality_3d_dx_limits(true, Quality::Fast).0 >= 0.00095 - 1e-9);
+        assert!(quality_3d_dx_limits(true, Quality::Standard).0 >= 0.00075 - 1e-9);
+        assert!(quality_3d_active_budget(false, Quality::Max) > quality_3d_active_budget(false, Quality::Ultra));
+        assert!(quality_3d_dx_limits(false, Quality::Max).0 < quality_3d_dx_limits(false, Quality::Ultra).0);
+    }
+
+    #[test]
+    fn gpu_cell_limit_coarsens_dx_instead_of_over_allocating() {
+        let domain = box_domain();
+        let fine = 0.00032;
+        let fine_cells = cartesian_cells(&domain, fine);
+        assert!(
+            fine_cells > 4_000_000,
+            "0.32 mm box should exceed a laptop GPU budget, got {fine_cells}"
+        );
+        let max_cells = 3_200_000;
+        let clamped = clamp_dx_to_cell_limit(fine, &domain, max_cells);
+        assert!(clamped > fine, "clamp must coarsen dx, {clamped} vs {fine}");
+        let fitted = cartesian_cells(&domain, clamped);
+        assert!(
+            fitted <= max_cells,
+            "clamped grid {fitted} still exceeds {max_cells} at dx={clamped}"
+        );
+    }
 }

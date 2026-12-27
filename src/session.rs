@@ -1011,6 +1011,7 @@ fn quality_id(q: Quality) -> u8 {
         Quality::Standard => 1,
         Quality::High => 2,
         Quality::Ultra => 3,
+        Quality::Max => 4,
     }
 }
 fn quality_from(id: u8) -> Result<Quality, String> {
@@ -1019,6 +1020,7 @@ fn quality_from(id: u8) -> Result<Quality, String> {
         1 => Ok(Quality::Standard),
         2 => Ok(Quality::High),
         3 => Ok(Quality::Ultra),
+        4 => Ok(Quality::Max),
         _ => Err("This CanSim session has an invalid quality preset.".into()),
     }
 }
@@ -1413,6 +1415,18 @@ mod tests {
                 || err.contains("truncated")
                 || err.contains("Could not")
         );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn max_quality_roundtrip() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("cansim_selftest_quality_max.cansim");
+        let mut session = synthetic_session(false);
+        session.config.quality = Quality::Max;
+        save_session(&path, &session).expect("save Max quality");
+        let loaded = load_session(&path).expect("load Max quality");
+        assert_eq!(loaded.config.quality, Quality::Max);
         let _ = fs::remove_file(&path);
     }
 }

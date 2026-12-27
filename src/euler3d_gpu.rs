@@ -16,17 +16,23 @@ static BACKEND: OnceLock<BackendInfo> = OnceLock::new();
 struct BackendInfo {
     gpu: bool,
     label: String,
+    max_storage_buffer_binding_size: u64,
+    max_buffer_size: u64,
 }
 
 fn probe_backend() -> BackendInfo {
     match GpuEuler3D::probe() {
-        Ok(label) => BackendInfo {
+        Ok((label, binding, buffer)) => BackendInfo {
             gpu: true,
             label: format!("GPU: {label}"),
+            max_storage_buffer_binding_size: binding,
+            max_buffer_size: buffer,
         },
         Err(_) => BackendInfo {
             gpu: false,
             label: "CPU".into(),
+            max_storage_buffer_binding_size: 0,
+            max_buffer_size: 0,
         },
     }
 }
@@ -42,6 +48,43 @@ pub fn backend_label() -> String {
 
 pub fn gpu_available() -> bool {
     backend_info().gpu
+}
+
+/// Bytes in the largest 3D storage buffer: 8 packed f32 primitives per cell.
+pub const GPU_FIELD_BYTES_PER_CELL: u64 = 32;
+/// All 3D solver buffers: four field buffers plus four u32 masks.
+pub const GPU_TOTAL_BYTES_PER_CELL: u64 = 32 * 4 + 4 * 4;
+
+/// Largest Cartesian cell count that fits the adapter's storage-buffer limits,
+/// with headroom so a smaller GPU coarsens `dx` instead of failing allocation.
+pub fn max_cells_for_gpu_limits(max_storage_binding: u64, max_buffer_size: u64) -> usize {
+    let usable_binding = max_storage_binding.saturating_mul(85) / 100;
+    let usable_buffer = max_buffer_size.saturating_mul(85) / 100;
+    let by_binding = usable_binding / GPU_FIELD_BYTES_PER_CELL;
+    let by_buffer = usable_buffer / GPU_FIELD_BYTES_PER_CELL;
+    // Keep a floor so Fast still runs on a downlevel adapter that can bind the shader.
+    by_binding.min(by_buffer).max(80_000) as usize
+}
+
+/// Adapter cell cap when a GPU is present. `None` on the CPU path.
+pub fn gpu_max_grid_cells() -> Option<usize> {
+    let info = backend_info();
+    if !info.gpu {
+        return None;
+    }
+    Some(max_cells_for_gpu_limits(
+        info.max_storage_buffer_binding_size,
+        info.max_buffer_size,
+    ))
+}
+
+/// Split huge dispatches so one Windows DX12 submit stays well under the 2 s TDR.
+pub fn tdr_chunk_cells(n: usize) -> u32 {
+    if n > 2_000_000 {
+        1_048_576
+    } else {
+        n.max(1) as u32
+    }
 }
 
 /// Unified 3D solver used by `run_simulation`.
@@ -195,7 +238,7 @@ struct GpuParams {
     inlet_open: u32,
     dispatch_x: u32,
     bullet_on: u32,
-    pad2: u32,
+    cell_base: u32,
     bullet_nose_z: f32,
     bullet_len: f32,
     bullet_radius: f32,
@@ -238,6 +281,7 @@ pub struct GpuEuler3D {
     probe: GpuProbe,
     steps_since_poll: u32,
     n: usize,
+    last_dt: f64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -275,7 +319,7 @@ pub fn required_compute_limits(adapter: &wgpu::Limits) -> Option<wgpu::Limits> {
 }
 
 impl GpuEuler3D {
-    pub(crate) fn probe() -> Result<String, String> {
+    pub(crate) fn probe() -> Result<(String, u64, u64), String> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
             ..Default::default()
@@ -290,7 +334,11 @@ impl GpuEuler3D {
         if required_compute_limits(&limits).is_none() {
             return Err("adapter cannot run the 3D compute shader".into());
         }
-        Ok(info.name)
+        Ok((
+            info.name,
+            limits.max_storage_buffer_binding_size as u64,
+            limits.max_buffer_size,
+        ))
     }
 
     fn from_cpu(cpu: &Euler3D) -> Result<Self, String> {
@@ -318,7 +366,12 @@ impl GpuEuler3D {
         let Some(required_limits) = required_compute_limits(&limits) else {
             return Err("adapter cannot run the 3D compute shader".into());
         };
-        if bytes > limits.max_storage_buffer_binding_size as u64
+        let max_cells = max_cells_for_gpu_limits(
+            limits.max_storage_buffer_binding_size as u64,
+            limits.max_buffer_size,
+        );
+        if n > max_cells
+            || bytes > limits.max_storage_buffer_binding_size as u64
             || bytes > limits.max_buffer_size
         {
             return Err("3D field exceeds GPU buffer limits".into());
@@ -495,6 +548,7 @@ impl GpuEuler3D {
             probe: GpuProbe::default(),
             steps_since_poll: 0,
             n,
+            last_dt: 0.0,
         };
         gpu.upload_field()?;
         gpu.refresh_probe()?;
@@ -628,8 +682,10 @@ impl GpuEuler3D {
     }
 
     fn refresh_probe(&mut self) -> Result<(), String> {
-        self.write_params(0.0);
-        self.dispatch(&self.pipe_probe);
+        self.last_dt = 0.0;
+        self.write_params(0.0, 0);
+        let pipe = self.pipe_probe.clone();
+        self.dispatch_full(&pipe);
         self.device.poll(wgpu::Maintain::Wait);
         self.check_gpu_error()?;
         let groups = self.dispatch.0.saturating_mul(self.dispatch.1).max(1);
@@ -688,7 +744,7 @@ impl GpuEuler3D {
         }
     }
 
-    fn write_params(&self, dt: f64) {
+    fn write_params(&self, dt: f64, cell_base: u32) {
         let t_drive = if self.cpu.bullet.is_some() {
             (self.cpu.t - self.cpu.t_uncork).max(0.0)
         } else {
@@ -726,7 +782,7 @@ impl GpuEuler3D {
             inlet_open: inlet_open as u32,
             dispatch_x: self.dispatch.0.saturating_mul(64),
             bullet_on: self.cpu.bullet.is_some() as u32,
-            pad2: 0,
+            cell_base,
             bullet_nose_z: self.cpu.bullet_nose_z as f32,
             bullet_len: self.cpu.bullet.map(|b| b.length_m as f32).unwrap_or(0.0),
             bullet_radius: self
@@ -748,21 +804,51 @@ impl GpuEuler3D {
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
     }
 
-    fn dispatch(&self, pipe: &wgpu::ComputePipeline) {
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("step") });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("euler"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(pipe);
-            pass.set_bind_group(0, &self.bind, &[]);
-            let (gx, gy, gz) = dispatch_grid(self.n as u32, self.max_groups);
-            pass.dispatch_workgroups(gx, gy, gz);
+    fn dispatch(&mut self, pipe: &wgpu::ComputePipeline) {
+        self.dispatch_range(pipe, true);
+    }
+
+    fn dispatch_full(&mut self, pipe: &wgpu::ComputePipeline) {
+        self.dispatch_range(pipe, false);
+    }
+
+    fn dispatch_range(&mut self, pipe: &wgpu::ComputePipeline, chunked: bool) {
+        let n = self.n as u32;
+        let chunk = if chunked {
+            tdr_chunk_cells(self.n)
+        } else {
+            n.max(1)
+        };
+        let saved = self.dispatch;
+        let mut base = 0u32;
+        while base < n {
+            let count = (n - base).min(chunk);
+            // Match dispatch_x to this launch so cell_id = local + cell_base.
+            self.dispatch = dispatch_grid(count, self.max_groups);
+            self.write_params(self.last_dt, base);
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("step") });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("euler"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, &self.bind, &[]);
+                let (gx, gy, gz) = self.dispatch;
+                pass.dispatch_workgroups(gx, gy, gz);
+            }
+            self.queue.submit(Some(encoder.finish()));
+            if chunked && n > 2_000_000 {
+                // Finish this slice before the next submit so a 10–18 M cell
+                // residual cannot sit on the Windows TDR clock as one long job.
+                self.device.poll(wgpu::Maintain::Wait);
+            }
+            base = base.saturating_add(count);
         }
-        self.queue.submit(Some(encoder.finish()));
+        self.dispatch = saved;
+        self.write_params(self.last_dt, 0);
     }
 
     fn step(&mut self, dt: f64) -> Result<(), String> {
@@ -775,29 +861,35 @@ impl GpuEuler3D {
 
     fn step_gpu(&mut self, dt: f64) -> Result<(), String> {
         self.check_gpu_error()?;
+        self.last_dt = dt;
         if let Some(spec) = self.cpu.bullet {
             self.cpu.bullet_nose_z = spec.nose_after(self.cpu.bullet_nose_z, dt);
-            self.write_params(dt);
-            self.dispatch(&self.pipe_bullet_mark);
-            self.dispatch(&self.pipe_bullet);
+            let mark = self.pipe_bullet_mark.clone();
+            let bullet = self.pipe_bullet.clone();
+            self.dispatch(&mark);
+            self.dispatch(&bullet);
         }
-        self.write_params(dt);
-        self.dispatch(&self.pipe_store);
-        self.dispatch(&self.pipe_residual);
-        self.dispatch(&self.pipe_save);
-        self.dispatch(&self.pipe_euler);
+        let store = self.pipe_store.clone();
+        let residual = self.pipe_residual.clone();
+        let save = self.pipe_save.clone();
+        let euler = self.pipe_euler.clone();
+        let heun = self.pipe_heun.clone();
+        let post = self.pipe_post.clone();
+        self.dispatch(&store);
+        self.dispatch(&residual);
+        self.dispatch(&save);
+        self.dispatch(&euler);
         // Second RK stage. Inlet drive uses t+dt.
         self.cpu.t += dt;
-        self.write_params(dt);
-        self.dispatch(&self.pipe_residual);
+        self.dispatch(&residual);
         self.cpu.t -= dt;
-        self.dispatch(&self.pipe_heun);
-        self.write_params(dt);
-        self.dispatch(&self.pipe_post);
+        self.dispatch(&heun);
+        self.dispatch(&post);
         if self.cpu.bullet.is_some() {
-            self.write_params(dt);
-            self.dispatch(&self.pipe_bullet_mark);
-            self.dispatch(&self.pipe_bullet);
+            let mark = self.pipe_bullet_mark.clone();
+            let bullet = self.pipe_bullet.clone();
+            self.dispatch(&mark);
+            self.dispatch(&bullet);
         }
         self.cpu.t += dt;
         self.field_dirty = true;
@@ -959,5 +1051,47 @@ mod tests {
             one_d > 65_535,
             "1D dispatch would exceed the 65535 workgroup limit"
         );
+        let huge = 18_000_001u32;
+        let (gx, gy, gz) = dispatch_grid(huge, 65_535);
+        assert_eq!(gz, 1);
+        assert!(gx as u64 * gy as u64 * 64 >= huge as u64);
+    }
+
+    #[test]
+    fn gpu_limits_clamp_small_adapters_and_keep_max_on_large_ones() {
+        let laptop = max_cells_for_gpu_limits(128 * 1024 * 1024, 256 * 1024 * 1024);
+        assert!(
+            laptop < 4_000_000,
+            "128 MB binding must clamp below Ultra/Max, got {laptop}"
+        );
+        assert!(laptop >= 80_000);
+        let workstation = max_cells_for_gpu_limits(2_147_483_647, 2_147_483_647);
+        assert!(
+            workstation > 18_000_000,
+            "a discrete GPU should keep the Max grid, got {workstation}"
+        );
+        let field_bytes = (laptop as u64) * GPU_FIELD_BYTES_PER_CELL;
+        assert!(field_bytes < 128 * 1024 * 1024);
+        let total = (laptop as u64) * GPU_TOTAL_BYTES_PER_CELL;
+        assert!(total > field_bytes);
+    }
+
+    #[test]
+    fn tdr_chunks_keep_large_grids_in_short_submits() {
+        assert_eq!(tdr_chunk_cells(500_000), 500_000);
+        assert_eq!(tdr_chunk_cells(10_000_000), 1_048_576);
+        assert_eq!(tdr_chunk_cells(18_000_000), 1_048_576);
+        let n = 18_000_000usize;
+        let chunk = tdr_chunk_cells(n) as usize;
+        let launches = n.div_ceil(chunk);
+        assert!(launches >= 17);
+        let mut covered = 0usize;
+        let mut base = 0usize;
+        while base < n {
+            let count = (n - base).min(chunk);
+            covered += count;
+            base += count;
+        }
+        assert_eq!(covered, n);
     }
 }

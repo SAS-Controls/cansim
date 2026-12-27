@@ -25,7 +25,7 @@ struct Params {
     inlet_open: u32,
     dispatch_x: u32,
     bullet_on: u32,
-    _pad2: u32,
+    cell_base: u32,
     bullet_nose_z: f32,
     bullet_len: f32,
     bullet_radius: f32,
@@ -48,7 +48,7 @@ struct Params {
 @group(0) @binding(9) var<storage, read_write> probe: array<f32>;
 
 fn cell_id(gid: vec3<u32>) -> u32 {
-    return gid.x + gid.y * params.dispatch_x;
+    return gid.x + gid.y * params.dispatch_x + params.cell_base;
 }
 
 fn bullet_radius_at(s: f32) -> f32 {

@@ -130,7 +130,7 @@ fn print_help() {
         "CanSim — portable suppressor muzzle-blast CFD\n\
          \n\
          GUI:  CanSim\n\
-         CLI:  CanSim --headless --stl can.stl [--mode 2d|3d] [--quality fast|standard|high|ultra]\n\
+         CLI:  CanSim --headless --stl can.stl [--mode 2d|3d] [--quality fast|standard|high|ultra|max]\n\
                       [--ammo 22lr-sv] [--barrel 16] [--mic-dist 35] [--mic-angle 90] [--no-bullet] [--t-end 3.2] [--out outdir]\n\
                CanSim --e2e --out /opt/cursor/artifacts\n\
                CanSim --self-test\n\
@@ -184,6 +184,7 @@ fn parse_quality(s: &str) -> Quality {
         "standard" => Quality::Standard,
         "high" | "fine" => Quality::High,
         "ultra" => Quality::Ultra,
+        "max" => Quality::Max,
         _ => Quality::Fast,
     }
 }
