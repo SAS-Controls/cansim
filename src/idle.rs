@@ -47,6 +47,53 @@ impl PreviewCacheKey {
     }
 }
 
+/// True when a finished preview job still matches the live Thread / slice inputs.
+///
+/// A background reseat can finish after the slider, typed millimetres, or Auto
+/// mode has already moved on. That image must be discarded instead of being
+/// cached under the newer insertion depth.
+pub fn preview_job_is_current(
+    job_key: Option<&PreviewCacheKey>,
+    current_key: Option<&PreviewCacheKey>,
+) -> bool {
+    job_key == current_key
+}
+
+/// True when the cutaway on screen was seated at the live barrel depth.
+pub fn rendered_insert_matches(rendered_m: Option<f32>, live_m: f32) -> bool {
+    match rendered_m {
+        Some(rendered) if rendered.is_finite() && live_m.is_finite() => {
+            (rendered - live_m).abs() <= 0.5e-6
+        }
+        _ => false,
+    }
+}
+
+/// Parse a typed Thread depth. Accepts `20`, `20.0`, and `20.0 mm`.
+pub fn parse_thread_mm(text: &str) -> Option<f32> {
+    let trimmed = text.trim();
+    let numeric = trimmed
+        .strip_suffix("mm")
+        .or_else(|| trimmed.strip_suffix("MM"))
+        .or_else(|| trimmed.strip_suffix("Mm"))
+        .or_else(|| trimmed.strip_suffix("mM"))
+        .unwrap_or(trimmed)
+        .trim();
+    let value: f32 = numeric.parse().ok()?;
+    if !value.is_finite() {
+        return None;
+    }
+    Some(value.clamp(0.0, 35.0))
+}
+
+/// Convert a Thread readout in millimetres to the seated insertion in metres.
+pub fn thread_mm_to_insert_m(thread_mm: f32) -> f32 {
+    if !thread_mm.is_finite() {
+        return 0.0;
+    }
+    (thread_mm / 1000.0).clamp(0.0, 0.035)
+}
+
 /// Work that still needs the UI to wake up.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RepaintActivity {
@@ -153,5 +200,53 @@ mod tests {
             ..RepaintActivity::default()
         }));
         assert!(!should_request_repaint(RepaintActivity::default()));
+    }
+
+    #[test]
+    fn stale_thread_preview_job_is_not_current() {
+        let built_at_27 = PreviewCacheKey::new(
+            "V21.stl",
+            false,
+            None,
+            "Open clips",
+            0.0028,
+            false,
+            0.027,
+        );
+        let live_20 = PreviewCacheKey::new(
+            "V21.stl",
+            false,
+            None,
+            "Open clips",
+            0.0028,
+            false,
+            0.020,
+        );
+        assert!(
+            !preview_job_is_current(Some(&built_at_27), Some(&live_20)),
+            "a 27 mm reseat must not be cached as the live 20 mm preview"
+        );
+        assert!(preview_job_is_current(Some(&live_20), Some(&live_20)));
+        assert!(PreviewCacheKey::needs_rebuild(Some(&built_at_27), &live_20));
+    }
+
+    #[test]
+    fn rendered_insert_must_match_live_thread_depth() {
+        assert!(rendered_insert_matches(Some(0.020), 0.020));
+        assert!(!rendered_insert_matches(Some(0.027), 0.020));
+        assert!(!rendered_insert_matches(Some(0.0), 0.020));
+        assert!(!rendered_insert_matches(None, 0.020));
+    }
+
+    #[test]
+    fn typed_thread_text_parses_millimetres() {
+        assert_eq!(parse_thread_mm("20"), Some(20.0));
+        assert_eq!(parse_thread_mm("20.0"), Some(20.0));
+        assert_eq!(parse_thread_mm("22.0 mm"), Some(22.0));
+        assert_eq!(parse_thread_mm(" 15.5mm "), Some(15.5));
+        assert_eq!(parse_thread_mm("26.5"), Some(26.5));
+        assert_eq!(parse_thread_mm(""), None);
+        assert_eq!(thread_mm_to_insert_m(20.0), 0.020);
+        assert_eq!(thread_mm_to_insert_m(0.0), 0.0);
     }
 }
