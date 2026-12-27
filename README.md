@@ -12,9 +12,9 @@ It ships as one file, `CanSim.exe`. There is no Docker, no OpenFOAM install, no 
 
 The solver is a compressible Euler blast model with a moving bullet, on by default. A rigid caliber-sized bullet travels down the bore, plugs each baffle hole as it passes, and pushes a precursor wave ahead of the nose. High-pressure gas trails the bullet once its base clears the barrel stub. Uncheck **Simulate bullet** for a gas-only run that matches older CanSim versions.
 
-![Live Compare run: Can A solving with smooth contours and a colorbar, Can B queued](docs/screenshots/cansim_v028_compare_running.png)
+![v0.2.20 cutaway preview with the barrel seated in the rear threads](docs/screenshots/cansim_v0220_preview.png)
 
-*Live Compare run. Can A fills the pane with smooth contours and an aligned colorbar while Can B waits in the queue. This gallery shot is from the v0.2.8 window; current builds label animation export **MP4**.*
+*v0.2.20 cutaway preview. The left sidebar shows the full **5/8×24** and **Ultra** labels, Thread reads the seated depth, and the sidebar meets the cutaway with no gap. Slice 90° is selected.*
 
 ## Key features
 
@@ -39,17 +39,21 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 
 ## Screenshots
 
-![Compare finished: acoustic metrics and B minus A delta badges](docs/screenshots/cansim_v027_compare_1280.png)
+![Compare preview of two threaded cans at Slice 45°](docs/screenshots/cansim_v0220_compare_preview.png)
 
-*Compare completed. Each can shows peak overpressure, swing, A-weighted SEL, exit jet, and breech impulse. The **B − A** badges are the relative difference. This shot is from v0.2.7, so the export button still reads GIF.*
+*Compare preview. Can A and Can B share the same ammo, barrel, and Slice angle. Auto Thread shows each can's detected insertion depth.*
 
-![3D Standard Open clips smooth cutaway comparison of two cans](docs/screenshots/v027_compare_smooth_preview.png)
+![Slice angle panel at 45 degrees](docs/screenshots/cansim_v0220_slice_angle.png)
 
-*`3D Standard` with **Open clips**. Both cutaways keep the bore and clip passages open, with smooth gas-speed contours and the STL wall outline.*
+*Slice angle sits in its own Solver panel. The 45° shortcut rotates the cutaway, and the caption reports the active angle.*
 
-![3-Panel view stacking Pressure, Velocity, and Schlieren](docs/screenshots/threepanel_preview.png)
+![Finished Compare run with B minus A deltas](docs/screenshots/cansim_v0220_compare_done.png)
 
-***3-Panel** stacks three field modes for the same frame, with the mic waveform under the stack. The default slots are Pressure, Velocity, and numerical Schlieren; Panel 1 / 2 / 3 menus can put any field mode in any slot.*
+*Finished 2D Axi Fast Compare. Each can shows peak overpressure, swing, A-weighted SEL, exit jet, and breech impulse, with **B − A** badges.*
+
+![3-Panel view stacking Pressure, Velocity, and Schlieren](docs/screenshots/cansim_v0220_threepanel.png)
+
+***3-Panel** stacks three field modes for the same frame. Panel 1 / 2 / 3 menus can put any field mode in any slot.*
 
 ![Built-in Help and Settings Guide](docs/screenshots/help_guide.png)
 
@@ -172,7 +176,7 @@ Both files are stored threads-up (`Z = 180` breech, `Z = 0` muzzle). CanSim flip
 
 ## Changelog
 
-- **v0.2.20** — Saved simulations can be reused as a baseline. Keep a finished can, simulate a new STL against it, or open two `.cansim` files and compare them on one shared timestamp, with metric deltas and a settings-mismatch badge. Startup mode is 3D. The 3D grid drops unused exterior air along the suppressor body and keeps a wide muzzle-blast zone for the virtual mic. A wgpu compute solver runs on DirectX 12 or Vulkan when a compatible GPU is present and falls back to the CPU otherwise. The header shows `GPU: <adapter>` or `CPU`. 3D High/Ultra can reach sub-millimetre cells on GPU, and 3D cutaways use fluid-only interpolation with a soft fade into the dark background outside the tube.
+- **v0.2.20** — The Windows GPU solver requests enough storage-buffer limits for the 3D shader, dispatches large grids in two dimensions, keeps the field on the GPU between steps, and falls back to the CPU if the device reports an error. The left sidebar is wide enough for **5/8×24**, **Ultra**, and **Run**. Auto Thread shows the detected insertion depth, and Thread and Slice angle update the cutaway immediately. The app icon baffle cones point toward the breech. Saved simulations can be reused as a baseline. Keep a finished can, simulate a new STL against it, or open two `.cansim` files and compare them on one shared timestamp, with metric deltas and a settings-mismatch badge. Startup mode is 3D. The 3D grid drops unused exterior air along the suppressor body and keeps a wide muzzle-blast zone for the virtual mic. A wgpu compute solver runs on DirectX 12 or Vulkan when a compatible GPU is present and falls back to the CPU otherwise. The header shows `GPU: <adapter>` or `CPU`. 3D High/Ultra can reach sub-millimetre cells on GPU, and 3D cutaways use fluid-only interpolation with a soft fade into the dark background outside the tube.
 - **v0.2.19** — The window title shows `CanSim v0.2.19`. Slice angle sits in its own Solver panel with a short note that it rotates the can to show different view angles. After a 3D run, that control re-cuts the stored volume during playback. Setting hover tooltips are larger, higher-contrast, and easier to read. The seated barrel is a true cylinder at the thread opening. It no longer widens into the blast chamber, auto-detect stops at the thread shoulder instead of a downstream taper, and the cutaway preview shows the barrel in a distinct color with a gold muzzle mark. Insertion depth updates live from the slider, a typed millimetre value, 1/2×28 and 5/8×24 presets, or a click on the preview.
 - **v0.2.18** — Playback Speed goes down to 0.02× on a logarithmic slider. Slow-motion values can be typed directly, live playback advances on the matching frame interval, and Export MP4 repeats frames so the clip stays a valid slow-motion movie.
 - **v0.2.17** — Rotated slices keep the outer shell, baffles, and white outline. The cutaway fills from every plane-triangle segment, including slightly open or T-junction meshes, instead of dropping any chain that fails to close.

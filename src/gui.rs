@@ -49,6 +49,8 @@ const ORANGE: Color32 = Color32::from_rgb(0xE8, 0x72, 0x2A);
 const STATUS_GOOD: Color32 = Color32::from_rgb(0x22, 0xC5, 0x5E);
 const STATUS_WARN: Color32 = Color32::from_rgb(0xF5, 0x9E, 0x0B);
 const STATUS_ERROR: Color32 = Color32::from_rgb(0xEF, 0x44, 0x44);
+/// Left settings column, wide enough for Thread presets and Quality including Ultra.
+const SIDEBAR_WIDTH: f32 = 360.0;
 
 enum WorkerMsg {
     Progress {
@@ -75,6 +77,9 @@ enum ExportMsg {
 struct PreviewSlot {
     can: LoadedCan,
     wall: Option<Arc<WallOverlay>>,
+    /// Unseated cutaway. Thread edits reseat the barrel on this mask.
+    cutaway: Option<Arc<WallOverlay>>,
+    cutaway_key: String,
     image: image::RgbImage,
     insert_m: f32,
 }
@@ -148,6 +153,10 @@ pub struct CanSimApp {
     view_b_tex: Option<TextureHandle>,
     wall_a: Option<Arc<WallOverlay>>,
     wall_b: Option<Arc<WallOverlay>>,
+    cutaway_a: Option<Arc<WallOverlay>>,
+    cutaway_b: Option<Arc<WallOverlay>>,
+    cutaway_key_a: Option<String>,
+    cutaway_key_b: Option<String>,
     preview_key_a: Option<PreviewCacheKey>,
     preview_key_b: Option<PreviewCacheKey>,
     preview_rx: Option<Receiver<PreviewMsg>>,
@@ -224,6 +233,10 @@ impl Default for CanSimApp {
             view_b_tex: None,
             wall_a: None,
             wall_b: None,
+            cutaway_a: None,
+            cutaway_b: None,
+            cutaway_key_a: None,
+            cutaway_key_b: None,
             preview_key_a: None,
             preview_key_b: None,
             preview_rx: None,
@@ -258,8 +271,16 @@ impl CanSimApp {
         cfg.ammo = self.ammo;
         cfg.barrel_in = self.barrel_in as f64;
         cfg.simulate_bullet = self.simulate_bullet;
-        cfg.barrel_insert_m = (self.thread_mm_a as f64 / 1000.0).clamp(0.0, 0.035);
-        cfg.barrel_insert_b_m = (self.thread_mm_b as f64 / 1000.0).clamp(0.0, 0.035);
+        cfg.barrel_insert_m = if self.thread_auto_a {
+            -1.0
+        } else {
+            (self.thread_mm_a as f64 / 1000.0).clamp(0.0, 0.035)
+        };
+        cfg.barrel_insert_b_m = if self.thread_auto_b {
+            -1.0
+        } else {
+            (self.thread_mm_b as f64 / 1000.0).clamp(0.0, 0.035)
+        };
         cfg.mic_distance_m = self.mic_mm as f64 / 1000.0;
         cfg.mic_angle_deg = self.mic_deg as f64;
         cfg.orient = self.orient();
@@ -278,6 +299,21 @@ impl CanSimApp {
         cfg
     }
 
+    fn cutaway_cache_key(&self, path: &Option<PathBuf>) -> String {
+        format!(
+            "{}|{}|{:?}|{}|{:.0}|{:.0}|{}",
+            path.as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            self.flip,
+            self.axis_override,
+            self.slice.label(),
+            clamp_slice_angle_deg(self.slice_angle_deg),
+            self.config().drive().bore_radius() * 1.0e6,
+            self.mode == SimMode::Axisymmetric
+        )
+    }
+
     fn slot_key(
         &self,
         path: &Option<PathBuf>,
@@ -285,8 +321,8 @@ impl CanSimApp {
         auto: bool,
     ) -> Option<PreviewCacheKey> {
         let path = path.as_ref()?;
-        // Auto detection is encoded as a negative insert so the first preview
-        // rebuilds once the measured thread depth lands in the slider.
+        // Auto stays encoded as a negative insert. The slider shows the detected
+        // millimetres, but filling that readout must not rebuild the cutaway.
         let insert_m = if auto { -1.0 } else { insert_mm / 1000.0 };
         Some(PreviewCacheKey::new(
             path.display().to_string(),
@@ -348,12 +384,16 @@ impl CanSimApp {
             if key_a.is_none() && self.result_a.is_none() {
                 self.can_a = None;
                 self.wall_a = None;
+                self.cutaway_a = None;
+                self.cutaway_key_a = None;
                 self.preview_tex = None;
                 self.preview_key_a = None;
             }
             if key_b.is_none() && self.result_b.is_none() {
                 self.can_b = None;
                 self.wall_b = None;
+                self.cutaway_b = None;
+                self.cutaway_key_b = None;
                 self.preview_b_tex = None;
                 self.preview_key_b = None;
             }
@@ -387,6 +427,18 @@ impl CanSimApp {
         } else {
             self.thread_mm_b / 1000.0
         };
+        let cut_key = self.cutaway_cache_key(&self.path_a);
+        let cut_key_b = self.cutaway_cache_key(&self.path_b);
+        let cached_cut_a = if self.cutaway_key_a.as_deref() == Some(cut_key.as_str()) {
+            self.cutaway_a.clone()
+        } else {
+            None
+        };
+        let cached_cut_b = if self.cutaway_key_b.as_deref() == Some(cut_key_b.as_str()) {
+            self.cutaway_b.clone()
+        } else {
+            None
+        };
         self.preview_gen = self.preview_gen.wrapping_add(1);
         let gen = self.preview_gen;
         if !self.has_frames() {
@@ -399,6 +451,8 @@ impl CanSimApp {
                 build_preview_slot(
                     &p,
                     reuse_a,
+                    cached_cut_a,
+                    &cut_key,
                     &orient,
                     slice,
                     slice_angle,
@@ -411,6 +465,8 @@ impl CanSimApp {
                 build_preview_slot(
                     &p,
                     reuse_b,
+                    cached_cut_b,
+                    &cut_key_b,
                     &orient,
                     slice,
                     slice_angle,
@@ -461,12 +517,14 @@ impl CanSimApp {
                     }
                     self.preview_tex = Some(Self::texture_from_rgb(ctx, "preview", &slot.image));
                     self.wall_a = slot.wall.clone();
+                    self.cutaway_a = slot.cutaway.clone();
+                    self.cutaway_key_a = Some(slot.cutaway_key.clone());
                     self.can_a = Some(slot.can);
                     if self.thread_auto_a {
                         self.thread_mm_a = slot.insert_m * 1000.0;
-                        self.thread_auto_a = false;
                     }
-                    self.preview_key_a = self.slot_key(&self.path_a, self.thread_mm_a, false);
+                    self.preview_key_a =
+                        self.slot_key(&self.path_a, self.thread_mm_a, self.thread_auto_a);
                     if let Some(result) = self.result_a.as_mut() {
                         result.wall = slot.wall.clone();
                     }
@@ -483,12 +541,14 @@ impl CanSimApp {
                 Ok(slot) => {
                     self.preview_b_tex = Some(Self::texture_from_rgb(ctx, "previewb", &slot.image));
                     self.wall_b = slot.wall.clone();
+                    self.cutaway_b = slot.cutaway.clone();
+                    self.cutaway_key_b = Some(slot.cutaway_key.clone());
                     self.can_b = Some(slot.can);
                     if self.thread_auto_b {
                         self.thread_mm_b = slot.insert_m * 1000.0;
-                        self.thread_auto_b = false;
                     }
-                    self.preview_key_b = self.slot_key(&self.path_b, self.thread_mm_b, false);
+                    self.preview_key_b =
+                        self.slot_key(&self.path_b, self.thread_mm_b, self.thread_auto_b);
                     if let Some(result) = self.result_b.as_mut() {
                         result.wall = slot.wall.clone();
                     }
@@ -880,6 +940,10 @@ impl CanSimApp {
         self.view_b_tex = None;
         self.wall_a = None;
         self.wall_b = None;
+        self.cutaway_a = None;
+        self.cutaway_b = None;
+        self.cutaway_key_a = None;
+        self.cutaway_key_b = None;
         self.preview_key_a = None;
         self.preview_key_b = None;
         self.saved_path = None;
@@ -1679,6 +1743,8 @@ fn reusable_can(
 fn build_preview_slot(
     path: &std::path::Path,
     loaded: Option<LoadedCan>,
+    cached_cutaway: Option<Arc<WallOverlay>>,
+    cutaway_key: &str,
     orient: &OrientOptions,
     slice: SliceMode,
     slice_angle: f32,
@@ -1697,13 +1763,17 @@ fn build_preview_slot(
     };
     // 2D and 3D both draw the crisp STL cutaway. 3D uses the midplane that
     // matches the solver slice so the idle preview and the live frame agree.
-    let wall = Arc::new(cansim::walls::build_wall_overlay_angled(
-        &can,
-        wall_slice_for(cfg.mode, slice),
-        bore,
-        insert,
-        slice_angle,
-    ));
+    // Thread edits reuse the cached unseated slice and only reseat the barrel.
+    let wall_mode = wall_slice_for(cfg.mode, slice);
+    let cutaway = match cached_cutaway {
+        Some(cut) if cut.solid.len() == cut.nz * cut.nr => cut,
+        _ => Arc::new(cansim::walls::build_wall_cutaway(
+            &can, wall_mode, bore, slice_angle,
+        )),
+    };
+    let mut seated = (*cutaway).clone();
+    cansim::walls::seat_wall_overlay(&mut seated, &can, bore, insert);
+    let wall = Arc::new(seated);
     let frame = frame_from_wall(&wall);
     let mut overlay = SceneOverlay::default();
     overlay.title = format!(
@@ -1716,6 +1786,8 @@ fn build_preview_slot(
     Ok(PreviewSlot {
         can,
         wall: Some(wall),
+        cutaway: Some(cutaway),
+        cutaway_key: cutaway_key.to_string(),
         image,
         insert_m: insert,
     })
@@ -1932,10 +2004,14 @@ fn thread_depth_controls(
             .hover_tip("Type the exact barrel insertion depth in millimetres.");
         });
     });
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.add_space(58.0);
-        if ui
-            .small_button("Auto")
+        let auto_btn = if *auto {
+            ui.selectable_label(true, "Auto")
+        } else {
+            ui.small_button("Auto")
+        };
+        if auto_btn
             .hover_tip("Measure the thread shoulder from the STL again.")
             .clicked()
         {
@@ -1948,6 +2024,8 @@ fn thread_depth_controls(
             .clicked()
         {
             *value_mm = 0.0;
+            *auto = false;
+            *preview_key = None;
         }
         if ui
             .small_button("1/2×28")
@@ -1955,6 +2033,8 @@ fn thread_depth_controls(
             .clicked()
         {
             *value_mm = 12.7;
+            *auto = false;
+            *preview_key = None;
         }
         if ui
             .small_button("5/8×24")
@@ -1962,6 +2042,8 @@ fn thread_depth_controls(
             .clicked()
         {
             *value_mm = 16.0;
+            *auto = false;
+            *preview_key = None;
         }
     });
     if (*value_mm - before).abs() > 0.01 {
@@ -2187,9 +2269,10 @@ impl eframe::App for CanSimApp {
 
         egui::SidePanel::left("controls")
             .resizable(false)
-            .exact_width(298.0)
+            .exact_width(SIDEBAR_WIDTH)
             .frame(Frame::none().fill(BG_MEDIUM).inner_margin(Margin::same(10.0)))
             .show(ctx, |ui| {
+                ui.set_max_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let half = ((ui.available_width() - 8.0) * 0.5).max(80.0);
                     if ui
@@ -2303,7 +2386,12 @@ impl eframe::App for CanSimApp {
                     .max_height(scroll_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
+                        // Keep cards inside the panel. A min width equal to the
+                        // outer sidebar, plus the scrollbar, used to grow the
+                        // panel past its clip rect and leave a black gap.
+                        let content_w = ui.available_width();
+                        ui.set_min_width(content_w);
+                        ui.set_max_width(content_w);
                                 Frame::none()
                                     .fill(BG_CARD)
                                     .stroke(Stroke::new(1.0_f32, BORDER))
@@ -2525,20 +2613,20 @@ impl eframe::App for CanSimApp {
                                         ui.selectable_value(&mut self.mode, SimMode::Full3D, "3D")
                                             .hover_tip("Full 3D voxel solver. Captures asymmetric single-side clips, round ports, and helical lattices at a coarser resolution.");
                                     });
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         ui.add_sized(
                                             Vec2::new(72.0, 22.0),
                                             egui::Label::new(
                                                 RichText::new("Quality").size(12.0).color(TEXT_SECONDARY),
                                             ),
                                         )
-                                        .hover_tip("Grid fineness. Fast is quickest; High is the finest mesh.");
+                                        .hover_tip("Grid fineness. Fast is quickest; Ultra is the finest mesh.");
                                         ui.selectable_value(&mut self.quality, Quality::Fast, Quality::Fast.label())
                                             .hover_tip("2D grid cell size 0.50 mm. Fastest screening run. Crisp CAD walls still render.");
                                         ui.selectable_value(&mut self.quality, Quality::Standard, Quality::Standard.label())
                                             .hover_tip("2D grid cell size 0.35 mm. Default balance of speed and blast detail. Crisp CAD walls still render.");
                                         ui.selectable_value(&mut self.quality, Quality::High, Quality::High.label())
-                                            .hover_tip("2D grid cell size 0.25 mm. Finest 2D mesh. Crisp CAD walls still render.");
+                                            .hover_tip("2D grid cell size 0.25 mm. Finer mesh for close comparisons. Crisp CAD walls still render.");
                                         ui.selectable_value(&mut self.quality, Quality::Ultra, Quality::Ultra.label())
                                             .hover_tip("Finest 3D mesh. Uses the GPU when one is available, otherwise a capped CPU grid.");
                                     });

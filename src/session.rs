@@ -101,6 +101,7 @@ impl SavedCan {
             od: self.od,
             axis_index: self.axis_index,
             breech_at_input_max: self.breech_at_input_max,
+            thread_cache: std::sync::OnceLock::new(),
             flipped_by_user: self.flipped_by_user,
         }
     }
