@@ -190,6 +190,20 @@ pub fn build_wall_overlay_angled(
     insert_m: f32,
     angle_deg: f32,
 ) -> WallOverlay {
+    let mut wall = build_wall_cutaway(can, mode, bore_r, angle_deg);
+    seat_wall_overlay(&mut wall, can, bore_r, insert_m);
+    wall
+}
+
+/// Slice the STL onto the cutaway plane without seating the barrel.
+///
+/// Thread-depth edits reuse this mask and only repaint the cylindrical barrel.
+pub fn build_wall_cutaway(
+    can: &LoadedCan,
+    mode: SliceMode,
+    bore_r: f32,
+    angle_deg: f32,
+) -> WallOverlay {
     let z0 = can.bbox.min[2] - STUB;
     let z1 = can.bbox.max[2] + 0.004;
     let r_max = can.od * 0.5 + 0.003;
@@ -199,7 +213,7 @@ pub fn build_wall_overlay_angled(
     let nr = ((r_max / dr).ceil() as usize).max(8);
     let mut solid = vec![false; nz * nr];
     let mut outline = vec![false; nz * nr];
-    let mut barrel = vec![false; nz * nr];
+    let barrel = vec![false; nz * nr];
 
     match mode {
         SliceMode::AzimuthalAverage => {
@@ -214,24 +228,10 @@ pub fn build_wall_overlay_angled(
             fill_plane_slice_angle(can, angle, z0, dz, dr, nz, nr, &mut solid, &mut outline);
         }
     }
-    paint_stub(
-        can,
-        bore_r,
-        insert_m,
-        z0,
-        dz,
-        dr,
-        nz,
-        nr,
-        &mut solid,
-        &mut barrel,
-        &mut outline,
-    );
     // Exterior air is the polarity anchor. A dropped slice hit must never leave
     // the chamber solid and the outer wall empty.
     repair_slice_polarity(can, z0, dz, dr, nz, nr, &mut solid);
 
-    let insert = crate::mesh::clamp_barrel_insert_m(insert_m);
     WallOverlay {
         z0,
         dz,
@@ -242,8 +242,62 @@ pub fn build_wall_overlay_angled(
         outline,
         barrel,
         breech_z: can.bbox.min[2],
-        muzzle_z: crate::mesh::barrel_muzzle_z(can, insert),
+        muzzle_z: can.bbox.min[2],
         barrel_od: crate::mesh::barrel_outer_radius_m(can, bore_r),
+    }
+}
+
+/// Paint the cylindrical barrel onto a cached unseated cutaway.
+pub fn seat_wall_overlay(wall: &mut WallOverlay, can: &LoadedCan, bore_r: f32, insert_m: f32) {
+    if wall.barrel.len() != wall.solid.len() {
+        wall.barrel = vec![false; wall.solid.len()];
+    } else {
+        wall.barrel.fill(false);
+    }
+    paint_stub(
+        can,
+        bore_r,
+        insert_m,
+        wall.z0,
+        wall.dz,
+        wall.dr,
+        wall.nz,
+        wall.nr,
+        &mut wall.solid,
+        &mut wall.barrel,
+        &mut wall.outline,
+    );
+    repair_slice_polarity(
+        can,
+        wall.z0,
+        wall.dz,
+        wall.dr,
+        wall.nz,
+        wall.nr,
+        &mut wall.solid,
+    );
+    let insert = crate::mesh::clamp_barrel_insert_m(insert_m);
+    wall.muzzle_z = crate::mesh::barrel_muzzle_z(can, insert);
+    wall.barrel_od = crate::mesh::barrel_outer_radius_m(can, bore_r);
+    wall.breech_z = can.bbox.min[2];
+}
+
+/// Fast 2D preview mask from the triangle cutaway, not a 3D voxel grid.
+pub fn preview_cutaway_mask(
+    can: &LoadedCan,
+    bore_r: f32,
+    mode: SliceMode,
+    insert_m: f32,
+    angle_deg: f32,
+) -> crate::mesh::Mask2D {
+    let wall = build_wall_overlay_angled(can, mode, bore_r, insert_m, angle_deg);
+    crate::mesh::Mask2D {
+        nz: wall.nz,
+        nr: wall.nr,
+        dz: wall.dz,
+        dr: wall.dr,
+        z0: wall.z0,
+        solid: wall.solid,
     }
 }
 
@@ -393,14 +447,13 @@ fn fill_plane_slice_angle(
     let (cx, cy) = axis_center(can);
     let (_n, u) = slice_plane_axes(angle_deg);
     let (ct, st) = (u[0], u[1]);
-    let mut segs: Vec<([f32; 2], [f32; 2])> = Vec::new();
-    for t in &can.tris {
-        if let Some((a, b)) = tri_plane_segment_angle(t, cx, cy, ct, st) {
-            if let Some(seg) = clip_positive_radial(a, b) {
-                segs.push(seg);
-            }
-        }
-    }
+    let segs: Vec<([f32; 2], [f32; 2])> = can
+        .tris
+        .par_iter()
+        .filter_map(|t| {
+            tri_plane_segment_angle(t, cx, cy, ct, st).and_then(|(a, b)| clip_positive_radial(a, b))
+        })
+        .collect();
 
     // Keep every unique segment. Loop closure is never a keep/discard test.
     let segs = dedup_slice_segments(&segs, SNAP_GAP);
@@ -1002,7 +1055,8 @@ pub(crate) fn synthetic_suppressor() -> LoadedCan {
         od: r_out * 2.0,
         axis_index: 2,
         breech_at_input_max: false,
-        flipped_by_user: false,
+        thread_cache: std::sync::OnceLock::new(),
+            flipped_by_user: false,
     }
 }
 
@@ -1147,7 +1201,8 @@ pub fn synthetic_six_hole_baffle() -> LoadedCan {
         od: r_out * 2.0,
         axis_index: 2,
         breech_at_input_max: false,
-        flipped_by_user: false,
+        thread_cache: std::sync::OnceLock::new(),
+            flipped_by_user: false,
     }
 }
 
@@ -1343,7 +1398,8 @@ pub fn synthetic_open_seam_suppressor() -> LoadedCan {
         od: r_out * 2.0,
         axis_index: 2,
         breech_at_input_max: false,
-        flipped_by_user: false,
+        thread_cache: std::sync::OnceLock::new(),
+            flipped_by_user: false,
     }
 }
 
@@ -1686,6 +1742,7 @@ mod tests {
             od: r_out * 2.0,
             axis_index: 2,
             breech_at_input_max: false,
+            thread_cache: std::sync::OnceLock::new(),
             flipped_by_user: false,
         }
     }

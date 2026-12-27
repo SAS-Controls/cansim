@@ -23,22 +23,59 @@ struct Params {
     rho_amb: f32,
     r_air: f32,
     inlet_open: u32,
-    _pad0: u32,
-    _pad1: u32,
+    dispatch_x: u32,
+    bullet_on: u32,
     _pad2: u32,
+    bullet_nose_z: f32,
+    bullet_len: f32,
+    bullet_radius: f32,
+    bullet_nose_len: f32,
+    mic_x: f32,
+    mic_y: f32,
+    mic_z: f32,
+    _pad3: f32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read_write> prim: array<f32>;
-@group(0) @binding(2) var<storage, read> solid: array<u32>;
-@group(0) @binding(3) var<storage, read> bullet: array<u32>;
-@group(0) @binding(4) var<storage, read> active: array<u32>;
+@group(0) @binding(2) var<storage, read_write> solid: array<u32>;
+@group(0) @binding(3) var<storage, read_write> bullet: array<u32>;
+@group(0) @binding(4) var<storage, read> live_cell: array<u32>;
 @group(0) @binding(5) var<storage, read_write> cons0: array<f32>;
 @group(0) @binding(6) var<storage, read_write> resid: array<f32>;
 @group(0) @binding(7) var<storage, read_write> scratch: array<f32>;
+@group(0) @binding(8) var<storage, read> static_solid: array<u32>;
+@group(0) @binding(9) var<storage, read_write> probe: array<f32>;
+
+fn cell_id(gid: vec3<u32>) -> u32 {
+    return gid.x + gid.y * params.dispatch_x;
+}
+
+fn bullet_radius_at(s: f32) -> f32 {
+    if (s < 0.0 || s > params.bullet_len) {
+        return 0.0;
+    }
+    let nose = max(params.bullet_nose_len, 1e-6);
+    if (s > nose) {
+        return params.bullet_radius;
+    }
+    let x = (nose - s) / nose;
+    return params.bullet_radius * sqrt(max(1.0 - x * x, 0.0));
+}
+
+fn bullet_contains(z: f32, r: f32) -> bool {
+    if (params.bullet_on == 0u) {
+        return false;
+    }
+    let bullet_base = params.bullet_nose_z - params.bullet_len;
+    if (z < bullet_base || z > params.bullet_nose_z) {
+        return false;
+    }
+    return abs(r) <= bullet_radius_at(params.bullet_nose_z - z) + 1e-6;
+}
 
 fn idx(i: u32, j: u32, k: u32) -> u32 {
-    (k * params.ny + j) * params.nx + i
+    return (k * params.ny + j) * params.nx + i;
 }
 
 fn load_p(id: u32) -> array<f32, 5> {
@@ -239,11 +276,11 @@ fn is_solid_at(i: i32, j: i32, k: i32) -> bool {
     return solid[idx(u32(i), u32(j), u32(k))] != 0u;
 }
 
-fn is_active_at(i: i32, j: i32, k: i32) -> bool {
+fn is_live_cell_at(i: i32, j: i32, k: i32) -> bool {
     if (!inside(i, j, k)) {
         return true;
     }
-    return active[idx(u32(i), u32(j), u32(k))] != 0u;
+    return live_cell[idx(u32(i), u32(j), u32(k))] != 0u;
 }
 
 fn is_bullet_at(i: i32, j: i32, k: i32) -> bool {
@@ -352,8 +389,8 @@ fn face_flux(i: i32, j: i32, k: i32, ni: i32, nj: i32, nk: i32, dir: u32) -> arr
     var wr = add_half(wr0, slp_r, -1.0);
     let solid_l = is_solid_at(il, jl, kl);
     let solid_r = is_solid_at(ir, jr, kr);
-    let act_l = is_active_at(il, jl, kl);
-    let act_r = is_active_at(ir, jr, kr);
+    let act_l = is_live_cell_at(il, jl, kl);
+    let act_r = is_live_cell_at(ir, jr, kr);
     if (solid_l && !solid_r) {
         let vw = select(0.0, params.bullet_speed, dir == 2u && is_bullet_at(il, jl, kl));
         wl = reflect(wr, dir, vw);
@@ -380,13 +417,13 @@ fn face_flux(i: i32, j: i32, k: i32, ni: i32, nj: i32, nk: i32, dir: u32) -> arr
 
 @compute @workgroup_size(64)
 fn cs_residual(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let id = gid.x;
+    let id = cell_id(gid);
     if (id >= params.n) { return; }
     let i = i32(id % params.nx);
     let j = i32((id / params.nx) % params.ny);
     let k = i32(id / (params.nx * params.ny));
     let b = id * 8u;
-    if (solid[id] != 0u || active[id] == 0u) {
+    if (solid[id] != 0u || live_cell[id] == 0u) {
         resid[b] = 0.0; resid[b+1u] = 0.0; resid[b+2u] = 0.0; resid[b+3u] = 0.0; resid[b+4u] = 0.0;
         return;
     }
@@ -406,7 +443,7 @@ fn cs_residual(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn cs_store_cons(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let id = gid.x;
+    let id = cell_id(gid);
     if (id >= params.n) { return; }
     let w = load_p(id);
     let u = to_cons(w);
@@ -416,7 +453,7 @@ fn cs_store_cons(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn cs_save_resid(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let id = gid.x;
+    let id = cell_id(gid);
     if (id >= params.n) { return; }
     let b = id * 8u;
     scratch[b] = resid[b]; scratch[b+1u] = resid[b+1u]; scratch[b+2u] = resid[b+2u]; scratch[b+3u] = resid[b+3u]; scratch[b+4u] = resid[b+4u];
@@ -435,9 +472,9 @@ fn cons_to_prim(u: array<f32, 5>) -> array<f32, 5> {
 
 @compute @workgroup_size(64)
 fn cs_euler(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let id = gid.x;
+    let id = cell_id(gid);
     if (id >= params.n) { return; }
-    if (solid[id] != 0u || active[id] == 0u) {
+    if (solid[id] != 0u || live_cell[id] == 0u) {
         store_p(id, ambient());
         return;
     }
@@ -454,9 +491,9 @@ fn cs_euler(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn cs_heun(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let id = gid.x;
+    let id = cell_id(gid);
     if (id >= params.n) { return; }
-    if (solid[id] != 0u || active[id] == 0u) {
+    if (solid[id] != 0u || live_cell[id] == 0u) {
         store_p(id, ambient());
         return;
     }
@@ -473,9 +510,9 @@ fn cs_heun(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(64)
 fn cs_post(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let id = gid.x;
+    let id = cell_id(gid);
     if (id >= params.n) { return; }
-    if (solid[id] != 0u || active[id] == 0u) {
+    if (solid[id] != 0u || live_cell[id] == 0u) {
         store_p(id, ambient());
         return;
     }
@@ -514,4 +551,114 @@ fn cs_post(@builtin(global_invocation_id) gid: vec3<u32>) {
         w[4] += a * (params.p_amb - w[4]);
     }
     store_p(id, stabilize(w));
+}
+
+fn sample_cell(x: f32, y: f32, z: f32) -> array<f32, 5> {
+    let i = i32(floor((x - params.origin_x) / params.dx));
+    let j = i32(floor((y - params.origin_y) / params.dx));
+    let k = i32(floor((z - params.origin_z) / params.dx));
+    let ic = clamp(i, 0, i32(params.nx) - 1);
+    let jc = clamp(j, 0, i32(params.ny) - 1);
+    let kc = clamp(k, 0, i32(params.nz) - 1);
+    return load_p(idx(u32(ic), u32(jc), u32(kc)));
+}
+
+@compute @workgroup_size(64)
+fn cs_bullet_mark(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let id = cell_id(gid);
+    if (id >= params.n) { return; }
+    let i = id % params.nx;
+    let j = (id / params.nx) % params.ny;
+    let k = id / (params.nx * params.ny);
+    let c = cell_center(i32(i), i32(j), i32(k));
+    let r = sqrt(c.x * c.x + c.y * c.y);
+    let now = static_solid[id] == 0u && bullet_contains(c.z, r);
+    scratch[id * 8u] = select(0.0, 1.0, now);
+}
+
+@compute @workgroup_size(64)
+fn cs_bullet(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let id = cell_id(gid);
+    if (id >= params.n) { return; }
+    let i = id % params.nx;
+    let j = (id / params.nx) % params.ny;
+    let k = id / (params.nx * params.ny);
+    let was = bullet[id] != 0u;
+    let now = scratch[id * 8u] > 0.5;
+    if (was && !now && static_solid[id] == 0u) {
+        var rho = 0.0;
+        var p = 0.0;
+        var ww = 0.0;
+        var uu = 0.0;
+        var count = 0.0;
+        let neigh = array<vec3<i32>, 6>(
+            vec3<i32>(i32(i) - 1, i32(j), i32(k)),
+            vec3<i32>(i32(i) + 1, i32(j), i32(k)),
+            vec3<i32>(i32(i), i32(j) - 1, i32(k)),
+            vec3<i32>(i32(i), i32(j) + 1, i32(k)),
+            vec3<i32>(i32(i), i32(j), i32(k) - 1),
+            vec3<i32>(i32(i), i32(j), i32(k) + 1),
+        );
+        for (var n = 0; n < 6; n++) {
+            let q = neigh[n];
+            if (!inside(q.x, q.y, q.z)) { continue; }
+            let jd = idx(u32(q.x), u32(q.y), u32(q.z));
+            if (static_solid[jd] != 0u || scratch[jd * 8u] > 0.5) { continue; }
+            let w = load_p(jd);
+            rho += w[0];
+            uu += w[1];
+            ww += w[3];
+            p += w[4];
+            count += 1.0;
+        }
+        if (count > 0.0) {
+            store_p(id, stabilize(array<f32, 5>(rho / count, uu / count, 0.0, ww / count, p / count)));
+        } else {
+            store_p(id, array<f32, 5>(params.rho_amb, 0.0, 0.0, params.bullet_speed * 0.15, params.p_amb));
+        }
+    }
+    bullet[id] = select(0u, 1u, now);
+    solid[id] = select(static_solid[id], 1u, now);
+    if (now) {
+        store_p(id, array<f32, 5>(params.rho_amb, 0.0, 0.0, params.bullet_speed, params.p_amb));
+    }
+}
+
+var<workgroup> probe_speed: array<f32, 64>;
+
+@compute @workgroup_size(64)
+fn cs_probe(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let id = cell_id(gid);
+    var speed = 0.0;
+    if (id < params.n && solid[id] == 0u && live_cell[id] != 0u) {
+        let w = load_p(id);
+        let c = sqrt(params.gamma * max(w[4], 1e-6) / max(w[0], 1e-6));
+        speed = max(abs(w[1]) + c, max(abs(w[2]) + c, abs(w[3]) + c)) / params.dx;
+        if (w[0] != w[0] || w[4] != w[4] || w[0] <= 0.0 || w[4] <= 0.0) {
+            probe[3] = 1.0;
+        }
+    }
+    probe_speed[lid.x] = speed;
+    workgroupBarrier();
+    if (lid.x == 0u) {
+        var best = 0.0;
+        for (var t = 0u; t < 64u; t++) {
+            best = max(best, probe_speed[t]);
+        }
+        probe[4u + wid.x + wid.y * nwg.x] = best;
+    }
+    if (id == 0u) {
+        let mic = sample_cell(params.mic_x, params.mic_y, params.mic_z);
+        let breech = sample_cell(0.0, 0.0, params.breech_z + 0.002);
+        let muzzle = sample_cell(0.0, 0.0, params.muzzle_z);
+        var mspeed = sqrt(muzzle[1] * muzzle[1] + muzzle[2] * muzzle[2] + muzzle[3] * muzzle[3]);
+        for (var a = 0; a < 8; a++) {
+            let th = f32(a) * 0.7853982;
+            let s = sample_cell(0.006 * cos(th), 0.006 * sin(th), params.muzzle_z);
+            mspeed = max(mspeed, sqrt(s[1] * s[1] + s[2] * s[2] + s[3] * s[3]));
+        }
+        probe[0] = mic[4];
+        probe[1] = breech[4];
+        probe[2] = mspeed;
+    }
 }

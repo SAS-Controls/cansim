@@ -79,7 +79,13 @@ impl Default for OrientOptions {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ThreadCache {
+    insert_m: f32,
+    socket_r: f32,
+}
+
+#[derive(Debug)]
 pub struct LoadedCan {
     pub name: String,
     pub tris: Vec<Tri>,
@@ -89,6 +95,27 @@ pub struct LoadedCan {
     pub axis_index: usize,
     pub breech_at_input_max: bool,
     pub flipped_by_user: bool,
+    pub(crate) thread_cache: std::sync::OnceLock<ThreadCache>,
+}
+
+impl Clone for LoadedCan {
+    fn clone(&self) -> Self {
+        let thread_cache = std::sync::OnceLock::new();
+        if let Some(cached) = self.thread_cache.get() {
+            let _ = thread_cache.set(cached.clone());
+        }
+        Self {
+            name: self.name.clone(),
+            tris: self.tris.clone(),
+            bbox: self.bbox,
+            length: self.length,
+            od: self.od,
+            axis_index: self.axis_index,
+            breech_at_input_max: self.breech_at_input_max,
+            flipped_by_user: self.flipped_by_user,
+            thread_cache,
+        }
+    }
 }
 
 impl LoadedCan {
@@ -128,7 +155,18 @@ impl LoadedCan {
             axis_index: axis,
             breech_at_input_max: breech_at_max ^ opt.flip_breech,
             flipped_by_user: opt.flip_breech,
+            thread_cache: std::sync::OnceLock::new(),
         }
+    }
+
+    fn thread_cache(&self) -> &ThreadCache {
+        self.thread_cache.get_or_init(|| {
+            let samples = opening_profile(self);
+            ThreadCache {
+                insert_m: detect_barrel_insert_from_profile(self, &samples),
+                socket_r: socket_radius_from_profile(self, &samples).unwrap_or(0.0),
+            }
+        })
     }
 }
 
@@ -361,8 +399,7 @@ pub fn resolve_barrel_insert_m(can: &LoadedCan, requested_m: f64) -> f32 {
 /// Returns 0 when the breech has no usable socket, so callers can fall back to
 /// a caliber-sized barrel wall.
 pub fn detect_socket_radius_m(can: &LoadedCan) -> f32 {
-    let samples = opening_profile(can);
-    socket_radius_from_profile(can, &samples).unwrap_or(0.0)
+    can.thread_cache().socket_r
 }
 
 /// Barrel outer radius: the thread/mount opening, never the blast chamber or can OD.
@@ -385,8 +422,11 @@ pub fn barrel_outer_radius_m(can: &LoadedCan, bore_r: f32) -> f32 {
 /// capped at 35 mm. A can with no clear step returns 0 so a flush adapter stays
 /// available.
 pub fn detect_barrel_insert_m(can: &LoadedCan) -> f32 {
+    can.thread_cache().insert_m
+}
+
+fn detect_barrel_insert_from_profile(can: &LoadedCan, samples: &[(f32, f32)]) -> f32 {
     let z_breech = can.bbox.min[2];
-    let samples = opening_profile(can);
     if samples.len() < 8 {
         return 0.0;
     }
@@ -974,12 +1014,8 @@ pub fn preview_mask_seated_angled(
     insert_m: f32,
     angle_deg: f32,
 ) -> Mask2D {
-    let r_max = can.od * 0.5 + 0.008;
-    let domain = make_domain(can, 0.012, 0.020, r_max);
-    let dx = (can.length / 420.0).clamp(0.00032, 0.00070);
-    let mut grid = voxelize(can, &domain, dx, bore_r);
-    seat_barrel_insert(&mut grid, can, bore_r, insert_m);
-    extract_cutaway_angled(&grid, mode, angle_deg)
+    // Slice the STL onto the 2D cutaway. A full 3D voxelize is reserved for Run.
+    crate::walls::preview_cutaway_mask(can, bore_r, mode, insert_m, angle_deg)
 }
 
 fn point_tri_dist(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
@@ -1273,6 +1309,7 @@ mod tests {
             od: r_out * 2.0,
             axis_index: 2,
             breech_at_input_max: false,
+            thread_cache: std::sync::OnceLock::new(),
             flipped_by_user: false,
         }
     }
@@ -1357,6 +1394,7 @@ mod tests {
             od: r_out * 2.0,
             axis_index: 2,
             breech_at_input_max: false,
+            thread_cache: std::sync::OnceLock::new(),
             flipped_by_user: false,
         }
     }

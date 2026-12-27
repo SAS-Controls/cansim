@@ -7,7 +7,8 @@ use crate::euler3d::{Euler3D, Field3D};
 use crate::gas::{Prim, P_AMB, R_AIR, RHO_AMB};
 use crate::mesh::Grid3;
 use bytemuck::{Pod, Zeroable};
-use std::sync::OnceLock;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Mutex, OnceLock};
 
 static BACKEND: OnceLock<BackendInfo> = OnceLock::new();
 
@@ -63,9 +64,10 @@ impl Solver3D {
             cpu.field.set_active_mask(active.to_vec());
         }
         if gpu_available() {
-            match GpuEuler3D::from_cpu(&cpu) {
-                Ok(gpu) => return Solver3D::Gpu(gpu),
-                Err(_) => {}
+            let built = catch_unwind(AssertUnwindSafe(|| GpuEuler3D::from_cpu(&cpu)));
+            match built {
+                Ok(Ok(gpu)) => return Solver3D::Gpu(gpu),
+                Ok(Err(_)) | Err(_) => {}
             }
         }
         Solver3D::Cpu(cpu)
@@ -75,6 +77,12 @@ impl Solver3D {
         match self {
             Solver3D::Cpu(_) => "CPU".into(),
             Solver3D::Gpu(g) => format!("GPU: {}", g.adapter_name),
+        }
+    }
+
+    pub fn sync_host_field(&mut self) {
+        if let Solver3D::Gpu(s) = self {
+            let _ = s.sync_cpu_field();
         }
     }
 
@@ -119,7 +127,7 @@ impl Solver3D {
     pub fn cfl_dt(&self) -> f64 {
         match self {
             Solver3D::Cpu(s) => s.cfl_dt(),
-            Solver3D::Gpu(s) => s.cpu.cfl_dt(),
+            Solver3D::Gpu(s) => s.cfl_dt(),
         }
     }
 
@@ -129,8 +137,11 @@ impl Solver3D {
             Solver3D::Gpu(s) => match s.step(dt) {
                 Ok(()) => Ok(()),
                 Err(_) => {
-                    // Mid-run GPU failure: finish on the CPU from the last good field.
-                    s.cpu.step(dt)
+                    // Mid-run GPU failure: finish this step and the rest of the run on the CPU.
+                    let mut cpu = s.take_cpu();
+                    let result = cpu.step(dt);
+                    *self = Solver3D::Cpu(cpu);
+                    result
                 }
             },
         }
@@ -139,21 +150,21 @@ impl Solver3D {
     pub fn mic_pressure(&self) -> f64 {
         match self {
             Solver3D::Cpu(s) => s.mic_pressure(),
-            Solver3D::Gpu(s) => s.cpu.mic_pressure(),
+            Solver3D::Gpu(s) => s.mic_pressure(),
         }
     }
 
     pub fn breech_pressure(&self) -> f64 {
         match self {
             Solver3D::Cpu(s) => s.breech_pressure(),
-            Solver3D::Gpu(s) => s.cpu.breech_pressure(),
+            Solver3D::Gpu(s) => s.breech_pressure(),
         }
     }
 
     pub fn muzzle_speed(&self) -> f64 {
         match self {
             Solver3D::Cpu(s) => s.muzzle_speed(),
-            Solver3D::Gpu(s) => s.cpu.muzzle_speed(),
+            Solver3D::Gpu(s) => s.muzzle_speed(),
         }
     }
 }
@@ -182,9 +193,17 @@ struct GpuParams {
     rho_amb: f32,
     r_air: f32,
     inlet_open: u32,
-    pad0: u32,
-    pad1: u32,
+    dispatch_x: u32,
+    bullet_on: u32,
     pad2: u32,
+    bullet_nose_z: f32,
+    bullet_len: f32,
+    bullet_radius: f32,
+    bullet_nose_len: f32,
+    mic_x: f32,
+    mic_y: f32,
+    mic_z: f32,
+    pad3: f32,
 }
 
 pub struct GpuEuler3D {
@@ -207,11 +226,56 @@ pub struct GpuEuler3D {
     pipe_euler: wgpu::ComputePipeline,
     pipe_heun: wgpu::ComputePipeline,
     pipe_post: wgpu::ComputePipeline,
+    pipe_bullet_mark: wgpu::ComputePipeline,
+    pipe_bullet: wgpu::ComputePipeline,
+    pipe_probe: wgpu::ComputePipeline,
+    static_solid_buf: wgpu::Buffer,
+    probe_buf: wgpu::Buffer,
+    error_flag: Arc<Mutex<Option<String>>>,
+    max_groups: u32,
+    dispatch: (u32, u32, u32),
+    field_dirty: bool,
+    probe: GpuProbe,
+    steps_since_poll: u32,
     n: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct GpuProbe {
+    mic_p: f64,
+    breech_p: f64,
+    muzzle_speed: f64,
+    max_s: f64,
+    bad: bool,
+    valid: bool,
+}
+
+/// 2D workgroup grid so a flat cell count can exceed 65,535 groups.
+pub fn dispatch_grid(n: u32, max_groups_per_dim: u32) -> (u32, u32, u32) {
+    let groups = n.div_ceil(64).max(1);
+    let max_x = max_groups_per_dim.max(1);
+    let gx = groups.min(max_x);
+    let gy = groups.div_ceil(gx).max(1);
+    (gx, gy, 1)
+}
+
+/// Device limits requested for the 3D compute solver.
+/// Returns `None` when the adapter cannot bind the shader's storage buffers.
+pub fn required_compute_limits(adapter: &wgpu::Limits) -> Option<wgpu::Limits> {
+    if adapter.max_storage_buffers_per_shader_stage < 9 {
+        return None;
+    }
+    if adapter.max_compute_invocations_per_workgroup < 64 {
+        return None;
+    }
+    if adapter.max_compute_workgroups_per_dimension < 1 {
+        return None;
+    }
+    Some(adapter.clone())
+}
+
 impl GpuEuler3D {
-    fn probe() -> Result<String, String> {
+    pub(crate) fn probe() -> Result<String, String> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
             ..Default::default()
@@ -223,8 +287,8 @@ impl GpuEuler3D {
             return Err("CPU adapter skipped".into());
         }
         let limits = adapter.limits();
-        if limits.max_compute_invocations_per_workgroup < 64 {
-            return Err("compute workgroup too small".into());
+        if required_compute_limits(&limits).is_none() {
+            return Err("adapter cannot run the 3D compute shader".into());
         }
         Ok(info.name)
     }
@@ -240,25 +304,42 @@ impl GpuEuler3D {
         if info.device_type == wgpu::DeviceType::Cpu {
             return Err("CPU adapter skipped".into());
         }
+        Self::from_cpu_on_adapter(cpu, adapter, info)
+    }
+
+    fn from_cpu_on_adapter(
+        cpu: &Euler3D,
+        adapter: wgpu::Adapter,
+        info: wgpu::AdapterInfo,
+    ) -> Result<Self, String> {
         let n = cpu.field.w.len();
         let bytes = (n * 8 * 4) as u64;
         let limits = adapter.limits();
+        let Some(required_limits) = required_compute_limits(&limits) else {
+            return Err("adapter cannot run the 3D compute shader".into());
+        };
         if bytes > limits.max_storage_buffer_binding_size as u64
             || bytes > limits.max_buffer_size
         {
             return Err("3D field exceeds GPU buffer limits".into());
         }
-        let mut desc = wgpu::DeviceDescriptor {
+        let desc = wgpu::DeviceDescriptor {
             label: Some("cansim-euler3d"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            required_limits,
             memory_hints: wgpu::MemoryHints::Performance,
         };
-        desc.required_limits.max_storage_buffer_binding_size =
-            limits.max_storage_buffer_binding_size;
-        desc.required_limits.max_buffer_size = limits.max_buffer_size;
         let (device, queue) = pollster::block_on(adapter.request_device(&desc, None))
             .map_err(|e| format!("wgpu device: {e}"))?;
+        let error_flag = Arc::new(Mutex::new(None));
+        let error_slot = error_flag.clone();
+        device.on_uncaptured_error(Box::new(move |err| {
+            if let Ok(mut slot) = error_slot.lock() {
+                *slot = Some(err.to_string());
+            }
+        }));
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("euler3d"),
@@ -270,12 +351,14 @@ impl GpuEuler3D {
             entries: &[
                 uniform_entry(0),
                 storage_entry(1, false),
-                storage_entry(2, true),
-                storage_entry(3, true),
+                storage_entry(2, false),
+                storage_entry(3, false),
                 storage_entry(4, true),
                 storage_entry(5, false),
                 storage_entry(6, false),
                 storage_entry(7, false),
+                storage_entry(8, true),
+                storage_entry(9, false),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -299,6 +382,9 @@ impl GpuEuler3D {
         let pipe_euler = make_pipe("cs_euler");
         let pipe_heun = make_pipe("cs_heun");
         let pipe_post = make_pipe("cs_post");
+        let pipe_bullet_mark = make_pipe("cs_bullet_mark");
+        let pipe_bullet = make_pipe("cs_bullet");
+        let pipe_probe = make_pipe("cs_probe");
 
         let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("params"),
@@ -313,6 +399,11 @@ impl GpuEuler3D {
         let cons_buf = storage_buf(&device, "cons", bytes, false);
         let resid_buf = storage_buf(&device, "resid", bytes, false);
         let scratch_buf = storage_buf(&device, "scratch", bytes, false);
+        let static_solid_buf = storage_buf(&device, "static-solid", (n * 4) as u64, false);
+        let max_groups = limits.max_compute_workgroups_per_dimension.max(1);
+        let dispatch = dispatch_grid(n as u32, max_groups);
+        let probe_groups = dispatch.0.saturating_mul(dispatch.1).max(1);
+        let probe_buf = storage_buf(&device, "probe", ((4 + probe_groups) * 4) as u64, true);
 
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("euler3d-bind"),
@@ -350,8 +441,27 @@ impl GpuEuler3D {
                     binding: 7,
                     resource: scratch_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: static_solid_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: probe_buf.as_entire_binding(),
+                },
             ],
         });
+
+        if let Some(err) = pollster::block_on(device.pop_error_scope())
+            .or(pollster::block_on(device.pop_error_scope()))
+        {
+            return Err(format!("wgpu setup: {err}"));
+        }
+        if let Ok(slot) = error_flag.lock() {
+            if let Some(err) = slot.as_ref() {
+                return Err(format!("wgpu setup: {err}"));
+            }
+        }
 
         let mut gpu = Self {
             cpu: clone_solver(cpu),
@@ -373,9 +483,21 @@ impl GpuEuler3D {
             pipe_euler,
             pipe_heun,
             pipe_post,
+            pipe_bullet_mark,
+            pipe_bullet,
+            pipe_probe,
+            static_solid_buf,
+            probe_buf,
+            error_flag,
+            max_groups,
+            dispatch,
+            field_dirty: false,
+            probe: GpuProbe::default(),
+            steps_since_poll: 0,
             n,
         };
         gpu.upload_field()?;
+        gpu.refresh_probe()?;
         Ok(gpu)
     }
 
@@ -385,6 +507,7 @@ impl GpuEuler3D {
         let mut solid = vec![0u32; n];
         let mut bullet = vec![0u32; n];
         let mut active = vec![1u32; n];
+        let mut static_solid = vec![0u32; n];
         for i in 0..n {
             let w = self.cpu.field.w[i];
             prim[i * 8] = w.rho as f32;
@@ -394,6 +517,7 @@ impl GpuEuler3D {
             prim[i * 8 + 4] = w.p as f32;
             solid[i] = self.cpu.field.solid[i] as u32;
             bullet[i] = self.cpu.field.bullet[i] as u32;
+            static_solid[i] = self.cpu.field.static_solid[i] as u32;
             active[i] = self.cpu.field.active.get(i).copied().unwrap_or(true) as u32;
         }
         self.queue
@@ -404,6 +528,12 @@ impl GpuEuler3D {
             .write_buffer(&self.bullet_buf, 0, bytemuck::cast_slice(&bullet));
         self.queue
             .write_buffer(&self.active_buf, 0, bytemuck::cast_slice(&active));
+        self.queue.write_buffer(
+            &self.static_solid_buf,
+            0,
+            bytemuck::cast_slice(&static_solid),
+        );
+        self.field_dirty = false;
         Ok(())
     }
 
@@ -443,7 +573,119 @@ impl GpuEuler3D {
         }
         drop(data);
         staging.unmap();
+        self.field_dirty = false;
         Ok(())
+    }
+
+    fn sync_cpu_field(&mut self) -> Result<(), String> {
+        if self.field_dirty {
+            self.download_field()?;
+            self.cpu.sync_bullet_public();
+        }
+        Ok(())
+    }
+
+    fn take_cpu(&mut self) -> Euler3D {
+        let _ = self.sync_cpu_field();
+        clone_solver(&self.cpu)
+    }
+
+    fn check_gpu_error(&self) -> Result<(), String> {
+        if let Ok(slot) = self.error_flag.lock() {
+            if let Some(err) = slot.as_ref() {
+                return Err(format!("GPU error: {err}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn read_buffer(&self, buf: &wgpu::Buffer, bytes: u64) -> Result<Vec<u8>, String> {
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: bytes.max(16),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("probe-dl"),
+            });
+        encoder.copy_buffer_to_buffer(buf, 0, &staging, 0, bytes);
+        self.queue.submit(Some(encoder.finish()));
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|_| "GPU download cancelled".to_string())?
+            .map_err(|e| format!("GPU map failed: {e}"))?;
+        let data = slice.get_mapped_range().to_vec();
+        staging.unmap();
+        Ok(data)
+    }
+
+    fn refresh_probe(&mut self) -> Result<(), String> {
+        self.write_params(0.0);
+        self.dispatch(&self.pipe_probe);
+        self.device.poll(wgpu::Maintain::Wait);
+        self.check_gpu_error()?;
+        let groups = self.dispatch.0.saturating_mul(self.dispatch.1).max(1);
+        let bytes = ((4 + groups) * 4) as u64;
+        let raw = self.read_buffer(&self.probe_buf, bytes)?;
+        let vals: &[f32] = bytemuck::cast_slice(&raw[..bytes as usize]);
+        let mut max_s = 1e-9f32;
+        for v in vals.iter().skip(4) {
+            if v.is_finite() {
+                max_s = max_s.max(*v);
+            }
+        }
+        if self.cpu.field.bullet_speed > 0.0 {
+            max_s = max_s.max((self.cpu.field.bullet_speed / self.cpu.field.dx) as f32);
+        }
+        self.probe = GpuProbe {
+            mic_p: vals[0] as f64,
+            breech_p: vals[1] as f64,
+            muzzle_speed: vals[2] as f64,
+            max_s: max_s as f64,
+            bad: vals[3] > 0.5,
+            valid: true,
+        };
+        Ok(())
+    }
+
+    fn cfl_dt(&self) -> f64 {
+        if self.probe.valid {
+            crate::solver::CFL / self.probe.max_s.max(1e-9)
+        } else {
+            self.cpu.cfl_dt()
+        }
+    }
+
+    fn mic_pressure(&self) -> f64 {
+        if self.probe.valid {
+            self.probe.mic_p
+        } else {
+            self.cpu.mic_pressure()
+        }
+    }
+
+    fn breech_pressure(&self) -> f64 {
+        if self.probe.valid {
+            self.probe.breech_p
+        } else {
+            self.cpu.breech_pressure()
+        }
+    }
+
+    fn muzzle_speed(&self) -> f64 {
+        if self.probe.valid {
+            self.probe.muzzle_speed
+        } else {
+            self.cpu.muzzle_speed()
+        }
     }
 
     fn write_params(&self, dt: f64) {
@@ -482,9 +724,25 @@ impl GpuEuler3D {
             rho_amb: RHO_AMB as f32,
             r_air: R_AIR as f32,
             inlet_open: inlet_open as u32,
-            pad0: 0,
-            pad1: 0,
+            dispatch_x: self.dispatch.0.saturating_mul(64),
+            bullet_on: self.cpu.bullet.is_some() as u32,
             pad2: 0,
+            bullet_nose_z: self.cpu.bullet_nose_z as f32,
+            bullet_len: self.cpu.bullet.map(|b| b.length_m as f32).unwrap_or(0.0),
+            bullet_radius: self
+                .cpu
+                .bullet
+                .map(|b| b.radius_m() as f32)
+                .unwrap_or(0.0),
+            bullet_nose_len: self
+                .cpu
+                .bullet
+                .map(|b| b.nose_length_m() as f32)
+                .unwrap_or(0.0),
+            mic_x: self.cpu.mic[0] as f32,
+            mic_y: self.cpu.mic[1] as f32,
+            mic_z: self.cpu.mic[2] as f32,
+            pad3: 0.0,
         };
         self.queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
@@ -501,17 +759,27 @@ impl GpuEuler3D {
             });
             pass.set_pipeline(pipe);
             pass.set_bind_group(0, &self.bind, &[]);
-            let groups = (self.n as u32).div_ceil(64);
-            pass.dispatch_workgroups(groups, 1, 1);
+            let (gx, gy, gz) = dispatch_grid(self.n as u32, self.max_groups);
+            pass.dispatch_workgroups(gx, gy, gz);
         }
         self.queue.submit(Some(encoder.finish()));
     }
 
     fn step(&mut self, dt: f64) -> Result<(), String> {
+        let stepped = catch_unwind(AssertUnwindSafe(|| self.step_gpu(dt)));
+        match stepped {
+            Ok(result) => result,
+            Err(_) => Err("GPU 3D solver panicked".into()),
+        }
+    }
+
+    fn step_gpu(&mut self, dt: f64) -> Result<(), String> {
+        self.check_gpu_error()?;
         if let Some(spec) = self.cpu.bullet {
             self.cpu.bullet_nose_z = spec.nose_after(self.cpu.bullet_nose_z, dt);
-            self.cpu.sync_bullet_public();
-            self.upload_field()?;
+            self.write_params(dt);
+            self.dispatch(&self.pipe_bullet_mark);
+            self.dispatch(&self.pipe_bullet);
         }
         self.write_params(dt);
         self.dispatch(&self.pipe_store);
@@ -526,14 +794,17 @@ impl GpuEuler3D {
         self.dispatch(&self.pipe_heun);
         self.write_params(dt);
         self.dispatch(&self.pipe_post);
-        self.device.poll(wgpu::Maintain::Wait);
-        self.download_field()?;
         if self.cpu.bullet.is_some() {
-            self.cpu.sync_bullet_public();
-            self.upload_field()?;
+            self.write_params(dt);
+            self.dispatch(&self.pipe_bullet_mark);
+            self.dispatch(&self.pipe_bullet);
         }
         self.cpu.t += dt;
-        if self.cpu.field.any_bad() {
+        self.field_dirty = true;
+        self.steps_since_poll = self.steps_since_poll.saturating_add(1);
+        // Tiny probe readback keeps CFL and mic traces current without copying the volume.
+        self.refresh_probe()?;
+        if self.probe.bad {
             return Err("GPU 3D solver produced a non-physical state".into());
         }
         Ok(())
@@ -624,6 +895,69 @@ mod tests {
         assert!(
             label == "CPU" || label.starts_with("GPU:"),
             "unexpected backend label {label}"
+        );
+    }
+
+    #[test]
+    fn gpu_solver_steps_when_a_device_is_present() {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..Default::default()
+        });
+        let Some(adapter) = pollster::block_on(request_best_adapter(&instance)) else {
+            return;
+        };
+        let info = adapter.get_info();
+        let grid = crate::mesh::Grid3 {
+            nx: 8,
+            ny: 8,
+            nz: 12,
+            dx: 0.002,
+            origin: [-0.008, -0.008, -0.004],
+            solid: vec![false; 8 * 8 * 12],
+        };
+        let drive =
+            crate::ammo::BlastDrive::from_preset(crate::ammo::AmmoPreset::Lr22Standard, 16.0);
+        let cpu = Euler3D::new(&grid, drive, 0.012, 0.0, [0.0, 0.02, 0.014]);
+        let mut gpu = GpuEuler3D::from_cpu_on_adapter(&cpu, adapter, info).expect("GPU solver");
+        gpu.step(1.0e-7).expect("GPU step");
+        gpu.sync_cpu_field().expect("download");
+        assert!(gpu.cpu.field.w.iter().all(|w| w.p.is_finite() && w.rho > 0.0));
+    }
+
+    #[test]
+    fn required_limits_reject_downlevel_storage_buffers() {
+        let down = wgpu::Limits::downlevel_defaults();
+        assert!(
+            down.max_storage_buffers_per_shader_stage < 8,
+            "downlevel defaults only allow {} storage buffers",
+            down.max_storage_buffers_per_shader_stage
+        );
+        assert!(required_compute_limits(&down).is_none());
+        let mut capable = wgpu::Limits::default();
+        capable.max_storage_buffers_per_shader_stage = 9;
+        capable.max_compute_invocations_per_workgroup = 64;
+        let requested = required_compute_limits(&capable).expect("capable adapter");
+        assert!(requested.max_storage_buffers_per_shader_stage >= 9);
+    }
+
+    #[test]
+    fn dispatch_2d_covers_more_than_five_million_cells() {
+        let n = 5_000_001u32;
+        let (gx, gy, gz) = dispatch_grid(n, 65_535);
+        assert_eq!(gz, 1);
+        assert!(gx <= 65_535 && gy <= 65_535);
+        assert!(gx as u64 * gy as u64 * 64 >= n as u64);
+        let stride = gx * 64;
+        let last = n - 1;
+        let lx = last % stride;
+        let ly = last / stride;
+        assert!(lx < stride);
+        assert!(ly < gy);
+        let one_d = n.div_ceil(64);
+        assert!(
+            one_d > 65_535,
+            "1D dispatch would exceed the 65535 workgroup limit"
         );
     }
 }

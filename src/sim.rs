@@ -483,6 +483,7 @@ pub fn run_simulation(
             let slice_angle = cfg.slice_angle();
             volume_stride = crate::viz::volume_snap_stride(solver.field().w.len(), 110);
             {
+                solver.sync_host_field();
                 let mut frame = CutawayFrame::from_3d_cut_angle(
                     solver.field(),
                     solver.gamma(),
@@ -531,6 +532,7 @@ pub fn run_simulation(
                     );
                 }
                 if solver.t() - last_snap >= snap_every_t || solver.t() >= t_end {
+                    solver.sync_host_field();
                     let mut frame = CutawayFrame::from_3d_cut_angle(
                         solver.field(),
                         solver.gamma(),

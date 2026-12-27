@@ -17,6 +17,32 @@ CanSim v0.2.20 · Windows 10/11 · Portable desktop app
 - [Command-line runs](#command-line-runs)
 - [Troubleshooting](#troubleshooting)
 
+## Screenshots
+
+![Cutaway preview with Slice 90 selected](screenshots/cansim_v0220_preview.png)
+
+*Cutaway preview in v0.2.20. Thread shows the seated barrel depth, and Slice 90° rotates the cut.*
+
+![Compare preview of Can A and Can B](screenshots/cansim_v0220_compare_preview.png)
+
+*Compare preview. Both cans use the same settings, and Auto Thread shows each detected insertion depth.*
+
+![Slice angle set to 45 degrees](screenshots/cansim_v0220_slice_angle.png)
+
+*Slice angle and its shortcut buttons. After a 3D run, the same control re-cuts the stored volume.*
+
+![Finished Compare metrics](screenshots/cansim_v0220_compare_done.png)
+
+*Finished Compare run with both cans and the B − A deltas.*
+
+![3-Panel Compare view](screenshots/cansim_v0220_threepanel.png)
+
+*3-Panel stacks Pressure, Velocity, and Schlieren for both cans.*
+
+![Help and Settings Guide](screenshots/help_guide.png)
+
+*The built-in Help guide. Esc closes it.*
+
 ## Quick start
 
 > **Before you click Run:** The breech must be on the left of the preview and the muzzle on the right. If the ends are reversed, the blast enters the wrong end of the can.
@@ -100,7 +126,7 @@ In Custom mode, changing Barrel does not rescale Peak, Gas T, or Decay, but it s
 | Run | Button | Builds the mesh and starts the solve using the current settings. Starting a new run clears the previous results, so save them first. |
 | Stop | Button | Stops the current solve and keeps the loaded cans and settings. A stopped run covers only part of the shot; rerun before comparing it with completed runs. |
 
-3D runs use a GPU compute solver when a compatible DirectX 12 or Vulkan adapter is present, and fall back to the multi-core CPU solver otherwise. The header shows `GPU: <adapter>` or `CPU`. There is no thread-count setting. On a multi-core computer, close other heavy jobs during long 3D runs and run simulations one at a time. The app uses very little CPU while idle.
+3D runs use a GPU compute solver when a compatible DirectX 12 or Vulkan adapter is present, and fall back to the multi-core CPU solver otherwise. The header shows `GPU: <adapter>` or `CPU`. If the GPU rejects the 3D shader or reports a device error, CanSim continues the run on the CPU instead of closing. There is no thread-count setting. On a multi-core computer, close other heavy jobs during long 3D runs and run simulations one at a time. The app uses very little CPU while idle.
 
 ## 2D Axi versus 3D
 
