@@ -6,6 +6,8 @@
 
 **CanSim** is a fast, portable Windows desktop simulator for suppressor muzzle blast. Drop in an STL, pick a caliber and barrel length, and compare can designs from the cutaway, the virtual-mic waveform, and the acoustic numbers.
 
+See the [User Guide](docs/USER_GUIDE.md) for setup instructions and a detailed explanation of every setting, including 2D and 3D modes, quality levels, and Slice angle.
+
 It ships as one file, `CanSim.exe`. There is no Docker, no OpenFOAM install, no Python runtime, no `ffmpeg`, and no extra DLL folder. On Windows 10/11, copy the executable anywhere and double-click it.
 
 The solver is a compressible Euler blast model with a moving bullet, on by default. A rigid caliber-sized bullet travels down the bore, plugs each baffle hole as it passes, and pushes a precursor wave ahead of the nose. High-pressure gas trails the bullet once its base clears the barrel stub. Uncheck **Simulate bullet** for a gas-only run that matches older CanSim versions.
