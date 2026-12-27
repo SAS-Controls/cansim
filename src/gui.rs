@@ -6,9 +6,7 @@ use cansim::idle::{
     should_request_repaint, view_cache_needs_rebuild, view_cache_stamp, PreviewCacheKey,
     RepaintActivity,
 };
-use cansim::mesh::{
-    clamp_slice_angle_deg, slice_angle_label, LoadedCan, OrientOptions, SliceMode,
-};
+use cansim::mesh::{clamp_slice_angle_deg, slice_angle_label, LoadedCan, OrientOptions, SliceMode};
 use cansim::metrics::{CompareDelta, Metrics};
 use cansim::session::{load_session, save_session, SavedCan, SavedSession};
 use cansim::sim::{
@@ -251,7 +249,12 @@ impl CanSimApp {
         cfg
     }
 
-    fn slot_key(&self, path: &Option<PathBuf>, insert_mm: f32, auto: bool) -> Option<PreviewCacheKey> {
+    fn slot_key(
+        &self,
+        path: &Option<PathBuf>,
+        insert_mm: f32,
+        auto: bool,
+    ) -> Option<PreviewCacheKey> {
         let path = path.as_ref()?;
         // Auto detection is encoded as a negative insert so the first preview
         // rebuilds once the measured thread depth lands in the slider.
@@ -330,6 +333,16 @@ impl CanSimApp {
 
         let path_a = if need_a { self.path_a.clone() } else { None };
         let path_b = if need_b { self.path_b.clone() } else { None };
+        let reuse_a = reusable_can(
+            self.can_a.as_ref(),
+            self.preview_key_a.as_ref(),
+            key_a.as_ref(),
+        );
+        let reuse_b = reusable_can(
+            self.can_b.as_ref(),
+            self.preview_key_b.as_ref(),
+            key_b.as_ref(),
+        );
         let orient = self.orient();
         let slice = self.slice;
         let slice_angle = clamp_slice_angle_deg(self.slice_angle_deg);
@@ -347,15 +360,35 @@ impl CanSimApp {
         };
         self.preview_gen = self.preview_gen.wrapping_add(1);
         let gen = self.preview_gen;
-        self.status = "Building cutaway preview...".into();
+        if !self.has_frames() {
+            self.status = "Building cutaway preview...".into();
+        }
         let (tx, rx) = mpsc::channel();
         self.preview_rx = Some(rx);
         thread::spawn(move || {
             let a = path_a.map(|p| {
-                build_preview_slot(&p, &orient, slice, slice_angle, bore, &cfg, insert_a)
+                build_preview_slot(
+                    &p,
+                    reuse_a,
+                    &orient,
+                    slice,
+                    slice_angle,
+                    bore,
+                    &cfg,
+                    insert_a,
+                )
             });
             let b = path_b.map(|p| {
-                build_preview_slot(&p, &orient, slice, slice_angle, bore, &cfg, insert_b)
+                build_preview_slot(
+                    &p,
+                    reuse_b,
+                    &orient,
+                    slice,
+                    slice_angle,
+                    bore,
+                    &cfg,
+                    insert_b,
+                )
             });
             let _ = tx.send(PreviewMsg::Ready {
                 gen,
@@ -389,12 +422,14 @@ impl CanSimApp {
         if let Some(result) = a {
             match result {
                 Ok(slot) => {
-                    self.status = format!(
-                        "Loaded {}   {:.0} mm OAL   {:.1} mm OD   breech at inlet",
-                        slot.can.name,
-                        slot.can.length * 1000.0,
-                        slot.can.od * 1000.0
-                    );
+                    if !self.has_frames() {
+                        self.status = format!(
+                            "Loaded {}   {:.0} mm OAL   {:.1} mm OD   breech at inlet",
+                            slot.can.name,
+                            slot.can.length * 1000.0,
+                            slot.can.od * 1000.0
+                        );
+                    }
                     self.preview_tex = Some(Self::texture_from_rgb(ctx, "preview", &slot.image));
                     self.wall_a = slot.wall.clone();
                     self.can_a = Some(slot.can);
@@ -429,7 +464,7 @@ impl CanSimApp {
                         result.wall = slot.wall.clone();
                     }
                     self.view_b_stamp.clear();
-                    if self.can_a.is_some() {
+                    if self.can_a.is_some() && !self.has_frames() {
                         self.status = format!(
                             "Compare ready   A {}   B {}",
                             self.can_a.as_ref().map(|c| c.name.as_str()).unwrap_or("A"),
@@ -710,22 +745,30 @@ impl CanSimApp {
         let angle = clamp_slice_angle_deg(self.slice_angle_deg);
         let mut need_rerun = false;
         let mut resliced = false;
+        let mut saved_without_volumes = false;
         if let Some(result) = self.result_a.as_mut() {
-            if result.volumes.is_some() {
+            if result.can_reslice_3d() {
                 resliced |= result.reslice_3d(angle);
             } else if (result.solved_slice_angle_deg - angle).abs() > 0.5 {
                 need_rerun = true;
+                saved_without_volumes = result.volumes.is_none() && self.mode == SimMode::Full3D;
             }
         }
         if let Some(result) = self.result_b.as_mut() {
-            if result.volumes.is_some() {
+            if result.can_reslice_3d() {
                 resliced |= result.reslice_3d(angle);
             } else if (result.solved_slice_angle_deg - angle).abs() > 0.5 {
                 need_rerun = true;
+                saved_without_volumes |= result.volumes.is_none() && self.mode == SimMode::Full3D;
             }
         }
         if resliced {
-            self.status = format!("Re-sliced 3D cutaway at {angle:.0}°");
+            self.status =
+                format!("Re-sliced 3D cutaway at {angle:.0}°. Playback keeps the new view angle.");
+        } else if saved_without_volumes {
+            self.status = format!(
+                "Slice {angle:.0}°. This saved run keeps one cut. Reload the STL and run 3D again to rotate during playback."
+            );
         } else if need_rerun {
             self.status = format!(
                 "Slice {angle:.0}°. Re-run to solve the fluid on this cut. Saved frames stay on the original slice."
@@ -733,6 +776,22 @@ impl CanSimApp {
         }
         self.view_stamp.clear();
         self.view_b_stamp.clear();
+    }
+
+    fn slice_angle_fine_print(&self) -> &'static str {
+        let live_3d = self.result_a.as_ref().is_some_and(|r| r.can_reslice_3d())
+            || self.result_b.as_ref().is_some_and(|r| r.can_reslice_3d());
+        if live_3d {
+            "Rotates the can to show different view angles. After this 3D run, drag during playback to re-cut the result without solving again."
+        } else if self.result_a.is_some() && self.mode == SimMode::Full3D {
+            "Rotates the can to show different view angles. This saved 3D run keeps one cut. Reload the STL and run again to rotate during playback."
+        } else if self.result_a.is_some() {
+            "Rotates the can to show different view angles. 2D Axi solves one cut, so click Run to update the flow on a new angle."
+        } else if self.mode == SimMode::Full3D {
+            "Rotates the can to show different view angles. After a 3D run you can keep rotating while the frames play back."
+        } else {
+            "Rotates the can to show different view angles. 2D Axi solves the cut at this angle."
+        }
     }
 
     fn reset_all(&mut self) {
@@ -1038,6 +1097,11 @@ impl CanSimApp {
             }
         }
         if done {
+            if self.result_a.is_some() {
+                let done_status = self.status.clone();
+                self.apply_slice_to_results();
+                self.status = done_status;
+            }
             self.running = false;
             self.rx = None;
             self.progress = 1.0;
@@ -1171,8 +1235,27 @@ impl CanSimApp {
     }
 }
 
+fn reusable_can(
+    can: Option<&LoadedCan>,
+    cached: Option<&PreviewCacheKey>,
+    next: Option<&PreviewCacheKey>,
+) -> Option<LoadedCan> {
+    let can = can?;
+    if can.tris.is_empty() {
+        return None;
+    }
+    let cached = cached?;
+    let next = next?;
+    if cached.path == next.path && cached.flip == next.flip && cached.axis == next.axis {
+        Some(can.clone())
+    } else {
+        None
+    }
+}
+
 fn build_preview_slot(
     path: &std::path::Path,
+    loaded: Option<LoadedCan>,
     orient: &OrientOptions,
     slice: SliceMode,
     slice_angle: f32,
@@ -1180,7 +1263,10 @@ fn build_preview_slot(
     cfg: &SimConfig,
     insert_m: f32,
 ) -> Result<PreviewSlot, String> {
-    let can = load_can(path, orient)?;
+    let can = match loaded {
+        Some(can) if !can.tris.is_empty() => can,
+        _ => load_can(path, orient)?,
+    };
     let insert = if insert_m < 0.0 {
         cansim::mesh::detect_barrel_insert_m(&can)
     } else {
@@ -1230,13 +1316,41 @@ fn stack_png(a: &image::RgbImage, b: &image::RgbImage) -> image::RgbImage {
     img
 }
 
+const TOOLTIP_FILL: Color32 = Color32::from_rgb(0x12, 0x12, 0x12);
+const TOOLTIP_STROKE: Color32 = Color32::from_rgb(0x8A, 0xB4, 0xD6);
+const TOOLTIP_TEXT: Color32 = Color32::from_rgb(0xF7, 0xF7, 0xF7);
+
+trait HoverTip {
+    fn hover_tip(self, text: impl AsRef<str>) -> Self;
+}
+
+impl HoverTip for egui::Response {
+    fn hover_tip(self, text: impl AsRef<str>) -> Self {
+        let text = text.as_ref().to_owned();
+        self.on_hover_ui(move |ui| {
+            ui.set_max_width(ui.spacing().tooltip_width);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.add(
+                egui::Label::new(
+                    RichText::new(text)
+                        .size(15.0)
+                        .color(TOOLTIP_TEXT)
+                        .line_height(Some(21.0)),
+                )
+                .wrap(),
+            );
+        })
+    }
+}
+
 fn apply_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.visuals = egui::Visuals::dark();
     style.visuals.dark_mode = true;
     style.visuals.override_text_color = Some(TEXT_PRIMARY);
     style.visuals.panel_fill = BG_DARK;
-    style.visuals.window_fill = BG_MEDIUM;
+    style.visuals.window_fill = TOOLTIP_FILL;
+    style.visuals.window_stroke = Stroke::new(1.5_f32, TOOLTIP_STROKE);
     style.visuals.extreme_bg_color = BG_INPUT;
     style.visuals.faint_bg_color = BG_CARD;
     style.visuals.widgets.noninteractive.bg_fill = BG_CARD;
@@ -1255,8 +1369,11 @@ fn apply_theme(ctx: &egui::Context) {
     style.visuals.widgets.hovered.rounding = Rounding::same(6.0);
     style.visuals.widgets.active.rounding = Rounding::same(6.0);
     style.visuals.window_rounding = Rounding::same(8.0);
+    style.visuals.menu_rounding = Rounding::same(8.0);
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.button_padding = Vec2::new(10.0, 6.0);
+    style.spacing.tooltip_width = 540.0;
+    style.spacing.menu_margin = Margin::symmetric(14.0, 12.0);
     style.text_styles.insert(
         egui::TextStyle::Heading,
         FontId::new(18.0, FontFamily::Proportional),
@@ -1332,7 +1449,7 @@ fn full_width_button(ui: &mut egui::Ui, button: egui::Button<'_>) -> egui::Respo
 
 fn field_label(ui: &mut egui::Ui, text: &str, tip: &str) {
     ui.label(RichText::new(text).size(11.0).color(TEXT_SECONDARY))
-        .on_hover_text(tip);
+        .hover_tip(tip);
 }
 
 fn filename_chip(ui: &mut egui::Ui, path: Option<&PathBuf>, empty: &str) {
@@ -1357,7 +1474,7 @@ fn filename_chip(ui: &mut egui::Ui, path: Option<&PathBuf>, empty: &str) {
             ui.set_min_width((width - 16.0).max(32.0));
             ui.set_max_width((width - 16.0).max(32.0));
             ui.add(egui::Label::new(RichText::new(text).size(11.0).color(color)).truncate())
-                .on_hover_text(tip);
+                .hover_tip(tip);
         });
 }
 
@@ -1375,12 +1492,12 @@ fn thread_depth_controls(
             Vec2::new(58.0, 22.0),
             egui::Label::new(RichText::new(label).size(12.0).color(TEXT_SECONDARY)),
         )
-        .on_hover_text(tip);
+        .hover_tip(tip);
         let readout_w = 72.0;
         let slider_w = (ui.available_width() - readout_w - 6.0).max(72.0);
         ui.spacing_mut().slider_width = slider_w;
         ui.add(egui::Slider::new(value_mm, 0.0..=35.0).show_value(false))
-            .on_hover_text(tip);
+            .hover_tip(tip);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add(
                 egui::DragValue::new(value_mm)
@@ -1389,14 +1506,14 @@ fn thread_depth_controls(
                     .suffix(" mm")
                     .max_decimals(1),
             )
-            .on_hover_text("Type the exact barrel insertion depth in millimetres.");
+            .hover_tip("Type the exact barrel insertion depth in millimetres.");
         });
     });
     ui.horizontal(|ui| {
         ui.add_space(58.0);
         if ui
             .small_button("Auto")
-            .on_hover_text("Measure the thread shoulder from the STL again.")
+            .hover_tip("Measure the thread shoulder from the STL again.")
             .clicked()
         {
             *auto = true;
@@ -1404,21 +1521,21 @@ fn thread_depth_controls(
         }
         if ui
             .small_button("Flush")
-            .on_hover_text("Seat the barrel on the rear face.")
+            .hover_tip("Seat the barrel on the rear face.")
             .clicked()
         {
             *value_mm = 0.0;
         }
         if ui
             .small_button("1/2×28")
-            .on_hover_text("Typical 1/2×28 engagement, about 12.7 mm.")
+            .hover_tip("Typical 1/2×28 engagement, about 12.7 mm.")
             .clicked()
         {
             *value_mm = 12.7;
         }
         if ui
             .small_button("5/8×24")
-            .on_hover_text("Typical 5/8×24 engagement, about 16 mm.")
+            .hover_tip("Typical 5/8×24 engagement, about 16 mm.")
             .clicked()
         {
             *value_mm = 16.0;
@@ -1443,12 +1560,12 @@ fn setting_slider(
             Vec2::new(58.0, 22.0),
             egui::Label::new(RichText::new(label).size(12.0).color(TEXT_SECONDARY)),
         )
-        .on_hover_text(tip);
+        .hover_tip(tip);
         let readout_w = 62.0;
         let slider_w = (ui.available_width() - readout_w - 6.0).max(72.0);
         ui.spacing_mut().slider_width = slider_w;
         ui.add(egui::Slider::new(value, range).show_value(false))
-            .on_hover_text(tip);
+            .hover_tip(tip);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(RichText::new(readout).size(12.0).color(TEXT_PRIMARY));
         });
@@ -1568,7 +1685,7 @@ impl eframe::App for CanSimApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("CanSim")
+                        RichText::new(cansim::app_title())
                             .size(20.0)
                             .color(TEXT_PRIMARY)
                             .strong(),
@@ -1589,9 +1706,7 @@ impl eframe::App for CanSimApp {
                         }
                         ui.add_space(8.0);
                         if ghost_button(ui, "? Help")
-                            .on_hover_text(
-                                "Open the CanSim Help and Settings Guide. Esc closes it.",
-                            )
+                            .hover_tip("Open the CanSim Help and Settings Guide. Esc closes it.")
                             .clicked()
                         {
                             self.help_open = true;
@@ -1605,7 +1720,7 @@ impl eframe::App for CanSimApp {
                             Vec2::new(status_w, 18.0),
                             egui::Label::new(status).truncate(),
                         )
-                        .on_hover_text(&self.status);
+                        .hover_tip(&self.status);
                     });
                 });
             });
@@ -1625,7 +1740,7 @@ impl eframe::App for CanSimApp {
                                 .stroke(Stroke::new(1.0_f32, BORDER))
                                 .rounding(Rounding::same(6.0)),
                         )
-                        .on_hover_text("Save the finished single or Compare run as a .cansim file, including frames, waveforms, metrics, and the crisp wall mask.")
+                        .hover_tip("Save the finished single or Compare run as a .cansim file, including frames, waveforms, metrics, and the crisp wall mask.")
                         .clicked()
                     {
                         self.save_sim_dialog();
@@ -1638,7 +1753,7 @@ impl eframe::App for CanSimApp {
                                 .stroke(Stroke::new(1.0_f32, BORDER))
                                 .rounding(Rounding::same(6.0)),
                         )
-                        .on_hover_text("Open a saved .cansim file and inspect the frames, charts, and exports without running the solver again.")
+                        .hover_tip("Open a saved .cansim file and inspect the frames, charts, and exports without running the solver again.")
                         .clicked()
                     {
                         self.open_sim_dialog();
@@ -1678,7 +1793,7 @@ impl eframe::App for CanSimApp {
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
                                                     if muted_button(ui, "Reset")
-                                                        .on_hover_text("Clear loaded cans and results.")
+                                                        .hover_tip("Clear loaded cans and results.")
                                                         .clicked()
                                                     {
                                                         self.reset_all();
@@ -1693,7 +1808,7 @@ impl eframe::App for CanSimApp {
                                             "Primary suppressor. Load an STL, then confirm the breech is on the left.",
                                         );
                                         if accent_button(ui, "Browse A")
-                                            .on_hover_text("Load the primary suppressor STL. CanSim orients the breech to the left and the muzzle to the right.")
+                                            .hover_tip("Load the primary suppressor STL. CanSim orients the breech to the left and the muzzle to the right.")
                                             .clicked()
                                         {
                                             self.browse(false);
@@ -1701,7 +1816,7 @@ impl eframe::App for CanSimApp {
                                         filename_chip(ui, self.path_a.as_ref(), "No STL loaded");
                                         ui.add_space(4.0);
                                         ui.checkbox(&mut self.compare, "Compare A vs B")
-                                            .on_hover_text("Show Can A and Can B together. Use the same ammo, barrel, mic distance, and mic angle so the relative dB difference is meaningful.");
+                                            .hover_tip("Show Can A and Can B together. Use the same ammo, barrel, mic distance, and mic angle so the relative dB difference is meaningful.");
                                         if self.compare {
                                             ui.add_space(4.0);
                                             field_label(
@@ -1710,7 +1825,7 @@ impl eframe::App for CanSimApp {
                                                 "Second suppressor for the side-by-side comparison.",
                                             );
                                             if ghost_button(ui, "Browse B")
-                                                .on_hover_text("Load a second suppressor STL so both cans can be screened side by side.")
+                                                .hover_tip("Load a second suppressor STL so both cans can be screened side by side.")
                                                 .clicked()
                                             {
                                                 self.compare = true;
@@ -1726,10 +1841,10 @@ impl eframe::App for CanSimApp {
                                         );
                                         ui.horizontal(|ui| {
                                             ui.label(RichText::new("Axis").color(TEXT_SECONDARY).size(12.0))
-                                                .on_hover_text("Choose which STL axis is the bore. Auto uses the longest bounding-box axis.");
+                                                .hover_tip("Choose which STL axis is the bore. Auto uses the longest bounding-box axis.");
                                             if ui
                                                 .selectable_label(self.axis_override.is_none(), "Auto")
-                                                .on_hover_text("Detect the bore axis automatically from the longest STL dimension.")
+                                                .hover_tip("Detect the bore axis automatically from the longest STL dimension.")
                                                 .clicked()
                                             {
                                                 self.axis_override = None;
@@ -1740,7 +1855,7 @@ impl eframe::App for CanSimApp {
                                             for (i, name) in [(0, "X"), (1, "Y"), (2, "Z")] {
                                                 if ui
                                                     .selectable_label(self.axis_override == Some(i), name)
-                                                    .on_hover_text(format!(
+                                                    .hover_tip(format!(
                                                         "Force the suppressor bore to follow the STL {name} axis."
                                                     ))
                                                     .clicked()
@@ -1762,7 +1877,7 @@ impl eframe::App for CanSimApp {
                                             .stroke(Stroke::new(1.0_f32, BORDER))
                                             .rounding(Rounding::same(6.0)),
                                         )
-                                        .on_hover_text("Swap the ends if the cutaway shows the muzzle on the left. The blast must enter at the breech and exit at the muzzle.")
+                                        .hover_tip("Swap the ends if the cutaway shows the muzzle on the left. The blast must enter at the breech and exit at the muzzle.")
                                         .clicked()
                                         {
                                             self.flip = !self.flip;
@@ -1788,7 +1903,7 @@ impl eframe::App for CanSimApp {
                                             }
                                         })
                                         .response
-                                        .on_hover_text("Sets a realistic muzzle uncorking pressure, propellant gas temperature, and blowdown decay for the selected cartridge.");
+                                        .hover_tip("Sets a realistic muzzle uncorking pressure, propellant gas temperature, and blowdown decay for the selected cartridge.");
                                     ui.add_space(4.0);
                                     let barrel_txt = format!("{:.1} in", self.barrel_in);
                                     setting_slider(
@@ -1822,7 +1937,7 @@ impl eframe::App for CanSimApp {
                                     }
                                     ui.add_space(4.0);
                                     ui.checkbox(&mut self.simulate_bullet, "Simulate bullet")
-                                        .on_hover_text("On by default. The bullet plugs each baffle bore as it passes, so gas is driven sideways into the chamber, and the nose pushes a precursor wave ahead of it. Turn this off for a gas-only run that matches older versions.");
+                                        .hover_tip("On by default. The bullet plugs each baffle bore as it passes, so gas is driven sideways into the chamber, and the nose pushes a precursor wave ahead of it. Turn this off for a gas-only run that matches older versions.");
                                     if self.ammo == AmmoPreset::Custom {
                                         let p_txt = format!("{:.1} bar", self.custom_p_bar);
                                         setting_slider(
@@ -1871,11 +1986,11 @@ impl eframe::App for CanSimApp {
                                                 RichText::new("Mode").size(12.0).color(TEXT_SECONDARY),
                                             ),
                                         )
-                                        .on_hover_text("Choose the fast 2D slice or the full 3D voxel solver.");
+                                        .hover_tip("Choose the fast 2D slice or the full 3D voxel solver.");
                                         ui.selectable_value(&mut self.mode, SimMode::Axisymmetric, "2D Axi")
-                                            .on_hover_text("Fast high-resolution 2D axisymmetric slice. Best for screening baffle count, cone angle, spacing, and blast-chamber volume.");
+                                            .hover_tip("Fast high-resolution 2D axisymmetric slice. Best for screening baffle count, cone angle, spacing, and blast-chamber volume.");
                                         ui.selectable_value(&mut self.mode, SimMode::Full3D, "3D")
-                                            .on_hover_text("Full 3D voxel solver. Captures asymmetric single-side clips, round ports, and helical lattices at a coarser resolution.");
+                                            .hover_tip("Full 3D voxel solver. Captures asymmetric single-side clips, round ports, and helical lattices at a coarser resolution.");
                                     });
                                     ui.horizontal(|ui| {
                                         ui.add_sized(
@@ -1884,13 +1999,13 @@ impl eframe::App for CanSimApp {
                                                 RichText::new("Quality").size(12.0).color(TEXT_SECONDARY),
                                             ),
                                         )
-                                        .on_hover_text("Grid fineness. Fast is quickest; High is the finest mesh.");
+                                        .hover_tip("Grid fineness. Fast is quickest; High is the finest mesh.");
                                         ui.selectable_value(&mut self.quality, Quality::Fast, Quality::Fast.label())
-                                            .on_hover_text("2D grid cell size 0.50 mm. Fastest screening run. Crisp CAD walls still render.");
+                                            .hover_tip("2D grid cell size 0.50 mm. Fastest screening run. Crisp CAD walls still render.");
                                         ui.selectable_value(&mut self.quality, Quality::Standard, Quality::Standard.label())
-                                            .on_hover_text("2D grid cell size 0.35 mm. Default balance of speed and blast detail. Crisp CAD walls still render.");
+                                            .hover_tip("2D grid cell size 0.35 mm. Default balance of speed and blast detail. Crisp CAD walls still render.");
                                         ui.selectable_value(&mut self.quality, Quality::High, Quality::High.label())
-                                            .on_hover_text("2D grid cell size 0.25 mm. Finest 2D mesh. Crisp CAD walls still render.");
+                                            .hover_tip("2D grid cell size 0.25 mm. Finest 2D mesh. Crisp CAD walls still render.");
                                     });
                                     field_label(ui, "View slice", "How the cutaway draws the suppressor wall.");
                                     ui.horizontal_wrapped(|ui| {
@@ -1915,7 +2030,7 @@ impl eframe::App for CanSimApp {
                                             };
                                             if ui
                                                 .selectable_label(selected, s.label())
-                                                .on_hover_text(tip)
+                                                .hover_tip(tip)
                                                 .clicked()
                                             {
                                                 match s {
@@ -1931,63 +2046,79 @@ impl eframe::App for CanSimApp {
                                             }
                                         }
                                     });
-                                    let angle_tip = "Rotate the cutaway around the bore so the slice passes through ports, clips, or bypass holes. 2D Axi solves the STL cross-section at this angle.";
+                                    let angle_tip = self.slice_angle_fine_print();
                                     let prev_angle = self.slice_angle_deg;
                                     let angle_txt = format!("{:.0}°", self.slice_angle_deg);
-                                    ui.horizontal(|ui| {
-                                        ui.add_sized(
-                                            Vec2::new(72.0, 22.0),
-                                            egui::Label::new(
-                                                RichText::new("Slice angle")
-                                                    .size(12.0)
-                                                    .color(TEXT_SECONDARY),
-                                            ),
-                                        )
-                                        .on_hover_text(angle_tip);
-                                        let readout_w = 42.0;
-                                        let slider_w =
-                                            (ui.available_width() - readout_w - 6.0).max(72.0);
-                                        ui.spacing_mut().slider_width = slider_w;
-                                        ui.add(
-                                            egui::Slider::new(&mut self.slice_angle_deg, 0.0..=359.0)
+                                    ui.add_space(6.0);
+                                    Frame::none()
+                                        .fill(BG_INPUT)
+                                        .stroke(Stroke::new(1.0_f32, BORDER))
+                                        .rounding(Rounding::same(6.0))
+                                        .inner_margin(Margin::same(8.0))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new("Slice angle")
+                                                        .size(12.0)
+                                                        .color(TEXT_SECONDARY),
+                                                )
+                                                .hover_tip(angle_tip);
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(&angle_txt)
+                                                                .size(12.0)
+                                                                .color(TEXT_PRIMARY),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                            ui.spacing_mut().slider_width =
+                                                ui.available_width().max(72.0);
+                                            ui.add(
+                                                egui::Slider::new(
+                                                    &mut self.slice_angle_deg,
+                                                    0.0..=359.0,
+                                                )
                                                 .step_by(1.0)
                                                 .show_value(false),
-                                        )
-                                        .on_hover_text(angle_tip);
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.label(
-                                                    RichText::new(angle_txt)
-                                                        .size(12.0)
-                                                        .color(TEXT_PRIMARY),
-                                                );
-                                            },
-                                        );
-                                    });
+                                            )
+                                            .hover_tip(angle_tip);
+                                            ui.horizontal_wrapped(|ui| {
+                                                for preset in [0.0f32, 30.0, 45.0, 60.0, 90.0] {
+                                                    let selected = self.slice_is_plane()
+                                                        && (self.slice_angle_deg - preset).abs()
+                                                            < 0.5;
+                                                    let label = format!("{preset:.0}°");
+                                                    if ui
+                                                        .selectable_label(selected, label)
+                                                        .hover_tip(angle_tip)
+                                                        .clicked()
+                                                    {
+                                                        self.set_plane_angle(preset);
+                                                    }
+                                                }
+                                            });
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                RichText::new(angle_tip)
+                                                    .size(10.5)
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        });
                                     if (self.slice_angle_deg - prev_angle).abs() > 0.1 {
                                         self.set_plane_angle(self.slice_angle_deg);
                                     }
-                                    ui.horizontal_wrapped(|ui| {
-                                        for preset in [0.0f32, 30.0, 45.0, 60.0, 90.0] {
-                                            let selected = self.slice_is_plane()
-                                                && (self.slice_angle_deg - preset).abs() < 0.5;
-                                            let label = format!("{preset:.0}°");
-                                            if ui
-                                                .selectable_label(selected, label)
-                                                .on_hover_text(angle_tip)
-                                                .clicked()
-                                            {
-                                                self.set_plane_angle(preset);
-                                            }
-                                        }
-                                    });
+                                    ui.add_space(4.0);
                                     let mut azimuthal = self.slice == SliceMode::AzimuthalAverage;
                                     let azi = ui.checkbox(&mut azimuthal, "Azimuthal avg");
                                     let azi = if self.mode == SimMode::Axisymmetric {
-                                        azi.on_hover_text("Average the solid wall all the way around the bore. Useful in 2D Axi when a single slice would hide clips on the far side.")
+                                        azi.hover_tip("Average the solid wall all the way around the bore. Useful in 2D Axi when a single slice would hide clips on the far side.")
                                     } else {
-                                        azi.on_hover_text("In 3D the cutaway uses a midplane. Azimuthal avg mainly changes the 2D wall preview.")
+                                        azi.hover_tip("In 3D the cutaway uses a midplane. Azimuthal avg mainly changes the 2D wall preview.")
                                     };
                                     if azi.changed() {
                                         if azimuthal {
@@ -2021,7 +2152,7 @@ impl eframe::App for CanSimApp {
                                             .size(11.0)
                                             .color(TEXT_MUTED),
                                     )
-                                    .on_hover_text("Short summary of the current solver mode, quality, and cutaway.");
+                                    .hover_tip("Short summary of the current solver mode, quality, and cutaway.");
                                 });
 
                                 card(ui, "4. Virtual Mic", |ui| {
@@ -2048,7 +2179,7 @@ impl eframe::App for CanSimApp {
                                             .size(11.0)
                                             .color(TEXT_MUTED),
                                     )
-                                    .on_hover_text("Keep the same mic distance and angle for every can you compare.");
+                                    .hover_tip("Keep the same mic distance and angle for every can you compare.");
                                 });
                                 ui.add_space(4.0);
                     });
@@ -2063,7 +2194,7 @@ impl eframe::App for CanSimApp {
                             .stroke(Stroke::NONE)
                             .rounding(Rounding::same(6.0)),
                     )
-                    .on_hover_text("Build the mesh and run the muzzle-blast solve for the loaded STL, ammo, and mic settings.")
+                    .hover_tip("Build the mesh and run the muzzle-blast solve for the loaded STL, ammo, and mic settings.")
                     .clicked()
                     {
                         self.start_run();
@@ -2075,7 +2206,7 @@ impl eframe::App for CanSimApp {
                         .stroke(Stroke::NONE)
                         .rounding(Rounding::same(6.0)),
                 )
-                .on_hover_text("Stop the current solve. Loaded cans and settings stay in place.")
+                .hover_tip("Stop the current solve. Loaded cans and settings stay in place.")
                 .clicked()
                 {
                     self.stop.store(true, Ordering::Relaxed);
@@ -2104,7 +2235,7 @@ impl eframe::App for CanSimApp {
                     "elapsed --    ETA --".into()
                 };
                 ui.label(RichText::new(timing).size(11.0).color(TEXT_SECONDARY))
-                    .on_hover_text("Elapsed time and estimated time remaining for the current solve.");
+                    .hover_tip("Elapsed time and estimated time remaining for the current solve.");
             });
 
         let dash_h = if self.result_b.is_some() {
@@ -2134,21 +2265,19 @@ impl eframe::App for CanSimApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if self.result_a.is_some() {
                             if ghost_button(ui, "CSV")
-                                .on_hover_text(
-                                    "Save the virtual-mic overpressure waveform as a CSV.",
-                                )
+                                .hover_tip("Save the virtual-mic overpressure waveform as a CSV.")
                                 .clicked()
                             {
                                 self.export_csv_dialog();
                             }
                             if ghost_button(ui, "MP4")
-                                .on_hover_text("Export the current view as an H.264 MP4 animation.")
+                                .hover_tip("Export the current view as an H.264 MP4 animation.")
                                 .clicked()
                             {
                                 self.begin_export_mp4();
                             }
                             if ghost_button(ui, "PNG")
-                                .on_hover_text("Save the current cutaway frame as a PNG.")
+                                .hover_tip("Save the current cutaway frame as a PNG.")
                                 .clicked()
                             {
                                 self.export_png_dialog();
@@ -2218,21 +2347,21 @@ impl eframe::App for CanSimApp {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
                             if accent_button(ui, if self.play { "Pause" } else { "Play" })
-                                .on_hover_text("Play or pause the saved blast frames after a run.")
+                                .hover_tip("Play or pause the saved blast frames after a run.")
                                 .clicked()
                             {
                                 self.play = !self.play;
                                 self.last_tick = Instant::now();
                             }
                             if ghost_button(ui, "<")
-                                .on_hover_text("Step back one frame.")
+                                .hover_tip("Step back one frame.")
                                 .clicked()
                             {
                                 self.play = false;
                                 self.frame_idx = self.frame_idx.saturating_sub(1);
                             }
                             if ghost_button(ui, ">")
-                                .on_hover_text("Step forward one frame.")
+                                .hover_tip("Step forward one frame.")
                                 .clicked()
                             {
                                 self.play = false;
@@ -2242,7 +2371,7 @@ impl eframe::App for CanSimApp {
                                 }
                             }
                             ui.checkbox(&mut self.loop_play, "Loop")
-                                .on_hover_text("Restart playback from the first frame when the timeline ends.");
+                                .hover_tip("Restart playback from the first frame when the timeline ends.");
                             ui.add(
                                 egui::Slider::new(
                                     &mut self.play_speed,
@@ -2254,7 +2383,7 @@ impl eframe::App for CanSimApp {
                                 .clamping(egui::SliderClamping::Always)
                                 .text("Speed"),
                             )
-                            .on_hover_text("Playback speed from 0.02× slow motion to 4.00×. Type a value or drag the log slider.");
+                            .hover_tip("Playback speed from 0.02× slow motion to 4.00×. Type a value or drag the log slider.");
                             self.play_speed = cansim::playback::clamp_play_speed(self.play_speed);
                             egui::ComboBox::from_id_salt("cmap")
                                 .selected_text(self.cmap.label())
@@ -2262,15 +2391,15 @@ impl eframe::App for CanSimApp {
                                 .show_ui(ui, |ui| {
                                     for c in ColorMap::ALL {
                                         ui.selectable_value(&mut self.cmap, c, c.label())
-                                            .on_hover_text(colormap_tip(c));
+                                            .hover_tip(colormap_tip(c));
                                     }
                                 })
                                 .response
-                                .on_hover_text(colormap_tip(self.cmap));
+                                .hover_tip(colormap_tip(self.cmap));
                             if let Some(r) = &self.result_a {
                                 let max = r.frames.len().saturating_sub(1);
                                 ui.add(egui::Slider::new(&mut self.frame_idx, 0..=max).text("Timeline"))
-                                    .on_hover_text("Scrub through the saved blast frames.");
+                                    .hover_tip("Scrub through the saved blast frames.");
                             }
                         });
                         ui.add_space(6.0);
@@ -2278,19 +2407,19 @@ impl eframe::App for CanSimApp {
                             let ready = self.has_frames() && !self.exporting;
                             ui.add_enabled_ui(ready, |ui| {
                                 if accent_button(ui, "Export MP4")
-                                    .on_hover_text("Export the current view as an H.264 MP4, including Compare and 3-Panel layouts.")
+                                    .hover_tip("Export the current view as an H.264 MP4, including Compare and 3-Panel layouts.")
                                     .clicked()
                                 {
                                     self.begin_export_mp4();
                                 }
                                 if ghost_button(ui, "Export Frame (PNG)")
-                                    .on_hover_text("Save the current cutaway frame as a PNG.")
+                                    .hover_tip("Save the current cutaway frame as a PNG.")
                                     .clicked()
                                 {
                                     self.export_png_dialog();
                                 }
                                 if ghost_button(ui, "Export CSV")
-                                    .on_hover_text("Save the virtual-mic overpressure waveform as a CSV.")
+                                    .hover_tip("Save the virtual-mic overpressure waveform as a CSV.")
                                     .clicked()
                                 {
                                     self.export_csv_dialog();
@@ -2338,13 +2467,14 @@ impl eframe::App for CanSimApp {
                                 .map(|f| f.t)
                                 .unwrap_or(-1.0);
                             let stamp = format!(
-                                "compare-live|{}|{:.6}|{:.6}|{}|{}|{}",
+                                "compare-live|{}|{:.6}|{:.6}|{}|{}|{}|{}",
                                 self.live_slot,
                                 a_t,
                                 b_t,
                                 self.cmap.label(),
                                 self.wall_a.is_some(),
-                                self.wall_b.is_some()
+                                self.wall_b.is_some(),
+                                self.slice_angle_deg as i32
                             );
                             let frame_a = self.live_frame.clone().or_else(|| {
                                 self.wall_a.as_ref().map(|w| Self::queued_frame(w))
@@ -2537,6 +2667,7 @@ impl eframe::App for CanSimApp {
                                 frame_t,
                                 self.result_b.is_some(),
                                 wall_ready,
+                                self.slice_angle_deg,
                             );
                             stamp.push_str(&format!("|{pane_w:.0}x{pane_h:.0}"));
                             if view_cache_needs_rebuild(
@@ -2633,6 +2764,7 @@ impl eframe::App for CanSimApp {
                                             fb.t,
                                             true,
                                             rb.wall.is_some() || self.wall_b.is_some(),
+                                            self.slice_angle_deg,
                                         );
                                         if view_cache_needs_rebuild(
                                             &self.view_b_stamp,
@@ -2765,7 +2897,7 @@ impl eframe::App for CanSimApp {
                             help_guide(ui);
                             ui.add_space(8.0);
                             if ghost_button(ui, "Close")
-                                .on_hover_text("Close this guide. Esc also closes it.")
+                                .hover_tip("Close this guide. Esc also closes it.")
                                 .clicked()
                             {
                                 self.help_open = false;
@@ -2885,7 +3017,7 @@ fn help_guide(ui: &mut egui::Ui) {
     );
     help_body(
         ui,
-        "Open clips, Slice 0 deg, and Slice 90 deg draw one flat cut through the true axis center, so threads and baffle throats stay sharp. Slice angle rotates that cut from 0 deg to 359 deg, so you can line the plane up with ports or bypass holes before Run. Azimuthal average is a 360 degree circumferential average of the solid wall.",
+        "Open clips, Slice 0 deg, and Slice 90 deg draw one flat cut through the true axis center, so threads and baffle throats stay sharp. Slice angle rotates the can to show different view angles from 0 deg to 359 deg. After a 3D run, drag Slice angle during playback to re-cut the stored volume without solving again. 2D Axi solves one cut, so a new 2D angle needs another Run. Azimuthal average is a 360 degree circumferential average of the solid wall.",
     );
 
     help_heading(ui, "Virtual Mic Placement");
@@ -3053,7 +3185,7 @@ fn show_fitted_preview(
             .fit_to_exact_size(drawn)
             .maintain_aspect_ratio(true),
     );
-    let response = response.on_hover_text(
+    let response = response.hover_tip(
         "Click the cutaway to set barrel insertion. The gold muzzle mark shows where the barrel ends.",
     );
     if response.clicked() {
@@ -3079,7 +3211,7 @@ fn show_scaled_preview(
             .fit_to_exact_size(drawn)
             .maintain_aspect_ratio(true),
     );
-    let response = response.on_hover_text(
+    let response = response.hover_tip(
         "Click the cutaway to set barrel insertion. The gold muzzle mark shows where the barrel ends.",
     );
     if response.clicked() {
@@ -3236,12 +3368,13 @@ pub fn run_gui() -> eframe::Result<()> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 920.0])
-            .with_title("CanSim")
+            .with_title(cansim::app_title())
             .with_icon(app_icon()),
         ..Default::default()
     };
+    let title = cansim::app_title();
     eframe::run_native(
-        "CanSim",
+        &title,
         opts,
         Box::new(|cc| {
             apply_theme(&cc.egui_ctx);

@@ -6,6 +6,8 @@
 
 **CanSim** is a fast, portable Windows desktop simulator for suppressor muzzle blast. Drop in an STL, pick a caliber and barrel length, and compare can designs from the cutaway, the virtual-mic waveform, and the acoustic numbers.
 
+See the [User Guide](docs/USER_GUIDE.md) for setup instructions and a detailed explanation of every setting, including 2D and 3D modes, quality levels, and Slice angle.
+
 It ships as one file, `CanSim.exe`. There is no Docker, no OpenFOAM install, no Python runtime, no `ffmpeg`, and no extra DLL folder. On Windows 10/11, copy the executable anywhere and double-click it.
 
 The solver is a compressible Euler blast model with a moving bullet, on by default. A rigid caliber-sized bullet travels down the bore, plugs each baffle hole as it passes, and pushes a precursor wave ahead of the nose. High-pressure gas trails the bullet once its base clears the barrel stub. Uncheck **Simulate bullet** for a gas-only run that matches older CanSim versions.
@@ -21,7 +23,7 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 - **Simulate bullet**, on by default, with a copper bullet silhouette in the cutaway, 3-Panel, Compare, and exports. Gas-only remains available for older-run comparison
 - **Thread depth** seats a cylindrical barrel inside the rear thread socket, so the blast chamber and bullet start at the barrel muzzle instead of the rear face. Auto-detect stops at the thread shoulder, and the cutaway preview updates as you drag, type millimetres, pick a preset, or click the can
 - Cutaway modes: **Open clips**, **Slice 0°**, **Slice 90°**, and **Azimuthal average**
-- **Slice angle** rotates the cutaway from 0° to 359° so the plane can pass through ports, clips, or bypass holes before Run
+- **Slice angle** rotates the can from 0° to 359° so the cutaway can pass through ports, clips, or bypass holes. After a 3D run, the same control re-cuts the stored volume during playback
 - Cutaway Preview, **Open clips**, **Slice 0°**, and **Slice 90°** draw one flat cut through the true axis center, so threads, baffle throats, and the muzzle bore stay sharp on off-origin STLs
 - Single-can cutaway fills a widescreen window without stretching millimetres. The mic waveform spans the full viewport under the image
 - Smooth masked bilinear rendering with a razor-sharp STL wall overlay, so baffle cones and threads stay crisp on top of the coarse solver grid
@@ -81,7 +83,7 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 | **Quality: Fast / Standard / High** | 2D cell size about 0.50 mm, 0.35 mm, and 0.25 mm. Crisp CAD walls render in all three. |
 | **View slice: Open clips** | Keeps clips, ports, and lattice passages open in the 2D cutaway. |
 | **Slice 0°** / **Slice 90°** | Literal flat X-Z or Y-Z cut through the suppressor. |
-| **Slice angle** | Continuous 0°–359° rotation of the cutaway around the bore. Presets: 0°, 30°, 45°, 60°, 90°. The canvas title shows the current angle, for example `SLICE 30°`. |
+| **Slice angle** | Continuous 0°–359° rotation of the cutaway around the bore. Presets: 0°, 30°, 45°, 60°, 90°. The canvas title shows the current angle, for example `SLICE 30°`. After a 3D run, drag it during playback to re-cut the stored volume. 2D Axi needs a new Run for a new flow cut. |
 | **Azimuthal avg** | 360° circumferential average of the solid wall. |
 | **Distance** | Range from the muzzle exit to the virtual mic. Default 35 mm. Keep it identical between cans. |
 | **Angle** | 0° is straight downrange in the jet. 90° is beside the muzzle and is the default. |
@@ -160,7 +162,7 @@ Both files are stored threads-up (`Z = 180` breech, `Z = 0` muzzle). CanSim flip
 
 ## Changelog
 
-- **v0.2.19** — The seated barrel is a true cylinder at the thread opening. It no longer widens into the blast chamber, auto-detect stops at the thread shoulder instead of a downstream taper, and the cutaway preview shows the barrel in a distinct color with a gold muzzle mark. Insertion depth updates live from the slider, a typed millimetre value, 1/2×28 and 5/8×24 presets, or a click on the preview.
+- **v0.2.19** — The window title shows `CanSim v0.2.19`. Slice angle sits in its own Solver panel with a short note that it rotates the can to show different view angles. After a 3D run, that control re-cuts the stored volume during playback. Setting hover tooltips are larger, higher-contrast, and easier to read. The seated barrel is a true cylinder at the thread opening. It no longer widens into the blast chamber, auto-detect stops at the thread shoulder instead of a downstream taper, and the cutaway preview shows the barrel in a distinct color with a gold muzzle mark. Insertion depth updates live from the slider, a typed millimetre value, 1/2×28 and 5/8×24 presets, or a click on the preview.
 - **v0.2.18** — Playback Speed goes down to 0.02× on a logarithmic slider. Slow-motion values can be typed directly, live playback advances on the matching frame interval, and Export MP4 repeats frames so the clip stays a valid slow-motion movie.
 - **v0.2.17** — Rotated slices keep the outer shell, baffles, and white outline. The cutaway fills from every plane-triangle segment, including slightly open or T-junction meshes, instead of dropping any chain that fails to close.
 - **v0.2.16** — Slice angle rotates the cutaway from 0° to 359°. The preview updates while you drag, 2D Axi solves the STL cross-section at that angle, and a finished 3D run can re-slice without solving again. Older `.cansim` files reopen at 0°, or at 90° when they were saved as Slice 90°.
