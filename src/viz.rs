@@ -1520,7 +1520,7 @@ fn fluid_color_at(
     lo: f32,
     hi: f32,
 ) -> Option<Rgb<u8>> {
-    let sample = sample_fluid_masked(frame, sch_grid, z, r, nr)?;
+    let sample = sample_fluid_display(frame, sch_grid, z, r, nr)?;
     Some(color_from_sample(sample, sample.sch, cmap, v_ref, lo, hi))
 }
 
@@ -1562,6 +1562,83 @@ fn color_from_sample(
             color_from_sample(sample, sch, ColorMap::OpenFoamPro, v_ref, lo, hi)
         }
     }
+}
+
+/// Display sample of the fluid slice. Bicubic when the 4×4 neighborhood is
+/// open fluid, otherwise the masked bilinear fallback.
+fn sample_fluid_display(
+    frame: &CutawayFrame,
+    sch_grid: &[f32],
+    z: f32,
+    r: f32,
+    nr: usize,
+) -> Option<FluidSample> {
+    sample_fluid_bicubic(frame, sch_grid, z, r, nr)
+        .or_else(|| sample_fluid_masked(frame, sch_grid, z, r, nr))
+}
+
+fn cubic_hermite(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let a = -0.5 * p0 + 1.5 * p1 - 1.5 * p2 + 0.5 * p3;
+    let b = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3;
+    let c = -0.5 * p0 + 0.5 * p2;
+    ((a * t + b) * t + c) * t + p1
+}
+
+fn sample_fluid_bicubic(
+    frame: &CutawayFrame,
+    sch_grid: &[f32],
+    z: f32,
+    r: f32,
+    nr: usize,
+) -> Option<FluidSample> {
+    let r = r.abs();
+    let z1 = frame.z0 + frame.nz as f32 * frame.dz;
+    if z < frame.z0 - frame.dz || z > z1 + frame.dz {
+        return None;
+    }
+    let fz = (z - frame.z0) / frame.dz.max(1e-8) - 0.5;
+    let fr = r / frame.dr.max(1e-8) - 0.5;
+    let iz1 = fz.floor() as isize;
+    let ir1 = fr.floor() as isize;
+    let tz = (fz - iz1 as f32).clamp(0.0, 1.0);
+    let tr = (fr - ir1 as f32).clamp(0.0, 1.0);
+    let mut rows = [FluidSample {
+        rho: 0.0,
+        p: 0.0,
+        speed: 0.0,
+        mach: 0.0,
+        temp: 0.0,
+        sch: 0.0,
+    }; 4];
+    for (row, dz) in rows.iter_mut().zip([-1isize, 0, 1, 2]) {
+        let mut cols = [FluidSample {
+            rho: 0.0,
+            p: 0.0,
+            speed: 0.0,
+            mach: 0.0,
+            temp: 0.0,
+            sch: 0.0,
+        }; 4];
+        for (col, dr) in cols.iter_mut().zip([-1isize, 0, 1, 2]) {
+            *col = fluid_cell(frame, sch_grid, iz1 + dz, ir1 + dr, nr)?;
+        }
+        *row = FluidSample {
+            rho: cubic_hermite(cols[0].rho, cols[1].rho, cols[2].rho, cols[3].rho, tr),
+            p: cubic_hermite(cols[0].p, cols[1].p, cols[2].p, cols[3].p, tr),
+            speed: cubic_hermite(cols[0].speed, cols[1].speed, cols[2].speed, cols[3].speed, tr),
+            mach: cubic_hermite(cols[0].mach, cols[1].mach, cols[2].mach, cols[3].mach, tr),
+            temp: cubic_hermite(cols[0].temp, cols[1].temp, cols[2].temp, cols[3].temp, tr),
+            sch: cubic_hermite(cols[0].sch, cols[1].sch, cols[2].sch, cols[3].sch, tr),
+        };
+    }
+    Some(FluidSample {
+        rho: cubic_hermite(rows[0].rho, rows[1].rho, rows[2].rho, rows[3].rho, tz),
+        p: cubic_hermite(rows[0].p, rows[1].p, rows[2].p, rows[3].p, tz),
+        speed: cubic_hermite(rows[0].speed, rows[1].speed, rows[2].speed, rows[3].speed, tz),
+        mach: cubic_hermite(rows[0].mach, rows[1].mach, rows[2].mach, rows[3].mach, tz),
+        temp: cubic_hermite(rows[0].temp, rows[1].temp, rows[2].temp, rows[3].temp, tz),
+        sch: cubic_hermite(rows[0].sch, rows[1].sch, rows[2].sch, rows[3].sch, tz),
+    })
 }
 
 /// Bilinear sample of fluid cells only. Solid neighbors are dropped so the
@@ -2585,6 +2662,23 @@ mod tests {
             "solid cell must not drag the fluid sample to the wall value, got {}",
             near_wall.speed
         );
+    }
+
+    #[test]
+    fn bicubic_display_sample_smooths_an_open_fluid_ramp() {
+        let frame = ramp_frame();
+        // Midway between iz=5 (200) and iz=6 (240), away from the solid cell.
+        let z = frame.z0 + 6.0 * frame.dz;
+        let r = 1.5 * frame.dr;
+        let sch = schlieren_grid(&frame, frame.max_grad_rho());
+        let sample = sample_fluid_bicubic(&frame, &sch, z, r, frame.nr).expect("bicubic fluid");
+        assert!(
+            (sample.speed - 220.0).abs() < 4.0,
+            "bicubic speed should stay near the ramp midpoint, got {}",
+            sample.speed
+        );
+        let bilinear = sample_fluid_masked(&frame, &sch, z, r, frame.nr).expect("bilinear");
+        assert!((sample.speed - bilinear.speed).abs() < 8.0);
     }
 
     fn tall_frame(nz: usize, nr: usize) -> CutawayFrame {

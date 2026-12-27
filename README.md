@@ -12,9 +12,9 @@ It ships as one file, `CanSim.exe`. There is no Docker, no OpenFOAM install, no 
 
 The solver is a compressible Euler blast model with a moving bullet, on by default. A rigid caliber-sized bullet travels down the bore, plugs each baffle hole as it passes, and pushes a precursor wave ahead of the nose. High-pressure gas trails the bullet once its base clears the barrel stub. Uncheck **Simulate bullet** for a gas-only run that matches older CanSim versions.
 
-![v0.2.20 cutaway preview with the barrel seated in the rear threads](docs/screenshots/cansim_v0220_preview.png)
+![v0.2.22 cutaway preview with the barrel seated in the rear threads](docs/screenshots/cansim_v0222_preview.png)
 
-*v0.2.20 cutaway preview. The left sidebar shows the full **5/8×24** and **Ultra** labels, Thread reads the seated depth, and the sidebar meets the cutaway with no gap. Slice 90° is selected.*
+*v0.2.22 cutaway preview. The left sidebar shows the full **5/8×24** label and the Quality row **Fast / Standard / High / Ultra / Max**. Thread reads the seated depth, and Slice 90° is selected.*
 
 ## Key features
 
@@ -91,7 +91,7 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 | **Barrel** | 3–20 in. A shorter barrel raises uncorking pressure and sharpens the blast. A longer barrel lowers uncorking pressure. |
 | **Mode: 2D Axi** | Fast high-resolution axisymmetric slice. |
 | **Mode: 3D** | Default full voxel solver for asymmetric clips, ports, and lattices. Exterior air along the tube is skipped; the muzzle blast zone stays wide enough for the virtual mic. |
-| **Quality: Fast / Standard / High / Ultra** | 2D cell size about 0.50 mm, 0.35 mm, 0.25 mm, and 0.22 mm. 3D uses a finer GPU grid when a compatible adapter is present. Crisp CAD walls render in all four. |
+| **Quality: Fast / Standard / High / Ultra / Max** | 2D cell size about 0.50 mm, 0.35 mm, 0.25 mm, 0.22 mm, and 0.20 mm. 3D GPU High, Ultra, and Max can reach about 0.50 mm, 0.40 mm, and 0.32 mm. A smaller GPU clamps the 3D grid coarser so the run still starts. Crisp CAD walls render at every quality. |
 | **View slice: Open clips** | Keeps clips, ports, and lattice passages open in the 2D cutaway. |
 | **Slice 0°** / **Slice 90°** | Literal flat X-Z or Y-Z cut through the suppressor. |
 | **Slice angle** | Continuous 0°–359° rotation of the cutaway around the bore. Presets: 0°, 30°, 45°, 60°, 90°. The canvas title shows the current angle, for example `SLICE 30°`. After a 3D run, drag it during playback to re-cut the stored volume. 2D Axi needs a new Run for a new flow cut. |
@@ -176,6 +176,7 @@ Both files are stored threads-up (`Z = 180` breech, `Z = 0` muzzle). CanSim flip
 
 ## Changelog
 
+- **v0.2.22** — 3D GPU High, Ultra, and Max now target about 0.50 mm / 4.0M cells, 0.40 mm / 10.0M cells, and 0.32 mm / 18.0M cells. Fast and Standard stay on the quicker grids. CanSim reads the GPU storage-buffer limits and coarsens `dx` when a laptop or integrated adapter cannot hold the chosen grid. Large 3D submits are split and polled so a Windows DX12 run stays under the TDR timeout. Playback upsamples the 3D fluid slice and draws the crisp STL wall at the current Slice angle, including live re-slice after a run.
 - **v0.2.21** — Typing a Thread depth and pressing Enter, or dragging the Thread slider, now seats the barrel at that exact millimetre value. The cutaway no longer keeps a stale insertion from an earlier preview job, so the same 20.0 mm always draws the same barrel position whether it was reached by sliding up, sliding down, typing, or a preset.
 - **v0.2.20** — The Windows GPU solver requests enough storage-buffer limits for the 3D shader, dispatches large grids in two dimensions, keeps the field on the GPU between steps, and falls back to the CPU if the device reports an error. The left sidebar is wide enough for **5/8×24**, **Ultra**, and **Run**. Auto Thread shows the detected insertion depth, and Thread and Slice angle update the cutaway immediately. The app icon baffle cones point toward the breech. Saved simulations can be reused as a baseline. Keep a finished can, simulate a new STL against it, or open two `.cansim` files and compare them on one shared timestamp, with metric deltas and a settings-mismatch badge. Startup mode is 3D. The 3D grid drops unused exterior air along the suppressor body and keeps a wide muzzle-blast zone for the virtual mic. A wgpu compute solver runs on DirectX 12 or Vulkan when a compatible GPU is present and falls back to the CPU otherwise. The header shows `GPU: <adapter>` or `CPU`. 3D High/Ultra can reach sub-millimetre cells on GPU, and 3D cutaways use fluid-only interpolation with a soft fade into the dark background outside the tube.
 - **v0.2.19** — The window title shows `CanSim v0.2.19`. Slice angle sits in its own Solver panel with a short note that it rotates the can to show different view angles. After a 3D run, that control re-cuts the stored volume during playback. Setting hover tooltips are larger, higher-contrast, and easier to read. The seated barrel is a true cylinder at the thread opening. It no longer widens into the blast chamber, auto-detect stops at the thread shoulder instead of a downstream taper, and the cutaway preview shows the barrel in a distinct color with a gold muzzle mark. Insertion depth updates live from the slider, a typed millimetre value, 1/2×28 and 5/8×24 presets, or a click on the preview.

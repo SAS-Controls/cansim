@@ -1,8 +1,8 @@
-# CanSim v0.2.21 User Guide
+# CanSim v0.2.22 User Guide
 
-How to set up CanSim, what every setting does, and how to choose between 2D and 3D and between the four quality levels.
+How to set up CanSim, what every setting does, and how to choose between 2D and 3D and between the five quality levels.
 
-CanSim v0.2.21 · Windows 10/11 · Portable desktop app
+CanSim v0.2.22 · Windows 10/11 · Portable desktop app
 
 ## Contents
 
@@ -12,16 +12,16 @@ CanSim v0.2.21 · Windows 10/11 · Portable desktop app
 - [Solver, microphone, and compute settings](#solver-microphone-and-compute-settings)
 - [2D Axi versus 3D](#2d-axi-versus-3d)
 - [Rotating the cutaway with Slice angle](#rotating-the-cutaway-with-slice-angle)
-- [Fast, Standard, and High](#fast-standard-and-high)
+- [Fast, Standard, High, Ultra, and Max](#fast-standard-high-ultra-and-max)
 - [Viewing, comparing, and saving results](#viewing-comparing-and-saving-results)
 - [Command-line runs](#command-line-runs)
 - [Troubleshooting](#troubleshooting)
 
 ## Screenshots
 
-![Cutaway preview with Slice 90 selected](screenshots/cansim_v0220_preview.png)
+![Cutaway preview with Slice 90 selected](screenshots/cansim_v0222_preview.png)
 
-*Cutaway preview in v0.2.20. Thread shows the seated barrel depth, and Slice 90° rotates the cut.*
+*Cutaway preview in v0.2.22. The Quality row shows Fast, Standard, High, Ultra, and Max. Thread shows the seated barrel depth, and Slice 90° rotates the cut.*
 
 ![Compare preview of Can A and Can B](screenshots/cansim_v0220_compare_preview.png)
 
@@ -117,7 +117,7 @@ In Custom mode, changing Barrel does not rescale Peak, Gas T, or Decay, but it s
 | Control | Options and default | What it does |
 | --- | --- | --- |
 | Mode | 3D (default), 2D Axi | Chooses a full three-dimensional flow calculation or an axisymmetric approximation. |
-| Quality | Fast, Standard (default), High, Ultra | Sets the solver grid size. Higher quality uses smaller cells and takes longer. |
+| Quality | Fast, Standard (default), High, Ultra, Max | Sets the solver grid size. Higher quality uses smaller cells and takes longer. |
 | View slice | Open clips (default), Slice 0°, Slice 90° | Chooses how the cutaway is taken. In 2D Axi it also determines the wall shape used by the solver. |
 | Slice angle | 0–359°, in 1° steps; default 0° | Rotates the can to show different view angles. Shortcut buttons: 0°, 30°, 45°, 60°, 90°. After a 3D run, drag it during playback to re-cut the stored volume. 2D Axi needs a new Run for a new flow cut. |
 | Azimuthal avg | Off by default | Builds a 2D wall profile from samples taken all the way around the bore. Unchecking it returns to the previous slice mode. |
@@ -126,7 +126,7 @@ In Custom mode, changing Barrel does not rescale Peak, Gas T, or Decay, but it s
 | Run | Button | Builds the mesh and starts the solve using the current settings. Starting a new run clears the previous results, so save them first. |
 | Stop | Button | Stops the current solve and keeps the loaded cans and settings. A stopped run covers only part of the shot; rerun before comparing it with completed runs. |
 
-3D runs use a GPU compute solver when a compatible DirectX 12 or Vulkan adapter is present, and fall back to the multi-core CPU solver otherwise. The header shows `GPU: <adapter>` or `CPU`. If the GPU rejects the 3D shader or reports a device error, CanSim continues the run on the CPU instead of closing. There is no thread-count setting. On a multi-core computer, close other heavy jobs during long 3D runs and run simulations one at a time. The app uses very little CPU while idle.
+3D runs use a GPU compute solver when a compatible DirectX 12 or Vulkan adapter is present, and fall back to the multi-core CPU solver otherwise. The header shows `GPU: <adapter>` or `CPU`. If the GPU rejects the 3D shader or reports a device error, CanSim continues the run on the CPU instead of closing. High, Ultra, and Max ask for a finer GPU grid; if that adapter cannot bind the buffers, CanSim coarsens the cells instead of failing the allocation. There is no thread-count setting. On a multi-core computer, close other heavy jobs during long 3D runs and run simulations one at a time. The app uses very little CPU while idle.
 
 ## 2D Axi versus 3D
 
@@ -134,7 +134,7 @@ In Custom mode, changing Barrel does not rescale Peak, Gas T, or Decay, but it s
 | --- | --- | --- |
 | What is calculated | Gas flow along the bore and outward from it, on an axial-and-radial grid. Cylindrical terms make that profile represent a round suppressor. | Gas flow in all three directions through a volume of cubic cells. |
 | Geometry represented | One radial wall profile, treated as if the same profile extended all the way around the bore. | The actual arrangement of walls and openings at different positions around the bore. |
-| Grid detail | Fine: 0.50, 0.35, 0.25, or 0.22 mm. | Coarser than 2D, but GPU High/Ultra can reach about 0.6–0.9 mm after the body-exterior trim. |
+| Grid detail | Fine: 0.50, 0.35, 0.25, 0.22, or 0.20 mm. | Coarser than 2D, but GPU High, Ultra, and Max can reach about 0.50 mm, 0.40 mm, and 0.32 mm. A smaller GPU clamps the grid coarser. |
 | Effect of Slice angle | A literal slice angle changes the geometry that is solved. | Changes only where the result is displayed. |
 | Changing angle after a run | Requires a new run to calculate a different literal slice. | Re-cuts stored 3D snapshots without solving again, until the session is closed. |
 | Resources | Much faster and lighter. The app describes 2D Fast as a run of seconds. | Slower and uses more memory. Each can also keeps a budgeted set of snapshots, targeting 160 MB, for later re-slicing. |
@@ -205,16 +205,16 @@ To limit memory, CanSim may store only every few 3D frames for re-slicing and th
 
 The viewer draws one radial half of the flow and mirrors it across the bore, so the image is symmetric even when the real 3D flow differs between opposite sides. Use the opposite angle to see the other side. For a fully round suppressor, leave Slice angle at 0°.
 
-## Fast, Standard, High, and Ultra
+## Fast, Standard, High, Ultra, and Max
 
-| Setting | Fast | Standard (default) | High | Ultra |
-| --- | --- | --- | --- | --- |
-| 2D Axi cell size | 0.50 mm | 0.35 mm | 0.25 mm | 0.22 mm |
-| 2D base radial extent | 64 mm | 82 mm | 96 mm | 104 mm |
-| 3D CPU cell budget | 180,000 | 340,000 | 620,000 | 860,000 |
-| 3D GPU cell budget | 420,000 | 1,100,000 | 2,400,000 | 4,000,000 |
-| 3D GPU cell size floor | 0.95 mm | 0.75 mm | 0.60 mm | 0.55 mm |
-| When to use | Trying many early variations and checking that a new STL runs correctly. | Normal design comparisons and the first 3D check of a promising design. | Checking a final design, resolving smaller features, or seeing whether a Standard result changes on a finer grid. | Finest 3D mesh when a GPU is available. |
+| Setting | Fast | Standard (default) | High | Ultra | Max |
+| --- | --- | --- | --- | --- | --- |
+| 2D Axi cell size | 0.50 mm | 0.35 mm | 0.25 mm | 0.22 mm | 0.20 mm |
+| 2D base radial extent | 64 mm | 82 mm | 96 mm | 104 mm | 112 mm |
+| 3D CPU cell budget | 180,000 | 340,000 | 620,000 | 860,000 | 1,200,000 |
+| 3D GPU cell budget | 420,000 | 1,100,000 | 4,000,000 | 10,000,000 | 18,000,000 |
+| 3D GPU cell size floor | 0.95 mm | 0.75 mm | 0.50 mm | 0.40 mm | 0.32 mm |
+| When to use | Trying many early variations and checking that a new STL runs correctly. | Normal design comparisons and the first 3D check of a promising design. | Checking a final design, resolving smaller features, or seeing whether a Standard result changes on a finer grid. | Very fine 3D mesh when a GPU is available. | Finest 3D mesh on a GPU that can hold the grid. |
 
 The example counts are calculated from CanSim's meshing rules for a 30 mm diameter, 180 mm long can with .22 LR Standard Velocity ammunition and the default microphone. The 1.92 mm Standard value matches a recorded run of that size. These are grid counts, not measured runtimes.
 
@@ -222,11 +222,12 @@ The example counts are calculated from CanSim's meshing rules for a 30 mm diamet
 
 - Uniform grid: every preset uses the same cell size throughout the domain. CanSim does not add local or adaptive refinement around walls.
 - 2D sizing: the preset sets the cell size directly. The radial domain also expands if needed to include a microphone placed farther away.
-- 3D sizing: CanSim sizes the Cartesian box for the can, the virtual mic, and a modest outflow buffer, then skips unused exterior air along the suppressor body. The remaining solved volume is divided by the preset budget. GPU High and Ultra can reach about 0.6–0.9 mm cells. The unused body exterior is drawn as a dark background with a short fade at the muzzle-blast rim.
-- Long models: in either mode, the cell size is never smaller than the can length divided by 900. This affects 2D only for models longer than 225 mm on High, 315 mm on Standard, and 450 mm on Fast.
+- 3D sizing: CanSim sizes the Cartesian box for the can, the virtual mic, and a modest outflow buffer, then skips unused exterior air along the suppressor body. The remaining solved volume is divided by the preset budget. GPU High, Ultra, and Max can reach about 0.50 mm, 0.40 mm, and 0.32 mm cells. The unused body exterior is drawn as a dark background with a short fade at the muzzle-blast rim.
+- GPU clamp: before the 3D grid is built, CanSim reads the adapter `max_storage_buffer_binding_size` and `max_buffer_size` and leaves headroom for every solver buffer. If the chosen Ultra or Max grid would not fit, `dx` grows slightly so the run still starts on a laptop or integrated GPU.
+- Long models: in either mode, the cell size is never smaller than the can length divided by 900. This affects 2D only for models longer than 180 mm on Max, 198 mm on Ultra, 225 mm on High, 315 mm on Standard, and 450 mm on Fast.
 - Time step: both modes adjust each time step automatically using the same Courant number, 0.43. Smaller cells require shorter time steps, so a finer grid costs more both because it has more cells and because it needs more steps.
 - Unchanged physics: the solver method, bullet model, gas inputs, and automatic simulation duration are the same at every quality.
-- Recording: every preset records about 100 animation frames. The display uses the same sharp CAD wall overlay at every quality.
+- Recording: every preset records about 100 animation frames. Playback upsamples the fluid slice and draws the same sharp CAD wall overlay at every quality. After a 3D run, Slice angle rebuilds that wall at the new cut so clips, ports, and threads stay aligned with the fluid.
 
 On a fixed 2D area, Standard has about twice as many cells as Fast and High has four times as many. Including the smaller time steps, the work grows roughly with the cube of the refinement: about 3 times for Standard and 8 times for High, before accounting for High's larger radial domain. In 3D, the target budget doubles from Fast to Standard and is about 3.7 times Fast at High, again with somewhat shorter time steps.
 
@@ -239,6 +240,7 @@ As a real timing reference, one 3D Standard run of a 30 × 180 mm can on a Core 
 3. Rerun the better candidates in 2D Axi on Standard.
 4. Run the finalists in 3D on Standard, especially if they have clips, ports, or lattices. Use 3D Fast first if you only need to check setup.
 5. Use High for the final candidate or when two designs are too close to separate. If the ranking changes between Standard and High, rely on the finer result and check whether small passages are resolved.
+6. Use Ultra or Max on a discrete GPU when you need the finest 3D cells. If the adapter cannot hold that grid, CanSim coarsens the cells and still runs.
 
 ## Viewing, comparing, and saving results
 
@@ -307,7 +309,7 @@ Start-Process ".\CanSim.exe" -Wait -ArgumentList '--headless --stl "C:\Sims\can.
 | --headless | Required for a batch run | Runs without the desktop window. |
 | --stl | File path; required | Input STL. |
 | --mode | 2d or 3d; default 2d | Solver mode. |
-| --quality | fast, standard, high; default standard | Use lowercase. An unrecognized value silently selects Fast. |
+| --quality | fast, standard, high, ultra, max; default standard | Use lowercase. An unrecognized value silently selects Fast. |
 | --ammo | Names in the ammunition table; default 22lr-sv | Ammunition preset. |
 | --barrel | Inches; default 16 | Barrel length. |
 | --slice | 0, 90, avg, open; default open | Literal 0° cut, literal 90° cut, azimuthal average, or Open clips. |
@@ -343,4 +345,4 @@ Command-line runs detect orientation and thread depth automatically. They have n
 
 ---
 
-Based on the CanSim v0.2.21 README and source code.
+Based on the CanSim v0.2.22 README and source code.

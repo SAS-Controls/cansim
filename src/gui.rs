@@ -50,8 +50,8 @@ const ORANGE: Color32 = Color32::from_rgb(0xE8, 0x72, 0x2A);
 const STATUS_GOOD: Color32 = Color32::from_rgb(0x22, 0xC5, 0x5E);
 const STATUS_WARN: Color32 = Color32::from_rgb(0xF5, 0x9E, 0x0B);
 const STATUS_ERROR: Color32 = Color32::from_rgb(0xEF, 0x44, 0x44);
-/// Left settings column, wide enough for Thread presets and Quality including Ultra.
-const SIDEBAR_WIDTH: f32 = 360.0;
+/// Left settings column, wide enough for Thread presets and Quality through Max.
+const SIDEBAR_WIDTH: f32 = 404.0;
 
 enum WorkerMsg {
     Progress {
@@ -931,6 +931,7 @@ impl CanSimApp {
             }
         }
         if resliced {
+            self.refresh_result_walls(angle);
             self.status =
                 format!("Re-sliced 3D cutaway at {angle:.0}°. Playback keeps the new view angle.");
         } else if saved_without_volumes {
@@ -944,6 +945,40 @@ impl CanSimApp {
         }
         self.view_stamp.clear();
         self.view_b_stamp.clear();
+    }
+
+    fn refresh_result_walls(&mut self, angle: f32) {
+        let cfg = self.config();
+        if let (Some(can), Some(result)) = (self.can_a.as_ref(), self.result_a.as_mut()) {
+            if result.can_reslice_3d() {
+                let insert = if self.thread_auto_a {
+                    cansim::mesh::detect_barrel_insert_m(can)
+                } else {
+                    cansim::mesh::clamp_barrel_insert_m(self.thread_mm_a / 1000.0)
+                };
+                let wall = std::sync::Arc::new(cansim::sim::rebuild_display_wall(
+                    can, &cfg, insert, angle,
+                ));
+                result.wall = Some(wall.clone());
+                self.wall_a = Some(wall);
+            }
+        }
+        if let (Some(can), Some(result)) = (self.can_b.as_ref(), self.result_b.as_mut()) {
+            if result.can_reslice_3d() {
+                let insert = if self.thread_auto_b {
+                    cansim::mesh::detect_barrel_insert_m(can)
+                } else {
+                    cansim::mesh::clamp_barrel_insert_m(self.thread_mm_b / 1000.0)
+                };
+                let mut cfg_b = cfg.clone();
+                cfg_b.barrel_insert_m = cfg.barrel_insert_b_m;
+                let wall = std::sync::Arc::new(cansim::sim::rebuild_display_wall(
+                    can, &cfg_b, insert, angle,
+                ));
+                result.wall = Some(wall.clone());
+                self.wall_b = Some(wall);
+            }
+        }
     }
 
     fn slice_angle_fine_print(&self) -> &'static str {
@@ -2174,12 +2209,14 @@ fn solver_hint(mode: SimMode, quality: Quality, slice: SliceMode) -> String {
     let detail = match (mode, quality) {
         (SimMode::Axisymmetric, Quality::Fast) => "quickest ranking (~seconds)",
         (SimMode::Axisymmetric, Quality::Standard) => "default balance of speed and detail",
-        (SimMode::Axisymmetric, Quality::High) => "finest 2D mesh",
-        (SimMode::Axisymmetric, Quality::Ultra) => "finest 2D mesh",
+        (SimMode::Axisymmetric, Quality::High) => "finer 2D mesh",
+        (SimMode::Axisymmetric, Quality::Ultra) => "fine 2D mesh",
+        (SimMode::Axisymmetric, Quality::Max) => "finest 2D mesh",
         (SimMode::Full3D, Quality::Fast) => "captures asymmetric baffles and clips, coarser grid",
         (SimMode::Full3D, Quality::Standard) => "captures asymmetric baffles and clips",
         (SimMode::Full3D, Quality::High) => "captures asymmetric baffles and clips, finer 3D grid",
-        (SimMode::Full3D, Quality::Ultra) => "finest 3D grid, GPU preferred",
+        (SimMode::Full3D, Quality::Ultra) => "very fine 3D grid, GPU preferred",
+        (SimMode::Full3D, Quality::Max) => "finest 3D grid, GPU preferred",
     };
     let slice_txt = if slice == SliceMode::AzimuthalAverage {
         " · azimuthal wall average"
@@ -2703,21 +2740,24 @@ impl eframe::App for CanSimApp {
                                             .hover_tip("Full 3D voxel solver. Captures asymmetric single-side clips, round ports, and helical lattices at a coarser resolution.");
                                     });
                                     ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
                                         ui.add_sized(
-                                            Vec2::new(72.0, 22.0),
+                                            Vec2::new(58.0, 22.0),
                                             egui::Label::new(
                                                 RichText::new("Quality").size(12.0).color(TEXT_SECONDARY),
                                             ),
                                         )
-                                        .hover_tip("Grid fineness. Fast is quickest; Ultra is the finest mesh.");
+                                        .hover_tip("Grid fineness. Fast is quickest; Max is the finest mesh.");
                                         ui.selectable_value(&mut self.quality, Quality::Fast, Quality::Fast.label())
                                             .hover_tip("2D grid cell size 0.50 mm. Fastest screening run. Crisp CAD walls still render.");
                                         ui.selectable_value(&mut self.quality, Quality::Standard, Quality::Standard.label())
                                             .hover_tip("2D grid cell size 0.35 mm. Default balance of speed and blast detail. Crisp CAD walls still render.");
                                         ui.selectable_value(&mut self.quality, Quality::High, Quality::High.label())
-                                            .hover_tip("2D grid cell size 0.25 mm. Finer mesh for close comparisons. Crisp CAD walls still render.");
+                                            .hover_tip("2D 0.25 mm. 3D GPU about 0.50 mm. Finer mesh for close comparisons. Crisp CAD walls still render.");
                                         ui.selectable_value(&mut self.quality, Quality::Ultra, Quality::Ultra.label())
-                                            .hover_tip("Finest 3D mesh. Uses the GPU when one is available, otherwise a capped CPU grid.");
+                                            .hover_tip("2D 0.22 mm. 3D GPU about 0.40 mm. Uses the GPU when one is available, otherwise a capped CPU grid.");
+                                        ui.selectable_value(&mut self.quality, Quality::Max, Quality::Max.label())
+                                            .hover_tip("Finest mesh. 2D 0.20 mm. 3D GPU about 0.32 mm when the adapter can hold the grid; smaller GPUs clamp coarser.");
                                     });
                                     field_label(ui, "View slice", "How the cutaway draws the suppressor wall.");
                                     ui.horizontal_wrapped(|ui| {
@@ -3886,7 +3926,7 @@ fn help_guide(ui: &mut egui::Ui) {
     );
     help_body(
         ui,
-        "Fast, Standard, High, and Ultra set the grid fineness. 2D cells are 0.50 mm, 0.35 mm, 0.25 mm, and 0.22 mm. 3D uses a GPU when one is available and falls back to the CPU automatically. The header shows GPU: adapter or CPU.",
+        "Fast, Standard, High, Ultra, and Max set the grid fineness. 2D cells are 0.50 mm, 0.35 mm, 0.25 mm, 0.22 mm, and 0.20 mm. 3D uses a GPU when one is available and falls back to the CPU automatically. GPU High, Ultra, and Max can reach about 0.50 mm, 0.40 mm, and 0.32 mm. A smaller GPU clamps the 3D grid coarser so the run still starts. The header shows GPU: adapter or CPU.",
     );
     help_body(
         ui,
