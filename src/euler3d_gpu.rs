@@ -167,6 +167,14 @@ impl Solver3D {
         }
     }
 
+    /// Solver bullet span `[z_base, z_tip]`. `bullet_nose_z` is the tip.
+    pub fn bullet_z_span(&self) -> Option<(f64, f64)> {
+        match self {
+            Solver3D::Cpu(s) => s.bullet_z_span(),
+            Solver3D::Gpu(s) => s.cpu.bullet_z_span(),
+        }
+    }
+
     pub fn cfl_dt(&self) -> f64 {
         match self {
             Solver3D::Cpu(s) => s.cfl_dt(),
@@ -1015,6 +1023,60 @@ mod tests {
         gpu.step(1.0e-7).expect("GPU step");
         gpu.sync_cpu_field().expect("download");
         assert!(gpu.cpu.field.w.iter().all(|w| w.p.is_finite() && w.rho > 0.0));
+    }
+
+    #[test]
+    fn gpu_bullet_mask_uses_nose_as_the_tip() {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..Default::default()
+        });
+        let Some(adapter) = pollster::block_on(request_best_adapter(&instance)) else {
+            return;
+        };
+        let info = adapter.get_info();
+        let grid = crate::mesh::Grid3 {
+            nx: 10,
+            ny: 10,
+            nz: 36,
+            dx: 0.001,
+            origin: [-0.005, -0.005, 0.0],
+            solid: vec![false; 10 * 10 * 36],
+        };
+        let drive =
+            crate::ammo::BlastDrive::from_preset(crate::ammo::AmmoPreset::Lr22Standard, 16.0);
+        let spec = crate::bullet::spec_for(&drive);
+        let mut cpu = Euler3D::new(&grid, drive, 0.040, 0.012, [0.0, 0.02, 0.030]);
+        cpu.enable_bullet(spec);
+        let mut gpu = GpuEuler3D::from_cpu_on_adapter(&cpu, adapter, info).expect("GPU solver");
+        gpu.step(2.0e-6).expect("GPU step");
+        gpu.sync_cpu_field().expect("download");
+        let span = gpu.cpu.bullet_z_span().expect("GPU bullet span");
+        let (base, tip) = spec.z_span(gpu.cpu.bullet_nose_z);
+        assert!((span.0 - base).abs() < 1e-9);
+        assert!((span.1 - tip).abs() < 1e-9);
+        let mut z_min = f64::INFINITY;
+        let mut z_max = f64::NEG_INFINITY;
+        let field = &gpu.cpu.field;
+        for k in 0..field.nz {
+            let z = field.origin[2] + (k as f64 + 0.5) * field.dx;
+            for j in 0..field.ny {
+                for i in 0..field.nx {
+                    if field.bullet[field.idx(i, j, k)] {
+                        z_min = z_min.min(z);
+                        z_max = z_max.max(z);
+                    }
+                }
+            }
+        }
+        assert!(z_min.is_finite() && z_max.is_finite(), "GPU bullet mask empty");
+        assert!(z_min + 1e-9 >= span.0 - 0.51 * field.dx);
+        assert!(z_max - 1e-9 <= span.1 + 0.51 * field.dx);
+        let mut frame = crate::viz::CutawayFrame::from_3d_cut(field, gpu.cpu.gamma, gpu.cpu.t, false);
+        frame.set_bullet(gpu.cpu.bullet_pose());
+        let drawn = frame.drawn_bullet_z_span().expect("GPU drawn span");
+        assert!((drawn.0 as f64 - span.0).abs() < 1e-6);
+        assert!((drawn.1 as f64 - span.1).abs() < 1e-6);
     }
 
     #[test]
