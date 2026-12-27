@@ -16,7 +16,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"CANSIM01";
-const VERSION: u32 = 5;
+/// Combined format: PR #4 Can B settings plus PR #5 3D blast metadata.
+const VERSION: u32 = 6;
+const VERSION_BLAST: u32 = 6;
+/// v0.2.20 saved-comparison files. Same as v4 plus optional Can B settings.
+const VERSION_COMPARE: u32 = 5;
 const VERSION_SLICE: u32 = 4;
 const VERSION_THREAD: u32 = 3;
 const VERSION_BULLET: u32 = 2;
@@ -133,6 +137,7 @@ pub fn load_session(path: &Path) -> Result<SavedSession, String> {
         .map_err(|_| "This CanSim session is truncated.".to_string())?;
     let version = u32::from_le_bytes(ver);
     if version != VERSION
+        && version != VERSION_COMPARE
         && version != VERSION_SLICE
         && version != VERSION_THREAD
         && version != VERSION_BULLET
@@ -310,6 +315,9 @@ fn synthetic_can(name: &str, spl: f64, wall_r: f32) -> SavedCan {
         wall: Some(Arc::new(wall)),
         volumes: None,
         solved_slice_angle_deg: 0.0,
+        blast_z0: f32::NAN,
+        body_shell_r: 0.0,
+        backend: "CPU".into(),
     };
     let _ = wall_r;
     SavedCan {
@@ -449,7 +457,7 @@ fn read_session(raw: &[u8], version: u32) -> Result<SavedSession, String> {
         };
     }
     let mut config_b = None;
-    if version >= VERSION && compare {
+    if version >= VERSION_COMPARE && compare {
         if cur.u8()? != 0 {
             config_b = Some(read_full_config(&mut cur)?);
         }
@@ -604,6 +612,8 @@ fn write_result(out: &mut Vec<u8>, result: &SimResult) -> Result<(), String> {
     write_string(out, &result.notes)?;
     write_f64(out, result.mic_z);
     write_f64(out, result.mic_r);
+    write_f32(out, result.blast_z0);
+    write_f32(out, result.body_shell_r);
     write_metrics(out, &result.metrics);
     write_trace(out, &result.trace)?;
     write_mask(out, &result.preview)?;
@@ -632,6 +642,16 @@ fn read_result(cur: &mut Cursor<'_>, version: u32) -> Result<SimResult, String> 
     let notes = cur.string()?;
     let mic_z = cur.f64()?;
     let mic_r = cur.f64()?;
+    let blast_z0 = if version >= VERSION_BLAST {
+        cur.f32()?
+    } else {
+        f32::NAN
+    };
+    let body_shell_r = if version >= VERSION_BLAST {
+        cur.f32()?
+    } else {
+        0.0
+    };
     let metrics = read_metrics(cur)?;
     let trace = read_trace(cur)?;
     let preview = read_mask(cur)?;
@@ -663,6 +683,9 @@ fn read_result(cur: &mut Cursor<'_>, version: u32) -> Result<SimResult, String> 
         wall,
         volumes: None,
         solved_slice_angle_deg: 0.0,
+        blast_z0,
+        body_shell_r,
+        backend: String::new(),
     })
 }
 
@@ -986,6 +1009,7 @@ fn quality_id(q: Quality) -> u8 {
         Quality::Fast => 0,
         Quality::Standard => 1,
         Quality::High => 2,
+        Quality::Ultra => 3,
     }
 }
 fn quality_from(id: u8) -> Result<Quality, String> {
@@ -993,6 +1017,7 @@ fn quality_from(id: u8) -> Result<Quality, String> {
         0 => Ok(Quality::Fast),
         1 => Ok(Quality::Standard),
         2 => Ok(Quality::High),
+        3 => Ok(Quality::Ultra),
         _ => Err("This CanSim session has an invalid quality preset.".into()),
     }
 }
@@ -1215,6 +1240,110 @@ mod tests {
         Ok(())
     }
 
+    fn write_result_compare_v5(out: &mut Vec<u8>, result: &SimResult) -> Result<(), String> {
+        write_string(out, &result.name)?;
+        write_u32(out, result.steps as u32);
+        write_f64(out, result.t_end);
+        write_f64(out, result.wall_s);
+        write_string(out, &result.notes)?;
+        write_f64(out, result.mic_z);
+        write_f64(out, result.mic_r);
+        write_metrics(out, &result.metrics);
+        write_trace(out, &result.trace)?;
+        write_mask(out, &result.preview)?;
+        match &result.wall {
+            Some(wall) => {
+                write_u8(out, 1);
+                write_wall(out, wall)?;
+            }
+            None => write_u8(out, 0),
+        }
+        write_u32(out, result.frames.len() as u32);
+        for frame in &result.frames {
+            write_frame(out, frame)?;
+        }
+        Ok(())
+    }
+
+    fn save_compare_v5(path: &Path, session: &SavedSession) -> Result<(), String> {
+        let mut raw = Vec::new();
+        write_config(&mut raw, &session.config);
+        write_u8(&mut raw, session.config.simulate_bullet as u8);
+        write_u8(&mut raw, session.compare as u8);
+        write_string(&mut raw, &session.a.stl_name)?;
+        for v in session.a.bbox_min.into_iter().chain(session.a.bbox_max) {
+            write_f32(&mut raw, v);
+        }
+        write_f32(&mut raw, session.a.length);
+        write_f32(&mut raw, session.a.od);
+        write_u8(&mut raw, session.a.axis_index as u8);
+        write_u8(&mut raw, session.a.breech_at_input_max as u8);
+        write_u8(&mut raw, session.a.flipped_by_user as u8);
+        write_result_compare_v5(&mut raw, &session.a.result)?;
+        if session.compare {
+            let b = session.b.as_ref().ok_or("missing Can B")?;
+            write_string(&mut raw, &b.stl_name)?;
+            for v in b.bbox_min.into_iter().chain(b.bbox_max) {
+                write_f32(&mut raw, v);
+            }
+            write_f32(&mut raw, b.length);
+            write_f32(&mut raw, b.od);
+            write_u8(&mut raw, b.axis_index as u8);
+            write_u8(&mut raw, b.breech_at_input_max as u8);
+            write_u8(&mut raw, b.flipped_by_user as u8);
+            write_result_compare_v5(&mut raw, &b.result)?;
+            let d = session.delta.clone().unwrap_or_default();
+            write_f64(&mut raw, d.peak_spl_db);
+            write_f64(&mut raw, d.a_sel_db);
+            write_f64(&mut raw, d.breech_impulse_pa_s);
+            write_f64(&mut raw, d.exit_jet_peak_mps);
+        }
+        write_f32(&mut raw, session.a.barrel_insert_m);
+        if session.compare {
+            write_f32(
+                &mut raw,
+                session.b.as_ref().map(|c| c.barrel_insert_m).unwrap_or(0.0),
+            );
+        }
+        write_f32(
+            &mut raw,
+            crate::mesh::clamp_slice_angle_deg(session.config.slice_angle_deg as f32),
+        );
+        if session.compare {
+            match &session.config_b {
+                Some(cfg) => {
+                    write_u8(&mut raw, 1);
+                    write_full_config(&mut raw, cfg);
+                }
+                None => write_u8(&mut raw, 0),
+            }
+        }
+        let file = fs::File::create(path).map_err(|e| e.to_string())?;
+        let mut enc = GzEncoder::new(file, Compression::default());
+        enc.write_all(MAGIC)
+            .and_then(|_| enc.write_all(&VERSION_COMPARE.to_le_bytes()))
+            .and_then(|_| enc.write_all(&raw))
+            .map_err(|e| e.to_string())?;
+        enc.finish().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn compare_v5_sessions_still_load_without_blast_metadata() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("cansim_selftest_compare_v5.cansim");
+        let mut session = synthetic_session(true);
+        let mut cfg_b = session.config.clone();
+        cfg_b.quality = Quality::Fast;
+        session.config_b = Some(cfg_b.clone());
+        save_compare_v5(&path, &session).expect("save v5 compare");
+        let loaded = load_session(&path).expect("load v5 compare");
+        assert!(loaded.compare);
+        assert_eq!(loaded.config_b.expect("Can B settings").quality, Quality::Fast);
+        assert!(!loaded.a.result.blast_z0.is_finite());
+        let _ = fs::remove_file(&path);
+    }
+
     #[test]
     fn mixed_compare_roundtrip_keeps_can_b_settings() {
         let dir = std::env::temp_dir();
@@ -1227,7 +1356,7 @@ mod tests {
         session.config_b = Some(cfg_b.clone());
         save_session(&path, &session).expect("save mixed compare");
         let loaded = load_session(&path).expect("load mixed compare");
-        let loaded_b = loaded.config_b.expect("v5 stores Can B settings");
+        let loaded_b = loaded.config_b.expect("saved comparison stores Can B settings");
         assert_eq!(loaded_b.ammo, cfg_b.ammo);
         assert_eq!(loaded_b.quality, cfg_b.quality);
         assert!(loaded_b.simulate_bullet);

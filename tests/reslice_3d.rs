@@ -37,11 +37,14 @@ fn tiny_snap() -> VolumeSnap {
         t: 0.0004,
         gamma: 1.4,
         solid: vec![false; n],
+        active: vec![true; n],
         rho: vec![1.2; n],
         p,
         u,
         v,
         w: vec![20.0; n],
+        blast_z0: f32::NAN,
+        body_shell_r: 0.0,
     }
 }
 
@@ -75,6 +78,9 @@ fn result_with_volumes(snap: VolumeSnap) -> SimResult {
         wall: None,
         volumes: Some(Arc::new(vec![snap])),
         solved_slice_angle_deg: 0.0,
+        blast_z0: f32::NAN,
+        body_shell_r: 0.0,
+        backend: "CPU".into(),
     }
 }
 

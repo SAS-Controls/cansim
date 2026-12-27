@@ -305,10 +305,12 @@ pub fn self_test_compare() -> Result<(), String> {
     if d.peak_spl_db >= 0.0 {
         return Err("quieter Can B should report a negative peak SPL delta".into());
     }
+    let mut cfg_a = SimConfig::default();
+    cfg_a.mode = SimMode::Axisymmetric;
     let mut cfg_b = SimConfig::default();
     cfg_b.mode = SimMode::Full3D;
     cfg_b.quality = Quality::Fast;
-    if setting_mismatches(&SimConfig::default(), &cfg_b).len() < 2 {
+    if setting_mismatches(&cfg_a, &cfg_b).len() < 2 {
         return Err("mode and preset mismatch was not flagged".into());
     }
     Ok(())
@@ -373,6 +375,9 @@ mod tests {
             wall: None,
             volumes: None,
             solved_slice_angle_deg: 0.0,
+            blast_z0: f32::NAN,
+            body_shell_r: 0.0,
+            backend: "CPU".into(),
         }
     }
 
@@ -455,7 +460,8 @@ mod tests {
 
     #[test]
     fn mismatched_cartridge_mode_and_preset_are_flagged() {
-        let a = SimConfig::default();
+        let mut a = SimConfig::default();
+        a.mode = SimMode::Axisymmetric;
         let mut b = SimConfig::default();
         b.ammo = AmmoPreset::Nato556;
         b.mode = SimMode::Full3D;
@@ -470,17 +476,22 @@ mod tests {
         let badge = mismatch_badge(&flags).unwrap();
         assert!(badge.contains("cartridge"));
         assert!(mismatch_badge(&[]).is_none());
-        assert!(setting_mismatches(&a, &SimConfig::default()).is_empty());
+        assert!(setting_mismatches(&a, &a).is_empty());
     }
 
     #[test]
     fn slot_caption_includes_name_settings_and_timestamp() {
-        let cfg = SimConfig::default();
+        let mut cfg = SimConfig::default();
+        cfg.mode = SimMode::Axisymmetric;
         let text = slot_caption("Baseline", "V21_Slim.stl", &cfg, 0.00042, true);
         assert!(text.contains("Baseline"));
         assert!(text.contains("V21_Slim.stl"));
         assert!(text.contains(".22 LR"));
         assert!(text.contains("2D Axi"));
+        let mut cfg3 = SimConfig::default();
+        cfg3.mode = SimMode::Full3D;
+        let text3 = slot_caption("Candidate", "V22.stl", &cfg3, 0.00042, false);
+        assert!(text3.contains("3D"));
         assert!(text.contains("Standard"));
         assert!(text.contains("saved"));
         assert!(text.contains("0.42 ms"));

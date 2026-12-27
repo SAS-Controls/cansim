@@ -122,6 +122,9 @@ fn tiny_session(name: &str, t: f64, spl: f64, op: f64, breech: f64) -> SavedSess
         })),
         volumes: None,
         solved_slice_angle_deg: 0.0,
+        blast_z0: f32::NAN,
+        body_shell_r: 0.0,
+        backend: "CPU".into(),
     };
     SavedSession {
         config: SimConfig::default(),

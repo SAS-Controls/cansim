@@ -23,6 +23,10 @@ mp4 = "0.14.0"
 openh264 = "0.9.10"
 rfd = "0.15"
 flate2 = "1.1"
+# wgpu 24 keeps MSRV at the current 1.83 toolchain and still ships DX12/Vulkan.
+wgpu = "24.0"
+pollster = "0.3"
+bytemuck = { version = "1.16", features = ["derive"] }
 
 [profile.release]
 lto = true

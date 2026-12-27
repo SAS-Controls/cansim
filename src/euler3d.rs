@@ -19,6 +19,8 @@ pub struct Field3D {
     pub solid: Vec<bool>,
     pub static_solid: Vec<bool>,
     pub bullet: Vec<bool>,
+    /// False for unused exterior air along the suppressor body.
+    pub active: Vec<bool>,
     pub bullet_speed: f64,
     pub w: Vec<Prim>,
 }
@@ -44,25 +46,126 @@ impl Field3D {
             solid: grid.solid.clone(),
             static_solid: grid.solid.clone(),
             bullet: vec![false; n],
+            active: vec![true; n],
             bullet_speed: 0.0,
             w: vec![Prim::ambient(); n],
         }
     }
 
+    pub fn set_active_mask(&mut self, active: Vec<bool>) {
+        if active.len() != self.w.len() {
+            return;
+        }
+        self.active = active;
+        for (id, live) in self.active.iter().enumerate() {
+            if !*live {
+                self.w[id] = Prim::ambient();
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_live(&self, id: usize) -> bool {
+        self.active.get(id).copied().unwrap_or(true) && !self.solid[id]
+    }
+
     pub fn sample(&self, x: f64, y: f64, z: f64) -> Prim {
-        let i = (((x - self.origin[0]) / self.dx).floor() as isize).clamp(0, self.nx as isize - 1)
-            as usize;
-        let j = (((y - self.origin[1]) / self.dx).floor() as isize).clamp(0, self.ny as isize - 1)
-            as usize;
-        let k = (((z - self.origin[2]) / self.dx).floor() as isize).clamp(0, self.nz as isize - 1)
-            as usize;
-        self.w[self.idx(i, j, k)]
+        self.sample_trilinear(x, y, z).0
+    }
+
+    /// Fluid-only trilinear sample. Solid and inactive neighbours are dropped
+    /// so walls and the masked body exterior never bleed into the mic reading.
+    pub fn sample_trilinear(&self, x: f64, y: f64, z: f64) -> (Prim, bool) {
+        sample_field_trilinear(self, x, y, z)
     }
 
     pub fn any_bad(&self) -> bool {
-        self.w.iter().zip(self.solid.iter()).any(|(w, s)| {
-            !*s && (!w.rho.is_finite() || !w.p.is_finite() || w.rho <= 0.0 || w.p <= 0.0)
-        })
+        self.w
+            .iter()
+            .zip(self.solid.iter())
+            .zip(self.active.iter())
+            .any(|((w, s), live)| {
+                *live && !*s && (!w.rho.is_finite() || !w.p.is_finite() || w.rho <= 0.0 || w.p <= 0.0)
+            })
+    }
+}
+
+pub fn sample_field_trilinear(field: &Field3D, x: f64, y: f64, z: f64) -> (Prim, bool) {
+    let fx = (x - field.origin[0]) / field.dx - 0.5;
+    let fy = (y - field.origin[1]) / field.dx - 0.5;
+    let fz = (z - field.origin[2]) / field.dx - 0.5;
+    let i0 = fx.floor() as isize;
+    let j0 = fy.floor() as isize;
+    let k0 = fz.floor() as isize;
+    let tx = (fx - i0 as f64).clamp(0.0, 1.0);
+    let ty = (fy - j0 as f64).clamp(0.0, 1.0);
+    let tz = (fz - k0 as f64).clamp(0.0, 1.0);
+    let nearest = {
+        let i = (((x - field.origin[0]) / field.dx).floor() as isize)
+            .clamp(0, field.nx as isize - 1) as usize;
+        let j = (((y - field.origin[1]) / field.dx).floor() as isize)
+            .clamp(0, field.ny as isize - 1) as usize;
+        let k = (((z - field.origin[2]) / field.dx).floor() as isize)
+            .clamp(0, field.nz as isize - 1) as usize;
+        field.idx(i, j, k)
+    };
+    let mut wsum = 0.0;
+    let mut rho = 0.0;
+    let mut u = 0.0;
+    let mut v = 0.0;
+    let mut wvel = 0.0;
+    let mut p = 0.0;
+    for dk in 0..2 {
+        for dj in 0..2 {
+            for di in 0..2 {
+                let i = i0 + di;
+                let j = j0 + dj;
+                let k = k0 + dk;
+                if i < 0
+                    || j < 0
+                    || k < 0
+                    || i >= field.nx as isize
+                    || j >= field.ny as isize
+                    || k >= field.nz as isize
+                {
+                    continue;
+                }
+                let id = field.idx(i as usize, j as usize, k as usize);
+                if field.solid[id] || !field.active.get(id).copied().unwrap_or(true) {
+                    continue;
+                }
+                let wx = if di == 0 { 1.0 - tx } else { tx };
+                let wy = if dj == 0 { 1.0 - ty } else { ty };
+                let wz = if dk == 0 { 1.0 - tz } else { tz };
+                let w = wx * wy * wz;
+                if w <= 0.0 {
+                    continue;
+                }
+                let prim = field.w[id];
+                wsum += w;
+                rho += prim.rho * w;
+                u += prim.u * w;
+                v += prim.v * w;
+                wvel += prim.w * w;
+                p += prim.p * w;
+            }
+        }
+    }
+    let solid = field.solid[nearest];
+    if wsum > 1.0e-8 {
+        let inv = 1.0 / wsum;
+        (
+            Prim {
+                rho: rho * inv,
+                u: u * inv,
+                v: v * inv,
+                w: wvel * inv,
+                p: p * inv,
+            },
+            solid,
+        )
+    } else {
+        (field.w[nearest], solid)
     }
 }
 
@@ -162,6 +265,10 @@ impl Euler3D {
         }
     }
 
+    pub fn sync_bullet_public(&mut self) {
+        self.sync_bullet();
+    }
+
     fn sync_bullet(&mut self) {
         let Some(spec) = self.bullet else {
             return;
@@ -257,8 +364,8 @@ impl Euler3D {
         let f = &self.field;
         let dx = f.dx;
         let mut max_s: f64 = 1e-9;
-        for (w, solid) in f.w.iter().zip(f.solid.iter()) {
-            if *solid {
+        for ((w, solid), live) in f.w.iter().zip(f.solid.iter()).zip(f.active.iter()) {
+            if *solid || !*live {
                 continue;
             }
             let c = sound_speed(w.rho, w.p, self.gamma);
@@ -335,7 +442,7 @@ impl Euler3D {
 
 fn apply3(field: &mut Field3D, u0: &[Cons], l: &[Cons], dt: f64, gamma: f64) {
     field.w.par_iter_mut().enumerate().for_each(|(i, w)| {
-        if field.solid[i] {
+        if field.solid[i] || !field.active.get(i).copied().unwrap_or(true) {
             *w = Prim::ambient();
             return;
         }
@@ -352,7 +459,7 @@ fn apply3(field: &mut Field3D, u0: &[Cons], l: &[Cons], dt: f64, gamma: f64) {
 
 fn heun3(field: &mut Field3D, u0: &[Cons], l0: &[Cons], l1: &[Cons], dt: f64, gamma: f64) {
     field.w.par_iter_mut().enumerate().for_each(|(i, w)| {
-        if field.solid[i] {
+        if field.solid[i] || !field.active.get(i).copied().unwrap_or(true) {
             *w = Prim::ambient();
             return;
         }
@@ -387,6 +494,7 @@ fn residual3(
     let mut g = vec![Prim::ambient(); gx * gy * gz];
     let mut gs = vec![false; gx * gy * gz];
     let mut gb = vec![false; gx * gy * gz];
+    let mut ga = vec![true; gx * gy * gz];
     for k in 0..nz {
         for j in 0..ny {
             for i in 0..nx {
@@ -394,6 +502,7 @@ fn residual3(
                 g[gidx(i + 2, j + 2, k + 2)] = field.w[id];
                 gs[gidx(i + 2, j + 2, k + 2)] = field.solid[id];
                 gb[gidx(i + 2, j + 2, k + 2)] = field.bullet[id];
+                ga[gidx(i + 2, j + 2, k + 2)] = field.active.get(id).copied().unwrap_or(true);
             }
         }
     }
@@ -449,7 +558,7 @@ fn residual3(
         let k = jk / ny;
         for i in 0..nx {
             let id = field.idx(i, j, k);
-            if field.solid[id] {
+            if field.solid[id] || !field.active.get(id).copied().unwrap_or(true) {
                 continue;
             }
             let ii = i + 2;
@@ -464,6 +573,7 @@ fn residual3(
                 &g,
                 &gs,
                 &gb,
+                &ga,
                 &sx,
                 &sy,
                 &sz,
@@ -482,6 +592,7 @@ fn residual3(
                 &g,
                 &gs,
                 &gb,
+                &ga,
                 &sx,
                 &sy,
                 &sz,
@@ -500,6 +611,7 @@ fn residual3(
                 &g,
                 &gs,
                 &gb,
+                &ga,
                 &sx,
                 &sy,
                 &sz,
@@ -518,6 +630,7 @@ fn residual3(
                 &g,
                 &gs,
                 &gb,
+                &ga,
                 &sx,
                 &sy,
                 &sz,
@@ -536,6 +649,7 @@ fn residual3(
                 &g,
                 &gs,
                 &gb,
+                &ga,
                 &sx,
                 &sy,
                 &sz,
@@ -554,6 +668,7 @@ fn residual3(
                 &g,
                 &gs,
                 &gb,
+                &ga,
                 &sx,
                 &sy,
                 &sz,
@@ -591,6 +706,7 @@ fn flux_between(
     g: &[Prim],
     gs: &[bool],
     gb: &[bool],
+    ga: &[bool],
     sx: &[Prim],
     sy: &[Prim],
     sz: &[Prim],
@@ -629,6 +745,8 @@ fn flux_between(
     let mut wr = add_half(g[idr], slopes[idr], -1.0);
     let sl = gs[idl];
     let sr = gs[idr];
+    let al = ga.get(idl).copied().unwrap_or(true);
+    let ar = ga.get(idr).copied().unwrap_or(true);
     if sl && !sr {
         let vw = if dir == 2 && gb[idl] {
             bullet_speed
@@ -644,6 +762,23 @@ fn flux_between(
         };
         wr = reflect_moving_wall(wl, dir, vw);
     } else if sl && sr {
+        return Cons::default();
+    } else if !al && ar {
+        // Inactive body exterior is a non-reflecting opening, not a wall.
+        let un_out = match dir {
+            0 => wr.u,
+            1 => wr.v,
+            _ => wr.w,
+        };
+        wl = farfield_ghost(wr, un_out, dir, gamma);
+    } else if !ar && al {
+        let un_out = match dir {
+            0 => -wl.u,
+            1 => -wl.v,
+            _ => -wl.w,
+        };
+        wr = farfield_ghost(wl, un_out, dir, gamma);
+    } else if !al && !ar {
         return Cons::default();
     }
     let _ = (id, nd);
@@ -783,7 +918,10 @@ fn baffle_drag3(field: &mut Field3D, breech_z: f64, muzzle_z: f64, gamma: f64, d
             let y = field.origin[1] + (j as f64 + 0.5) * field.dx;
             for i in 0..field.nx {
                 let id = field.idx(i, j, k);
-                if field.solid[id] || field.w[id].p < 500.0 {
+                if field.solid[id]
+                    || !field.active.get(id).copied().unwrap_or(true)
+                    || field.w[id].p < 500.0
+                {
                     continue;
                 }
                 let x = field.origin[0] + (i as f64 + 0.5) * field.dx;
@@ -819,7 +957,7 @@ fn damp_exterior3(field: &mut Field3D, muzzle_z: f64, gamma: f64) {
             let y = field.origin[1] + (j as f64 + 0.5) * field.dx;
             for i in 1..nx - 1 {
                 let id = field.idx(i, j, k);
-                if field.solid[id] {
+                if field.solid[id] || !field.active.get(id).copied().unwrap_or(true) {
                     continue;
                 }
                 let x = field.origin[0] + (i as f64 + 0.5) * field.dx;
@@ -877,7 +1015,10 @@ fn apply_sponge3(field: &mut Field3D, dt: f64) {
             let y = y0 + (j as f64 + 0.5) * field.dx;
             for i in 0..field.nx {
                 let id = field.idx(i, j, k);
-                if field.solid[id] || field.w[id].p < 500.0 {
+                if field.solid[id]
+                    || !field.active.get(id).copied().unwrap_or(true)
+                    || field.w[id].p < 500.0
+                {
                     continue;
                 }
                 let x = x0 + (i as f64 + 0.5) * field.dx;

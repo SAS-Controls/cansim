@@ -130,7 +130,7 @@ fn print_help() {
         "CanSim — portable suppressor muzzle-blast CFD\n\
          \n\
          GUI:  CanSim\n\
-         CLI:  CanSim --headless --stl can.stl [--mode 2d|3d] [--quality fast|standard|high]\n\
+         CLI:  CanSim --headless --stl can.stl [--mode 2d|3d] [--quality fast|standard|high|ultra]\n\
                       [--ammo 22lr-sv] [--barrel 16] [--mic-dist 35] [--mic-angle 90] [--no-bullet] [--t-end 3.2] [--out outdir]\n\
                CanSim --e2e --out /opt/cursor/artifacts\n\
                CanSim --self-test\n\
@@ -183,6 +183,7 @@ fn parse_quality(s: &str) -> Quality {
     match s {
         "standard" => Quality::Standard,
         "high" | "fine" => Quality::High,
+        "ultra" => Quality::Ultra,
         _ => Quality::Fast,
     }
 }
@@ -308,6 +309,8 @@ fn scene_overlay(result: &crate::sim::SimResult, title: &str) -> SceneOverlay {
         wave_p: result.trace.p_mic.clone(),
         min_width: 1400,
         wall: result.wall.clone(),
+        blast_z0: result.blast_z0,
+        body_shell_r: result.body_shell_r,
         ..SceneOverlay::default()
     }
 }
