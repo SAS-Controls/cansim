@@ -19,7 +19,7 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 - **2D axisymmetric** solver for fast screening of baffle count, cone angle, spacing, and blast-chamber volume
 - **Full 3D** voxel solver for clips, ports, and lattices
 - **Simulate bullet**, on by default, with a copper bullet silhouette in the cutaway, 3-Panel, Compare, and exports. Gas-only remains available for older-run comparison
-- **Thread depth** seats the stub barrel inside the rear thread socket, so the blast chamber and bullet start at the barrel muzzle instead of the rear face
+- **Thread depth** seats a cylindrical barrel inside the rear thread socket, so the blast chamber and bullet start at the barrel muzzle instead of the rear face. Auto-detect stops at the thread shoulder, and the cutaway preview updates as you drag, type millimetres, pick a preset, or click the can
 - Cutaway modes: **Open clips**, **Slice 0°**, **Slice 90°**, and **Azimuthal average**
 - **Slice angle** rotates the cutaway from 0° to 359° so the plane can pass through ports, clips, or bypass holes before Run
 - Cutaway Preview, **Open clips**, **Slice 0°**, and **Slice 90°** draw one flat cut through the true axis center, so threads, baffle throats, and the muzzle bore stay sharp on off-origin STLs
@@ -57,7 +57,7 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 2. Double-click `CanSim.exe`.
 3. Click **Browse A** and load a suppressor `.stl`. To screen two designs, also click **Browse B** or turn on **Compare A vs B**.
 4. Check the cutaway preview. The breech should be on the left and the muzzle on the right. Use **Flip Breech / Muzzle** or **Axis** if the STL is reversed or lying on the wrong axis.
-5. Pick the caliber, barrel length, solver mode, quality, and slice mode.
+5. Pick the caliber, barrel length, solver mode, quality, and slice mode. Check **Thread** so the barrel muzzle sits at the end of the mount, not in the blast-chamber taper.
 6. Leave the virtual mic at the same distance and angle for every can you want to compare.
 7. Click **Run**. When the status pill says **DONE**, play the frames, switch views, and export.
 
@@ -160,6 +160,7 @@ Both files are stored threads-up (`Z = 180` breech, `Z = 0` muzzle). CanSim flip
 
 ## Changelog
 
+- **v0.2.19** — The seated barrel is a true cylinder at the thread opening. It no longer widens into the blast chamber, auto-detect stops at the thread shoulder instead of a downstream taper, and the cutaway preview shows the barrel in a distinct color with a gold muzzle mark. Insertion depth updates live from the slider, a typed millimetre value, 1/2×28 and 5/8×24 presets, or a click on the preview.
 - **v0.2.18** — Playback Speed goes down to 0.02× on a logarithmic slider. Slow-motion values can be typed directly, live playback advances on the matching frame interval, and Export MP4 repeats frames so the clip stays a valid slow-motion movie.
 - **v0.2.17** — Rotated slices keep the outer shell, baffles, and white outline. The cutaway fills from every plane-triangle segment, including slightly open or T-junction meshes, instead of dropping any chain that fails to close.
 - **v0.2.16** — Slice angle rotates the cutaway from 0° to 359°. The preview updates while you drag, 2D Axi solves the STL cross-section at that angle, and a finished 3D run can re-slice without solving again. Older `.cansim` files reopen at 0°, or at 90° when they were saved as Slice 90°.

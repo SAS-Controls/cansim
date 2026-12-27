@@ -28,6 +28,11 @@ pub struct WallOverlay {
     pub solid: Vec<bool>,
     /// Raster of every plane-triangle segment. Empty after a `.cansim` load.
     pub outline: Vec<bool>,
+    /// Barrel metal, distinct from the suppressor body. Empty after a legacy load.
+    pub barrel: Vec<bool>,
+    pub breech_z: f32,
+    pub muzzle_z: f32,
+    pub barrel_od: f32,
 }
 
 impl WallOverlay {
@@ -83,6 +88,77 @@ impl WallOverlay {
             || !self.sample(z, r - dr)
             || !self.sample(z, (r + dr).max(0.0))
     }
+
+    pub fn sample_barrel(&self, z: f32, r: f32) -> bool {
+        if self.barrel.len() == self.solid.len() {
+            let r = r.abs();
+            let iz = ((z - self.z0) / self.dz).floor() as i32;
+            let ir = (r / self.dr).floor() as i32;
+            if iz < 0 || ir < 0 {
+                return false;
+            }
+            let (iz, ir) = (iz as usize, ir as usize);
+            if iz >= self.nz || ir >= self.nr {
+                return false;
+            }
+            return self.barrel[self.idx(iz, ir)];
+        }
+        self.infer_barrel(z, r)
+    }
+
+    pub fn muzzle_face_hit(&self, z: f32, r: f32) -> bool {
+        let muzzle = if self.muzzle_z.is_finite() {
+            self.muzzle_z
+        } else {
+            return false;
+        };
+        let od = if self.barrel_od > 0.0 {
+            self.barrel_od
+        } else {
+            self.infer_barrel_od()
+        };
+        let r = r.abs();
+        (z - muzzle).abs() <= self.dz * 1.6 && r <= od + self.dr
+    }
+
+    fn infer_barrel_od(&self) -> f32 {
+        let z = self.z0 + 0.004;
+        let mut od = 0.0f32;
+        let mut r = 0.0002;
+        let r_max = self.nr as f32 * self.dr;
+        while r < r_max * 0.48 {
+            if self.sample(z, r) {
+                od = r;
+            } else if od > 0.0 {
+                break;
+            }
+            r += self.dr;
+        }
+        od
+    }
+
+    fn infer_barrel(&self, z: f32, r: f32) -> bool {
+        let od = if self.barrel_od > 0.0 {
+            self.barrel_od
+        } else {
+            self.infer_barrel_od()
+        };
+        if od <= 0.0 {
+            return false;
+        }
+        let breech = if self.breech_z.is_finite() {
+            self.breech_z
+        } else {
+            self.z0 + STUB
+        };
+        let muzzle = if self.muzzle_z.is_finite() {
+            self.muzzle_z
+        } else {
+            breech
+        };
+        let r = r.abs();
+        z < muzzle + self.dz && r <= od + self.dr && self.sample(z, r) && (z < breech || r > 0.0004)
+    }
 }
 
 /// Slice-plane normal and in-plane radial axis. Both stay orthogonal to +Z.
@@ -123,6 +199,7 @@ pub fn build_wall_overlay_angled(
     let nr = ((r_max / dr).ceil() as usize).max(8);
     let mut solid = vec![false; nz * nr];
     let mut outline = vec![false; nz * nr];
+    let mut barrel = vec![false; nz * nr];
 
     match mode {
         SliceMode::AzimuthalAverage => {
@@ -137,11 +214,24 @@ pub fn build_wall_overlay_angled(
             fill_plane_slice_angle(can, angle, z0, dz, dr, nz, nr, &mut solid, &mut outline);
         }
     }
-    paint_stub(can, bore_r, insert_m, z0, dz, dr, nz, nr, &mut solid);
+    paint_stub(
+        can,
+        bore_r,
+        insert_m,
+        z0,
+        dz,
+        dr,
+        nz,
+        nr,
+        &mut solid,
+        &mut barrel,
+        &mut outline,
+    );
     // Exterior air is the polarity anchor. A dropped slice hit must never leave
     // the chamber solid and the outer wall empty.
     repair_slice_polarity(can, z0, dz, dr, nz, nr, &mut solid);
 
+    let insert = crate::mesh::clamp_barrel_insert_m(insert_m);
     WallOverlay {
         z0,
         dz,
@@ -150,6 +240,10 @@ pub fn build_wall_overlay_angled(
         nr,
         solid,
         outline,
+        barrel,
+        breech_z: can.bbox.min[2],
+        muzzle_z: crate::mesh::barrel_muzzle_z(can, insert),
+        barrel_od: crate::mesh::barrel_outer_radius_m(can, bore_r),
     }
 }
 
@@ -199,27 +293,80 @@ fn paint_stub(
     nz: usize,
     nr: usize,
     solid: &mut [bool],
+    barrel: &mut [bool],
+    outline: &mut [bool],
 ) {
     let breech = can.bbox.min[2];
     let insert = crate::mesh::clamp_barrel_insert_m(insert_m);
     let z_muzzle = breech + insert;
-    let outer = can.od * 0.55;
-    let seal_r = can.od * 0.5;
+    let barrel_od = crate::mesh::barrel_outer_radius_m(can, bore_r);
+    let mount_depth = crate::mesh::detect_barrel_insert_m(can);
+    let z_mount_end = if mount_depth > 0.0 {
+        breech + mount_depth
+    } else {
+        breech
+    };
+    let collar_r = (barrel_od + 0.0015).min(can.od * 0.5);
+    let rear_seal_r = can.od * 0.5;
     for iz in 0..nz {
         let z = z0 + (iz as f32 + 0.5) * dz;
-        if z >= z_muzzle {
+        if z >= z_muzzle && insert > 0.0 {
+            // Muzzle face marker so the barrel end is obvious on the cutaway.
+            if (z - z_muzzle).abs() <= dz * 1.6 {
+                for ir in 0..nr {
+                    let r = (ir as f32 + 0.5) * dr;
+                    if r > bore_r && r <= barrel_od {
+                        outline[iz * nr + ir] = true;
+                    }
+                }
+            }
+            continue;
+        }
+        if insert <= 0.0 && z >= breech {
+            if (z - breech).abs() <= dz * 1.6 {
+                for ir in 0..nr {
+                    let r = (ir as f32 + 0.5) * dr;
+                    if r > bore_r && r <= barrel_od {
+                        outline[iz * nr + ir] = true;
+                    }
+                }
+            }
             continue;
         }
         for ir in 0..nr {
             let r = (ir as f32 + 0.5) * dr;
+            let id = iz * nr + ir;
             if z < breech {
-                solid[iz * nr + ir] = r > bore_r && r < outer;
+                let wall = r > bore_r && r <= barrel_od;
+                solid[id] = wall;
+                barrel[id] = wall;
+                if wall && (r + dr > barrel_od || r - dr <= bore_r) {
+                    outline[id] = true;
+                }
             } else if r <= bore_r {
                 // Barrel bore stays open through the seated thread socket.
-                solid[iz * nr + ir] = false;
-            } else if r <= seal_r {
-                // Solid barrel wall fills the socket out into the thread root.
-                solid[iz * nr + ir] = true;
+                solid[id] = false;
+                barrel[id] = false;
+            } else if r <= barrel_od {
+                solid[id] = true;
+                barrel[id] = true;
+                if r + dr > barrel_od || r - dr <= bore_r {
+                    outline[id] = true;
+                }
+            } else if z <= breech + 0.0012 && r <= rear_seal_r {
+                // Rear mount face stays sealed; this metal belongs to the can.
+                solid[id] = true;
+            } else if z <= z_mount_end + 0.0004 && r <= collar_r {
+                // Close thread-root gaps without growing the barrel OD.
+                solid[id] = true;
+            }
+        }
+        if (z - z_muzzle).abs() <= dz * 1.6 {
+            for ir in 0..nr {
+                let r = (ir as f32 + 0.5) * dr;
+                if r > bore_r && r <= barrel_od {
+                    outline[iz * nr + ir] = true;
+                }
             }
         }
     }
@@ -1266,8 +1413,14 @@ pub fn self_test_open_seam_slice() -> Result<(), String> {
         if wall.sample(z_seal, 0.0012) {
             return Err(format!("{angle:.0}° seated barrel bore closed"));
         }
-        if !wall.sample(z_seal, 0.0080) {
-            return Err(format!("{angle:.0}° seated thread seal leaked"));
+        // The seated barrel is a cylinder at the breech opening, not a plug
+        // that fills the blast chamber. r = 3.4 mm sits in the barrel wall;
+        // r = 8 mm is chamber air once the 3 mm breech hole has opened.
+        if !wall.sample(z_seal, 0.0034) {
+            return Err(format!("{angle:.0}° seated barrel wall missing"));
+        }
+        if wall.sample(z_seal, 0.0080) {
+            return Err(format!("{angle:.0}° barrel widened into the blast chamber"));
         }
     }
     Ok(())

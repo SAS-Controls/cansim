@@ -1207,6 +1207,9 @@ fn display_pixel(
     };
     // Most pixels sit in open fluid. Only spend the 2x2 wall coverage near metal.
     let rr = r.abs();
+    if wall.muzzle_face_hit(z, rr) {
+        return Rgb([0xE8, 0xC8, 0x72]);
+    }
     if wall.outline_hit(z, rr) {
         return Rgb([0xD5, 0xDE, 0xE6]);
     }
@@ -1241,8 +1244,11 @@ fn display_pixel(
     if solid_n == 0 {
         return fluid;
     }
+    let barrel = wall.sample_barrel(z, rr);
     let metal = if edge_n > 0 {
         Rgb([0xD5, 0xDE, 0xE6])
+    } else if barrel {
+        Rgb([0x6E, 0x5A, 0x46])
     } else {
         Rgb([0x3A, 0x40, 0x48])
     };
@@ -1471,6 +1477,39 @@ fn fluid_sample(frame: &CutawayFrame, z: f32, r: f32, nr: usize) -> Option<(usiz
         }
     }
     None
+}
+
+/// Axial station under a preview-image click, in metres.
+///
+/// Idle cutaway previews use the same layout as `render_scene` with the default
+/// HUD overlay, so a click on the breech half of the can maps to insertion depth.
+pub fn preview_click_z(
+    img_w: u32,
+    img_h: u32,
+    wall: &crate::walls::WallOverlay,
+    px: f32,
+    py: f32,
+) -> Option<f32> {
+    let frame = frame_from_wall(wall);
+    let pad_l = 22u32;
+    let cbar_w = 236u32;
+    let gutter = 36u32;
+    let field_w = img_w.saturating_sub(pad_l + cbar_w + gutter).max(1);
+    let text_scale = (img_w / 700).clamp(2, 5);
+    let pad_t = 22 + 12 * text_scale;
+    let wave_h = 28u32;
+    let pad_b = 48 + 16 * text_scale + wave_h;
+    let field_h = img_h.saturating_sub(pad_t + pad_b).max(1);
+    let x = px - pad_l as f32;
+    if x < 0.0 || x > field_w as f32 {
+        return None;
+    }
+    let y = py - pad_t as f32;
+    if y < 0.0 || y > field_h as f32 {
+        return None;
+    }
+    let z_span = frame.nz as f32 * frame.dz;
+    Some(frame.z0 + (x / field_w as f32) * z_span)
 }
 
 /// Coarse fluid frame sampled from the CAD wall mask.
@@ -2467,6 +2506,10 @@ mod tests {
                 solid
             },
             outline: Vec::new(),
+            barrel: Vec::new(),
+            breech_z: 0.0,
+            muzzle_z: 0.0,
+            barrel_od: 0.0,
         };
         let frame = frame_from_wall(&wall);
         assert!(frame.nz >= 8 && frame.nr >= 8);

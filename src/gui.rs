@@ -1361,6 +1361,75 @@ fn filename_chip(ui: &mut egui::Ui, path: Option<&PathBuf>, empty: &str) {
         });
 }
 
+fn thread_depth_controls(
+    ui: &mut egui::Ui,
+    label: &str,
+    value_mm: &mut f32,
+    auto: &mut bool,
+    preview_key: &mut Option<cansim::idle::PreviewCacheKey>,
+    tip: &str,
+) {
+    let before = *value_mm;
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            Vec2::new(58.0, 22.0),
+            egui::Label::new(RichText::new(label).size(12.0).color(TEXT_SECONDARY)),
+        )
+        .on_hover_text(tip);
+        let readout_w = 72.0;
+        let slider_w = (ui.available_width() - readout_w - 6.0).max(72.0);
+        ui.spacing_mut().slider_width = slider_w;
+        ui.add(egui::Slider::new(value_mm, 0.0..=35.0).show_value(false))
+            .on_hover_text(tip);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add(
+                egui::DragValue::new(value_mm)
+                    .range(0.0..=35.0)
+                    .speed(0.1)
+                    .suffix(" mm")
+                    .max_decimals(1),
+            )
+            .on_hover_text("Type the exact barrel insertion depth in millimetres.");
+        });
+    });
+    ui.horizontal(|ui| {
+        ui.add_space(58.0);
+        if ui
+            .small_button("Auto")
+            .on_hover_text("Measure the thread shoulder from the STL again.")
+            .clicked()
+        {
+            *auto = true;
+            *preview_key = None;
+        }
+        if ui
+            .small_button("Flush")
+            .on_hover_text("Seat the barrel on the rear face.")
+            .clicked()
+        {
+            *value_mm = 0.0;
+        }
+        if ui
+            .small_button("1/2×28")
+            .on_hover_text("Typical 1/2×28 engagement, about 12.7 mm.")
+            .clicked()
+        {
+            *value_mm = 12.7;
+        }
+        if ui
+            .small_button("5/8×24")
+            .on_hover_text("Typical 5/8×24 engagement, about 16 mm.")
+            .clicked()
+        {
+            *value_mm = 16.0;
+        }
+    });
+    if (*value_mm - before).abs() > 0.01 {
+        *auto = false;
+        *preview_key = None;
+    }
+}
+
 fn setting_slider(
     ui: &mut egui::Ui,
     label: &str,
@@ -1731,37 +1800,25 @@ impl eframe::App for CanSimApp {
                                         "Shorter barrel: higher uncorking pressure and a sharper blast. Longer barrel: lower uncorking pressure as the gas has more time to expand.",
                                     );
                                     ui.add_space(4.0);
-                                    let thread_before = self.thread_mm_a;
-                                    let thread_txt = format!("{:.1} mm", self.thread_mm_a);
                                     let thread_label = if self.compare { "Thread A" } else { "Thread" };
-                                    setting_slider(
+                                    thread_depth_controls(
                                         ui,
                                         thread_label,
                                         &mut self.thread_mm_a,
-                                        0.0..=35.0,
-                                        &thread_txt,
-                                        "Thread depth: how far the stub barrel seats into the rear threads. CanSim measures this from the STL. The barrel muzzle, blast chamber, and bullet start sit at this depth. Set 0 for a flush rear face.",
+                                        &mut self.thread_auto_a,
+                                        &mut self.preview_key_a,
+                                        "Barrel insertion: how far the cylindrical barrel seats into the rear threads. CanSim measures the thread shoulder from the STL. The muzzle, blast chamber, and bullet start sit at this depth. Type a millimetre value, drag the slider, or pick a preset. The cutaway preview updates before Run.",
                                     );
-                                    if (self.thread_mm_a - thread_before).abs() > 0.01 {
-                                        self.thread_auto_a = false;
-                                        self.preview_key_a = None;
-                                    }
                                     if self.compare {
                                         ui.add_space(4.0);
-                                        let thread_b_before = self.thread_mm_b;
-                                        let thread_b_txt = format!("{:.1} mm", self.thread_mm_b);
-                                        setting_slider(
+                                        thread_depth_controls(
                                             ui,
                                             "Thread B",
                                             &mut self.thread_mm_b,
-                                            0.0..=35.0,
-                                            &thread_b_txt,
-                                            "Thread depth for Can B. Measured from that STL, and editable before Run.",
+                                            &mut self.thread_auto_b,
+                                            &mut self.preview_key_b,
+                                            "Barrel insertion for Can B. Measured from that STL, and editable before Run.",
                                         );
-                                        if (self.thread_mm_b - thread_b_before).abs() > 0.01 {
-                                            self.thread_auto_b = false;
-                                            self.preview_key_b = None;
-                                        }
                                     }
                                     ui.add_space(4.0);
                                     ui.checkbox(&mut self.simulate_bullet, "Simulate bullet")
@@ -2396,9 +2453,20 @@ impl eframe::App for CanSimApp {
                                     );
                                 }
                             } else if let Some(tex) = &self.preview_tex {
-                                show_fitted_image(ui, tex);
+                                if let Some(mm) = show_fitted_preview(ui, tex, self.wall_a.as_deref())
+                                {
+                                    self.thread_mm_a = mm;
+                                    self.thread_auto_a = false;
+                                    self.preview_key_a = None;
+                                }
                                 if let Some(tex_b) = &self.preview_b_tex {
-                                    show_fitted_image(ui, tex_b);
+                                    if let Some(mm) =
+                                        show_fitted_preview(ui, tex_b, self.wall_b.as_deref())
+                                    {
+                                        self.thread_mm_b = mm;
+                                        self.thread_auto_b = false;
+                                        self.preview_key_b = None;
+                                    }
                                 }
                             }
                         } else if self.result_a.is_none() && self.live_frame.is_none() {
@@ -2417,14 +2485,37 @@ impl eframe::App for CanSimApp {
                             if self.compare {
                                 if let (Some(a), Some(b)) = (&self.preview_tex, &self.preview_b_tex) {
                                     let scale = pair_fit_scale(ui, a, b, 28.0);
-                                    show_scaled_image(ui, a, scale);
+                                    if let Some(mm) =
+                                        show_scaled_preview(ui, a, scale, self.wall_a.as_deref())
+                                    {
+                                        self.thread_mm_a = mm;
+                                        self.thread_auto_a = false;
+                                        self.preview_key_a = None;
+                                    }
                                     ui.add_space(6.0);
-                                    show_scaled_image(ui, b, scale);
+                                    if let Some(mm) =
+                                        show_scaled_preview(ui, b, scale, self.wall_b.as_deref())
+                                    {
+                                        self.thread_mm_b = mm;
+                                        self.thread_auto_b = false;
+                                        self.preview_key_b = None;
+                                    }
                                 } else if let Some(tex) = &self.preview_tex {
-                                    show_fitted_image(ui, tex);
+                                    if let Some(mm) =
+                                        show_fitted_preview(ui, tex, self.wall_a.as_deref())
+                                    {
+                                        self.thread_mm_a = mm;
+                                        self.thread_auto_a = false;
+                                        self.preview_key_a = None;
+                                    }
                                 }
                             } else if let Some(tex) = &self.preview_tex {
-                                show_fitted_image(ui, tex);
+                                if let Some(mm) = show_fitted_preview(ui, tex, self.wall_a.as_deref())
+                                {
+                                    self.thread_mm_a = mm;
+                                    self.thread_auto_a = false;
+                                    self.preview_key_a = None;
+                                }
                             }
                         } else if self.current_frame().is_some() {
                             let frame_t = self.current_frame().map(|f| f.t).unwrap_or(0.0);
@@ -2758,7 +2849,7 @@ fn help_guide(ui: &mut egui::Ui) {
     );
     help_body(
         ui,
-        "2. In 2. Ballistics, pick Load / Caliber and barrel length. Those set the muzzle uncorking pressure, gas temperature, and blowdown. Thread depth seats the stub barrel inside the rear threads so the blast chamber starts at the barrel muzzle. Check the cutaway preview before Run. Simulate bullet is on by default: the bullet plugs each baffle bore and pushes a precursor wave. Turn it off for a gas-only run that matches older versions.",
+        "2. In 2. Ballistics, pick Load / Caliber and barrel length. Those set the muzzle uncorking pressure, gas temperature, and blowdown. Thread depth seats a cylindrical barrel inside the rear threads so the blast chamber starts at the barrel muzzle. Drag the slider, type millimetres, pick 1/2×28 or 5/8×24, or click the cutaway. The preview updates before Run. Simulate bullet is on by default: the bullet plugs each baffle bore and pushes a precursor wave. Turn it off for a gas-only run that matches older versions.",
     );
     help_body(
         ui,
@@ -2915,8 +3006,88 @@ fn pair_fit_scale(ui: &egui::Ui, a: &TextureHandle, b: &TextureHandle, _chrome_h
     (avail_w / w).clamp(0.05, 8.0)
 }
 
-fn show_fitted_image(ui: &mut egui::Ui, tex: &TextureHandle) {
-    show_fitted_image_in(ui, tex, ui.available_height());
+fn insert_mm_from_preview_click(
+    tex: &TextureHandle,
+    wall: Option<&WallOverlay>,
+    img_rect: egui::Rect,
+    click: egui::Pos2,
+) -> Option<f32> {
+    let wall = wall?;
+    if !img_rect.contains(click) {
+        return None;
+    }
+    let size = tex.size_vec2();
+    let u = ((click.x - img_rect.left()) / img_rect.width().max(1.0)).clamp(0.0, 1.0);
+    let v = ((click.y - img_rect.top()) / img_rect.height().max(1.0)).clamp(0.0, 1.0);
+    let z = cansim::viz::preview_click_z(
+        size.x as u32,
+        size.y as u32,
+        wall,
+        u * size.x,
+        v * size.y,
+    )?;
+    let insert_mm = ((z - wall.breech_z) * 1000.0).clamp(0.0, 35.0);
+    Some(insert_mm)
+}
+
+fn show_fitted_preview(
+    ui: &mut egui::Ui,
+    tex: &TextureHandle,
+    wall: Option<&WallOverlay>,
+) -> Option<f32> {
+    let avail = ui.available_size();
+    let size = tex.size_vec2();
+    let scale = (avail.x / size.x.max(1.0))
+        .min(ui.available_height().max(1.0) / size.y.max(1.0))
+        .clamp(0.05, 4.0);
+    let drawn = size * scale;
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(avail.x.max(drawn.x), drawn.y),
+        egui::Sense::click(),
+    );
+    let x = rect.left() + ((rect.width() - drawn.x) * 0.5).max(0.0);
+    let img_rect = egui::Rect::from_min_size(egui::pos2(x, rect.top()), drawn);
+    ui.put(
+        img_rect,
+        egui::Image::new(tex)
+            .fit_to_exact_size(drawn)
+            .maintain_aspect_ratio(true),
+    );
+    let response = response.on_hover_text(
+        "Click the cutaway to set barrel insertion. The gold muzzle mark shows where the barrel ends.",
+    );
+    if response.clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            return insert_mm_from_preview_click(tex, wall, img_rect, pos);
+        }
+    }
+    None
+}
+
+fn show_scaled_preview(
+    ui: &mut egui::Ui,
+    tex: &TextureHandle,
+    scale: f32,
+    wall: Option<&WallOverlay>,
+) -> Option<f32> {
+    let size = tex.size_vec2();
+    let drawn = size * scale;
+    let (rect, response) = ui.allocate_exact_size(drawn, egui::Sense::click());
+    ui.put(
+        rect,
+        egui::Image::new(tex)
+            .fit_to_exact_size(drawn)
+            .maintain_aspect_ratio(true),
+    );
+    let response = response.on_hover_text(
+        "Click the cutaway to set barrel insertion. The gold muzzle mark shows where the barrel ends.",
+    );
+    if response.clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            return insert_mm_from_preview_click(tex, wall, rect, pos);
+        }
+    }
+    None
 }
 
 fn show_fitted_image_in(ui: &mut egui::Ui, tex: &TextureHandle, max_height: f32) {
