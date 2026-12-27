@@ -28,7 +28,7 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 - Single-can cutaway fills a widescreen window without stretching millimetres. The mic waveform spans the full viewport under the image
 - Smooth masked bilinear rendering with a razor-sharp STL wall overlay, so baffle cones and threads stay crisp on top of the coarse solver grid
 - **Compare A vs B** with both cans on the same ammo, barrel, mic distance, and mic angle
-- **3-Panel** view that stacks Pressure, Velocity, and Schlieren
+- **3-Panel** view that stacks three field modes at once. The slots start as Pressure, Velocity, and Schlieren, and each slot can be switched to any field mode
 - **Reset** stops a run and clears both cans so a new STL can be loaded without restarting
 - **Save Sim** / **Open Sim** store a finished single or Compare run as a `.cansim` file
 - Self-contained **H.264 MP4** export, plus PNG frames and CSV waveforms
@@ -47,7 +47,7 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 
 ![3-Panel view stacking Pressure, Velocity, and Schlieren](docs/screenshots/threepanel_preview.png)
 
-***3-Panel** stacks Pressure, Velocity, and numerical Schlieren for the same frame, with the mic waveform under the stack.*
+***3-Panel** stacks three field modes for the same frame, with the mic waveform under the stack. The default slots are Pressure, Velocity, and numerical Schlieren; Panel 1 / 2 / 3 menus can put any field mode in any slot.*
 
 ![Built-in Help and Settings Guide](docs/screenshots/help_guide.png)
 
@@ -90,6 +90,7 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 | **Run / Stop** | Pinned at the bottom of the left sidebar with the progress bar and elapsed / ETA, so they stay visible when the settings scroll. |
 | **Play / Pause, step, Loop, Speed, Timeline** | Review the saved frames after a run. Speed runs from 0.02× to 4.00× on a log slider, and Export MP4 follows that speed. |
 | **View menu** | OpenFOAM Pro, Velocity, Mach, Pressure, Temperature, Schlieren, Overpressure, and 3-Panel. |
+| **3-Panel slots** | When 3-Panel is selected, Panel 1 / 2 / 3 menus choose the field in each stacked slot. Defaults are Pressure, Velocity, and Schlieren. Live view, playback, PNG, and MP4 follow the chosen slots. |
 | **MP4 / PNG / CSV** | Export the animation, the current frame, or the mic waveform. MP4 is self-contained H.264. |
 | **? Help** | Opens the built-in guide. Esc closes it. |
 
@@ -117,7 +118,7 @@ Absolute dB depends on the STL, the ammo and barrel assumptions, the mic placeme
 - Recorded frames for pressure, velocity, and Schlieren
 - Mic and breech waveforms, plus the acoustic summary and Compare deltas
 
-**Open Sim** loads that file straight into the **DONE** viewer. You can switch Pressure, Velocity, Schlieren, and 3-Panel, scrub or play the animation, and export MP4, PNG, or CSV without running the solver again. A damaged or incompatible `.cansim` file shows an error in the status line. Files saved by v0.2.10 and v0.2.11 still open; those runs load as gas-only, with no bullet.
+**Open Sim** loads that file straight into the **DONE** viewer. You can switch Pressure, Velocity, Schlieren, and 3-Panel, pick the field in each 3-Panel slot, scrub or play the animation, and export MP4, PNG, or CSV without running the solver again. A damaged or incompatible `.cansim` file shows an error in the status line. Files saved by v0.2.10 and v0.2.11 still open; those runs load as gas-only, with no bullet.
 
 ## Building from source
 
@@ -149,7 +150,7 @@ CanSim --headless --stl mycan.stl --no-bullet --out out
 CanSim --help
 ```
 
-`--mic-dist` is the mic distance in millimetres. `--mic-angle` is the mic angle in degrees. `--no-bullet` turns off the moving bullet for a gas-only solve. `--self-test` checks the shock tube, axisymmetric conservation, MP4 writer, playback speed timing, cutaway polarity, the six-hole slice check, the open-seam rotated slice, and `.cansim` round-trip without opening the window.
+`--mic-dist` is the mic distance in millimetres. `--mic-angle` is the mic angle in degrees. `--no-bullet` turns off the moving bullet for a gas-only solve. `--self-test` checks the shock tube, axisymmetric conservation, MP4 writer, playback speed timing, cutaway polarity, the six-hole slice check, the open-seam rotated slice, `.cansim` round-trip, and configurable 3-Panel slot modes without opening the window.
 
 ## Test STLs
 
