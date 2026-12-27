@@ -264,6 +264,10 @@ fn synthetic_can(name: &str, spl: f64, wall_r: f32) -> SavedCan {
             false, false, false, false, true, true, false, false, false, true, false,
         ],
         outline: Vec::new(),
+        barrel: Vec::new(),
+        breech_z: 0.0,
+        muzzle_z: 0.0,
+        barrel_od: 0.0,
     };
     let frame = crate::viz::CutawayFrame {
         nz: 3,
@@ -759,6 +763,10 @@ fn read_wall(cur: &mut Cursor<'_>) -> Result<WallOverlay, String> {
         nr,
         solid,
         outline: Vec::new(),
+        barrel: Vec::new(),
+        breech_z: f32::NAN,
+        muzzle_z: f32::NAN,
+        barrel_od: 0.0,
     })
 }
 

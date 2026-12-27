@@ -21,15 +21,15 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 - **2D axisymmetric** solver for fast screening of baffle count, cone angle, spacing, and blast-chamber volume
 - **Full 3D** voxel solver for clips, ports, and lattices
 - **Simulate bullet**, on by default, with a copper bullet silhouette in the cutaway, 3-Panel, Compare, and exports. Gas-only remains available for older-run comparison
-- **Thread depth** seats the stub barrel inside the rear thread socket, so the blast chamber and bullet start at the barrel muzzle instead of the rear face
+- **Thread depth** seats a cylindrical barrel inside the rear thread socket, so the blast chamber and bullet start at the barrel muzzle instead of the rear face. Auto-detect stops at the thread shoulder, and the cutaway preview updates as you drag, type millimetres, pick a preset, or click the can
 - Cutaway modes: **Open clips**, **Slice 0°**, **Slice 90°**, and **Azimuthal average**
-- **Slice angle** rotates the cutaway from 0° to 359° so the plane can pass through ports, clips, or bypass holes before Run
+- **Slice angle** rotates the can from 0° to 359° so the cutaway can pass through ports, clips, or bypass holes. After a 3D run, the same control re-cuts the stored volume during playback
 - Cutaway Preview, **Open clips**, **Slice 0°**, and **Slice 90°** draw one flat cut through the true axis center, so threads, baffle throats, and the muzzle bore stay sharp on off-origin STLs
 - Single-can cutaway fills a widescreen window without stretching millimetres. The mic waveform spans the full viewport under the image
 - Smooth masked bilinear rendering with a razor-sharp STL wall overlay, so baffle cones and threads stay crisp on top of the coarse solver grid
 - **Compare A vs B** with both cans on the same ammo, barrel, mic distance, and mic angle
 - **Saved comparison**: keep a finished can as a baseline, simulate a new STL against it, or open two `.cansim` files and play them side by side on one shared timestamp
-- **3-Panel** view that stacks Pressure, Velocity, and Schlieren
+- **3-Panel** view that stacks three field modes at once. The slots start as Pressure, Velocity, and Schlieren, and each slot can be switched to any field mode
 - **Reset** stops a run and clears both cans so a new STL can be loaded without restarting
 - **Save Sim** / **Open Sim** store a finished single or Compare run as a `.cansim` file
 - **Keep Baseline**, **Open 2nd Sim**, and **Open Two Sims** reuse a saved run so the same can does not have to be solved again
@@ -49,7 +49,7 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 
 ![3-Panel view stacking Pressure, Velocity, and Schlieren](docs/screenshots/threepanel_preview.png)
 
-***3-Panel** stacks Pressure, Velocity, and numerical Schlieren for the same frame, with the mic waveform under the stack.*
+***3-Panel** stacks three field modes for the same frame, with the mic waveform under the stack. The default slots are Pressure, Velocity, and numerical Schlieren; Panel 1 / 2 / 3 menus can put any field mode in any slot.*
 
 ![Built-in Help and Settings Guide](docs/screenshots/help_guide.png)
 
@@ -61,7 +61,7 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 2. Double-click `CanSim.exe`.
 3. Click **Browse A** and load a suppressor `.stl`. To screen two designs, also click **Browse B** or turn on **Compare A vs B**.
 4. Check the cutaway preview. The breech should be on the left and the muzzle on the right. Use **Flip Breech / Muzzle** or **Axis** if the STL is reversed or lying on the wrong axis.
-5. Pick the caliber, barrel length, solver mode, quality, and slice mode.
+5. Pick the caliber, barrel length, solver mode, quality, and slice mode. Check **Thread** so the barrel muzzle sits at the end of the mount, not in the blast-chamber taper.
 6. Leave the virtual mic at the same distance and angle for every can you want to compare.
 7. Click **Run**. When the status pill says **DONE**, play the frames, switch views, and export.
 
@@ -90,13 +90,14 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 | **Quality: Fast / Standard / High** | 2D cell size about 0.50 mm, 0.35 mm, and 0.25 mm. Crisp CAD walls render in all three. |
 | **View slice: Open clips** | Keeps clips, ports, and lattice passages open in the 2D cutaway. |
 | **Slice 0°** / **Slice 90°** | Literal flat X-Z or Y-Z cut through the suppressor. |
-| **Slice angle** | Continuous 0°–359° rotation of the cutaway around the bore. Presets: 0°, 30°, 45°, 60°, 90°. The canvas title shows the current angle, for example `SLICE 30°`. |
+| **Slice angle** | Continuous 0°–359° rotation of the cutaway around the bore. Presets: 0°, 30°, 45°, 60°, 90°. The canvas title shows the current angle, for example `SLICE 30°`. After a 3D run, drag it during playback to re-cut the stored volume. 2D Axi needs a new Run for a new flow cut. |
 | **Azimuthal avg** | 360° circumferential average of the solid wall. |
 | **Distance** | Range from the muzzle exit to the virtual mic. Default 35 mm. Keep it identical between cans. |
 | **Angle** | 0° is straight downrange in the jet. 90° is beside the muzzle and is the default. |
 | **Run / Stop** | Pinned at the bottom of the left sidebar with the progress bar and elapsed / ETA, so they stay visible when the settings scroll. |
 | **Play / Pause, step, Loop, Speed, Timeline** | Review the saved frames after a run. Speed runs from 0.02× to 4.00× on a log slider, and Export MP4 follows that speed. |
 | **View menu** | OpenFOAM Pro, Velocity, Mach, Pressure, Temperature, Schlieren, Overpressure, and 3-Panel. |
+| **3-Panel slots** | When 3-Panel is selected, Panel 1 / 2 / 3 menus choose the field in each stacked slot. Defaults are Pressure, Velocity, and Schlieren. Live view, playback, PNG, and MP4 follow the chosen slots. |
 | **MP4 / PNG / CSV** | Export the animation, the current frame, or the mic waveform. MP4 is self-contained H.264. |
 | **? Help** | Opens the built-in guide. Esc closes it. |
 
@@ -124,7 +125,7 @@ Absolute dB depends on the STL, the ammo and barrel assumptions, the mic placeme
 - Recorded frames for pressure, velocity, and Schlieren
 - Mic and breech waveforms, plus the acoustic summary and Compare deltas
 
-**Open Sim** loads that file straight into the **DONE** viewer. You can switch Pressure, Velocity, Schlieren, and 3-Panel, scrub or play the animation, and export MP4, PNG, or CSV without running the solver again. A damaged or incompatible `.cansim` file shows an error in the status line. Files saved by v0.2.10 and v0.2.11 still open; those runs load as gas-only, with no bullet.
+**Open Sim** loads that file straight into the **DONE** viewer. You can switch Pressure, Velocity, Schlieren, and 3-Panel, pick the field in each 3-Panel slot, scrub or play the animation, and export MP4, PNG, or CSV without running the solver again. A damaged or incompatible `.cansim` file shows an error in the status line. Files saved by v0.2.10 and v0.2.11 still open; those runs load as gas-only, with no bullet.
 
 To reuse a saved can as a baseline, open it, click **Keep Baseline**, load a new STL with **Browse B**, and click **Run**. CanSim solves only the new design and shows the saved frames at the live timestamp. After the new run finishes, Play, step, Loop, Speed, and the timeline keep both cans on the same physical time `t`. **Open 2nd Sim** or **Open Two Sims** does the same comparison with two saved files. Both panels share the current colormap. Each caption shows the can name, cartridge, mode, quality, and timestamp. A **Settings differ** badge appears when cartridge, barrel, 2D/3D mode, Fast/Standard/High, bullet, or mic placement do not match. The metrics strip lists both cans and the **B − A** deltas, including peak dB and breech pressure. **Close Compare** returns to the single-can view.
 
@@ -158,7 +159,7 @@ CanSim --headless --stl mycan.stl --no-bullet --out out
 CanSim --help
 ```
 
-`--mic-dist` is the mic distance in millimetres. `--mic-angle` is the mic angle in degrees. `--no-bullet` turns off the moving bullet for a gas-only solve. `--self-test` checks the shock tube, axisymmetric conservation, MP4 writer, playback speed timing, cutaway polarity, the six-hole slice check, the open-seam rotated slice, and `.cansim` round-trip without opening the window.
+`--mic-dist` is the mic distance in millimetres. `--mic-angle` is the mic angle in degrees. `--no-bullet` turns off the moving bullet for a gas-only solve. `--self-test` checks the shock tube, axisymmetric conservation, MP4 writer, playback speed timing, cutaway polarity, the six-hole slice check, the open-seam rotated slice, `.cansim` round-trip, and configurable 3-Panel slot modes without opening the window.
 
 ## Test STLs
 
@@ -171,7 +172,8 @@ Both files are stored threads-up (`Z = 180` breech, `Z = 0` muzzle). CanSim flip
 
 ## Changelog
 
-- **v0.2.19** — Saved simulations can be reused as a baseline. Keep a finished can, simulate a new STL against it, or open two `.cansim` files and compare them on one shared timestamp, with metric deltas and a settings-mismatch badge.
+- **v0.2.20** — Saved simulations can be reused as a baseline. Keep a finished can, simulate a new STL against it, or open two `.cansim` files and compare them on one shared timestamp, with metric deltas and a settings-mismatch badge.
+- **v0.2.19** — The window title shows `CanSim v0.2.19`. Slice angle sits in its own Solver panel with a short note that it rotates the can to show different view angles. After a 3D run, that control re-cuts the stored volume during playback. Setting hover tooltips are larger, higher-contrast, and easier to read. The seated barrel is a true cylinder at the thread opening. It no longer widens into the blast chamber, auto-detect stops at the thread shoulder instead of a downstream taper, and the cutaway preview shows the barrel in a distinct color with a gold muzzle mark. Insertion depth updates live from the slider, a typed millimetre value, 1/2×28 and 5/8×24 presets, or a click on the preview.
 - **v0.2.18** — Playback Speed goes down to 0.02× on a logarithmic slider. Slow-motion values can be typed directly, live playback advances on the matching frame interval, and Export MP4 repeats frames so the clip stays a valid slow-motion movie.
 - **v0.2.17** — Rotated slices keep the outer shell, baffles, and white outline. The cutaway fills from every plane-triangle segment, including slightly open or T-junction meshes, instead of dropping any chain that fails to close.
 - **v0.2.16** — Slice angle rotates the cutaway from 0° to 359°. The preview updates while you drag, 2D Axi solves the STL cross-section at that angle, and a finished 3D run can re-slice without solving again. Older `.cansim` files reopen at 0°, or at 90° when they were saved as Slice 90°.

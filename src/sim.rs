@@ -10,6 +10,7 @@ use crate::mesh::{
 use crate::metrics::{CompareDelta, Metrics, Trace};
 use crate::stl::load_stl;
 use crate::viz::CutawayFrame;
+use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -130,18 +131,30 @@ pub struct SimResult {
 }
 
 impl SimResult {
+    /// True when this result kept 3D volume snapshots and can change slice
+    /// angle during playback without solving again.
+    pub fn can_reslice_3d(&self) -> bool {
+        self.volumes
+            .as_ref()
+            .is_some_and(|volumes| !volumes.is_empty())
+            && !self.frames.is_empty()
+    }
+
     /// Re-cut stored 3D snapshots onto `angle_deg`. Returns false when this
     /// result only has a 2D slice and a new solve is required.
     pub fn reslice_3d(&mut self, angle_deg: f32) -> bool {
-        let Some(volumes) = self.volumes.as_ref() else {
-            return false;
-        };
-        if volumes.is_empty() || self.frames.is_empty() {
+        if !self.can_reslice_3d() {
             return false;
         }
         let angle = crate::mesh::clamp_slice_angle_deg(angle_deg);
-        for frame in &mut self.frames {
-            let snap = nearest_volume(volumes, frame.t);
+        if (self.solved_slice_angle_deg - angle).abs() <= 0.5 {
+            return true;
+        }
+        let Some(volumes) = self.volumes.clone() else {
+            return false;
+        };
+        self.frames.par_iter_mut().for_each(|frame| {
+            let snap = nearest_volume(&volumes, frame.t);
             let bullet = (
                 frame.bullet_nose_m,
                 frame.bullet_len_m,
@@ -154,16 +167,13 @@ impl SimResult {
             cut.bullet_len_m = bullet.1;
             cut.bullet_radius_m = bullet.2;
             *frame = cut;
-        }
+        });
         self.solved_slice_angle_deg = angle;
         true
     }
 }
 
-fn nearest_volume<'a>(
-    volumes: &'a [crate::viz::VolumeSnap],
-    t: f64,
-) -> &'a crate::viz::VolumeSnap {
+fn nearest_volume<'a>(volumes: &'a [crate::viz::VolumeSnap], t: f64) -> &'a crate::viz::VolumeSnap {
     let mut best = 0usize;
     let mut best_dt = (volumes[0].t - t).abs();
     for (i, snap) in volumes.iter().enumerate().skip(1) {
@@ -494,13 +504,15 @@ pub fn run_simulation(
     let metrics = trace.metrics();
     // Display mask only. Built after the solve so the CFD grid and step loop stay unchanged.
     // 3D uses the same crisp STL cutaway as 2D; the fluid slice stays on the matching midplane.
-    let wall = Some(std::sync::Arc::new(crate::walls::build_wall_overlay_angled(
-        &can,
-        wall_slice_for(cfg.mode, cfg.slice),
-        drive.bore_radius() as f32,
-        insert_m,
-        cfg.slice_angle(),
-    )));
+    let wall = Some(std::sync::Arc::new(
+        crate::walls::build_wall_overlay_angled(
+            &can,
+            wall_slice_for(cfg.mode, cfg.slice),
+            drive.bore_radius() as f32,
+            insert_m,
+            cfg.slice_angle(),
+        ),
+    ));
     let slice_note = format!(" | slice {:.0}°", cfg.slice_angle());
     let volume_note = if cfg.mode == SimMode::Full3D && volume_stride > 1 {
         format!(" | 3D re-slice uses every {volume_stride} frame")

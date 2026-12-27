@@ -10,7 +10,7 @@ use crate::sim::{
     SimMode,
 };
 use crate::solver::Sod1D;
-use crate::viz::{draw_text, render_scene, ColorMap, SceneOverlay};
+use crate::viz::{draw_text, render_scene, ColorMap, SceneOverlay, ThreePanelModes};
 use image::{Rgb, RgbImage};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -167,6 +167,7 @@ fn self_test() -> Result<(), String> {
     crate::walls::self_test_open_seam_slice()?;
     crate::session::self_test_session()?;
     crate::compare::self_test_compare()?;
+    crate::viz::self_test_three_panel()?;
     Ok(())
 }
 
@@ -291,6 +292,7 @@ fn dump_result(result: &crate::sim::SimResult, out: &Path) -> Result<(), String>
         &result.name,
         result.wall.clone(),
         1.0,
+        ThreePanelModes::default(),
         |_, _| {},
     )
     .map_err(|e| e.to_string())?;
@@ -410,6 +412,7 @@ pub fn e2e(out: &Path) -> Result<(), String> {
         "V22 Scorpius  OpenFOAM Pro",
         cmp.b.wall.clone(),
         1.0,
+        ThreePanelModes::default(),
         |_, _| {},
     )
     .map_err(|e| e.to_string())?;

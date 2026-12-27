@@ -3,7 +3,7 @@
 use crate::metrics::Trace;
 use crate::mp4::{write_mp4, write_mp4_timed};
 use crate::playback::{expand_mp4_holds, mp4_timing};
-use crate::viz::{render_scene, ColorMap, CutawayFrame, SceneOverlay};
+use crate::viz::{render_scene, ColorMap, CutawayFrame, SceneOverlay, ThreePanelModes};
 use crate::walls::WallOverlay;
 use image::{Rgb, RgbImage};
 use std::fs::{self, File};
@@ -26,12 +26,14 @@ fn overlay_for(
     title: &str,
     min_width: u32,
     wall: Option<Arc<WallOverlay>>,
+    three_panel: ThreePanelModes,
 ) -> SceneOverlay {
     let _ = frame;
     SceneOverlay {
         title: title.to_string(),
         min_width,
         wall,
+        three_panel: three_panel.sanitize(),
         ..SceneOverlay::default()
     }
 }
@@ -42,13 +44,23 @@ pub fn save_png_sequence(
     dir: &Path,
     wall: Option<Arc<WallOverlay>>,
 ) -> io::Result<()> {
+    save_png_sequence_with_modes(frames, cmap, dir, wall, ThreePanelModes::default())
+}
+
+pub fn save_png_sequence_with_modes(
+    frames: &[CutawayFrame],
+    cmap: ColorMap,
+    dir: &Path,
+    wall: Option<Arc<WallOverlay>>,
+    three_panel: ThreePanelModes,
+) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     for (i, f) in frames.iter().enumerate() {
         let img = render_scene(
             f,
             cmap,
             true,
-            &overlay_for(f, cmap.label(), 960, wall.clone()),
+            &overlay_for(f, cmap.label(), 960, wall.clone(), three_panel),
         );
         save_png(&img, &dir.join(format!("frame_{i:04}.png")))?;
     }
@@ -66,6 +78,7 @@ pub fn save_mp4(frames: &[CutawayFrame], cmap: ColorMap, path: &Path) -> io::Res
         "CanSim",
         None,
         1.0,
+        ThreePanelModes::default(),
         |_, _| {},
     )
 }
@@ -80,6 +93,7 @@ pub fn save_mp4_with_trace(
     title: &str,
     wall: Option<Arc<WallOverlay>>,
     speed: f32,
+    three_panel: ThreePanelModes,
     mut progress: impl FnMut(usize, usize),
 ) -> io::Result<()> {
     if frames.is_empty() {
@@ -100,6 +114,7 @@ pub fn save_mp4_with_trace(
             wave_p: trace.map(|t| t.p_mic.clone()).unwrap_or_default(),
             min_width: 960,
             wall: wall.clone(),
+            three_panel: three_panel.sanitize(),
             ..SceneOverlay::default()
         };
         images.push(render_scene(f, cmap, true, &overlay));
@@ -123,6 +138,7 @@ pub fn save_compare_mp4(
     wall_a: Option<Arc<WallOverlay>>,
     wall_b: Option<Arc<WallOverlay>>,
     speed: f32,
+    three_panel: ThreePanelModes,
     mut progress: impl FnMut(usize, usize),
 ) -> io::Result<()> {
     if frames_a.is_empty() || frames_b.is_empty() {
@@ -157,6 +173,7 @@ pub fn save_compare_mp4(
                 min_width: 960,
                 wall: wall_a.clone(),
                 canvas: Some(canvas),
+                three_panel: three_panel.sanitize(),
                 ..SceneOverlay::default()
             },
         );
@@ -173,6 +190,7 @@ pub fn save_compare_mp4(
                 min_width: 960,
                 wall: wall_b.clone(),
                 canvas: Some(canvas),
+                three_panel: three_panel.sanitize(),
                 ..SceneOverlay::default()
             },
         );
@@ -269,6 +287,70 @@ mod tests {
         let _ = fs::remove_file(&path);
         assert!(data.len() > 0);
         validate_mp4_bytes(&data).expect("valid mp4");
+    }
+
+    fn tiny_frame() -> CutawayFrame {
+        let n = 10 * 5;
+        CutawayFrame {
+            nz: 10,
+            nr: 5,
+            z0: 0.0,
+            dz: 0.001,
+            dr: 0.001,
+            solid: vec![false; n],
+            rho: vec![1.2; n],
+            p: vec![125_000.0; n],
+            u: vec![45.0; n],
+            v: vec![0.0; n],
+            speed: vec![45.0; n],
+            mach: vec![0.13; n],
+            temp: vec![305.0; n],
+            t: 0.0002,
+            bullet_nose_m: None,
+            bullet_len_m: 0.0,
+            bullet_radius_m: 0.0,
+        }
+    }
+
+    #[test]
+    fn three_panel_png_export_uses_the_chosen_slot_modes() {
+        let frames = vec![tiny_frame()];
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let default_dir = std::env::temp_dir().join(format!("cansim_3p_default_{stamp}"));
+        let custom_dir = std::env::temp_dir().join(format!("cansim_3p_custom_{stamp}"));
+        save_png_sequence_with_modes(
+            &frames,
+            ColorMap::ThreePanel,
+            &default_dir,
+            None,
+            ThreePanelModes::default(),
+        )
+        .expect("default 3-panel png");
+        save_png_sequence_with_modes(
+            &frames,
+            ColorMap::ThreePanel,
+            &custom_dir,
+            None,
+            ThreePanelModes {
+                panels: [
+                    ColorMap::Temperature,
+                    ColorMap::Mach,
+                    ColorMap::Overpressure,
+                ],
+            },
+        )
+        .expect("custom 3-panel png");
+        let default_png = fs::read(default_dir.join("frame_0000.png")).expect("default png");
+        let custom_png = fs::read(custom_dir.join("frame_0000.png")).expect("custom png");
+        let _ = fs::remove_dir_all(&default_dir);
+        let _ = fs::remove_dir_all(&custom_dir);
+        assert_ne!(
+            default_png, custom_png,
+            "custom 3-Panel PNG export must follow the chosen slot modes"
+        );
     }
 
     #[test]
