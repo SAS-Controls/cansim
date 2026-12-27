@@ -23,7 +23,7 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 - **Simulate bullet**, on by default, with a copper bullet silhouette in the cutaway, 3-Panel, Compare, and exports. Gas-only remains available for older-run comparison
 - **Thread depth** seats the stub barrel inside the rear thread socket, so the blast chamber and bullet start at the barrel muzzle instead of the rear face
 - Cutaway modes: **Open clips**, **Slice 0°**, **Slice 90°**, and **Azimuthal average**
-- **Slice angle** rotates the cutaway from 0° to 359° so the plane can pass through ports, clips, or bypass holes before Run
+- **Slice angle** rotates the can from 0° to 359° so the cutaway can pass through ports, clips, or bypass holes. After a 3D run, the same control re-cuts the stored volume during playback
 - Cutaway Preview, **Open clips**, **Slice 0°**, and **Slice 90°** draw one flat cut through the true axis center, so threads, baffle throats, and the muzzle bore stay sharp on off-origin STLs
 - Single-can cutaway fills a widescreen window without stretching millimetres. The mic waveform spans the full viewport under the image
 - Smooth masked bilinear rendering with a razor-sharp STL wall overlay, so baffle cones and threads stay crisp on top of the coarse solver grid
@@ -83,7 +83,7 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 | **Quality: Fast / Standard / High** | 2D cell size about 0.50 mm, 0.35 mm, and 0.25 mm. Crisp CAD walls render in all three. |
 | **View slice: Open clips** | Keeps clips, ports, and lattice passages open in the 2D cutaway. |
 | **Slice 0°** / **Slice 90°** | Literal flat X-Z or Y-Z cut through the suppressor. |
-| **Slice angle** | Continuous 0°–359° rotation of the cutaway around the bore. Presets: 0°, 30°, 45°, 60°, 90°. The canvas title shows the current angle, for example `SLICE 30°`. |
+| **Slice angle** | Continuous 0°–359° rotation of the cutaway around the bore. Presets: 0°, 30°, 45°, 60°, 90°. The canvas title shows the current angle, for example `SLICE 30°`. After a 3D run, drag it during playback to re-cut the stored volume. 2D Axi needs a new Run for a new flow cut. |
 | **Azimuthal avg** | 360° circumferential average of the solid wall. |
 | **Distance** | Range from the muzzle exit to the virtual mic. Default 35 mm. Keep it identical between cans. |
 | **Angle** | 0° is straight downrange in the jet. 90° is beside the muzzle and is the default. |
@@ -163,6 +163,7 @@ Both files are stored threads-up (`Z = 180` breech, `Z = 0` muzzle). CanSim flip
 
 ## Changelog
 
+- **v0.2.19** — The window title shows `CanSim v0.2.19`. Slice angle sits in its own Solver panel with a short note that it rotates the can to show different view angles. After a 3D run, that control re-cuts the stored volume during playback. Setting hover tooltips are larger, higher-contrast, and easier to read.
 - **v0.2.18** — Playback Speed goes down to 0.02× on a logarithmic slider. Slow-motion values can be typed directly, live playback advances on the matching frame interval, and Export MP4 repeats frames so the clip stays a valid slow-motion movie.
 - **v0.2.17** — Rotated slices keep the outer shell, baffles, and white outline. The cutaway fills from every plane-triangle segment, including slightly open or T-junction meshes, instead of dropping any chain that fails to close.
 - **v0.2.16** — Slice angle rotates the cutaway from 0° to 359°. The preview updates while you drag, 2D Axi solves the STL cross-section at that angle, and a finished 3D run can re-slice without solving again. Older `.cansim` files reopen at 0°, or at 90° when they were saved as Slice 90°.
