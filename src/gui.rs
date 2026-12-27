@@ -1,6 +1,10 @@
 //! Native egui desktop interface with an industrial dark engineering theme.
 
 use cansim::ammo::{AmmoPreset, BlastDrive};
+use cansim::compare::{
+    frame_at_time, mismatch_badge, setting_mismatches, slot_caption, timeline_for_results,
+    MetricDeltas,
+};
 use cansim::export::{save_compare_mp4, save_csv, save_mp4_with_trace, save_png};
 use cansim::idle::{
     should_request_repaint, view_cache_needs_rebuild, view_cache_stamp, PreviewCacheKey,
@@ -53,7 +57,14 @@ enum WorkerMsg {
         p: Progress,
     },
     DoneA(Result<SimResult, String>),
+    DoneB(Result<SimResult, String>),
     DoneCompare(Result<(SimResult, SimResult, CompareDelta), String>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompareLayout {
+    Stacked,
+    SideBySide,
 }
 
 enum ExportMsg {
@@ -84,6 +95,14 @@ pub struct CanSimApp {
     can_a: Option<LoadedCan>,
     can_b: Option<LoadedCan>,
     compare: bool,
+    compare_layout: CompareLayout,
+    baseline_locked: bool,
+    config_a: Option<SimConfig>,
+    config_b: Option<SimConfig>,
+    saved_a: bool,
+    saved_b: bool,
+    play_t: f64,
+    timeline_idx: usize,
     flip: bool,
     axis_override: Option<usize>,
     mode: SimMode,
@@ -152,6 +171,14 @@ impl Default for CanSimApp {
             can_a: None,
             can_b: None,
             compare: false,
+            compare_layout: CompareLayout::Stacked,
+            baseline_locked: false,
+            config_a: None,
+            config_b: None,
+            saved_a: false,
+            saved_b: false,
+            play_t: 0.0,
+            timeline_idx: 0,
             flip: false,
             axis_override: None,
             mode: SimMode::Full3D,
@@ -479,7 +506,7 @@ impl CanSimApp {
                     self.preview_key_b = key_b;
                 }
             }
-        } else if key_b.is_none() {
+        } else if key_b.is_none() && self.result_b.is_none() {
             self.can_b = None;
             self.wall_b = None;
             self.preview_b_tex = None;
@@ -649,7 +676,7 @@ impl CanSimApp {
         else {
             return;
         };
-        let Some(frame) = self.current_frame().cloned() else {
+        let Some(frame) = self.frame_a_now().or_else(|| self.current_frame().cloned()) else {
             return;
         };
         let mut overlay = self.overlay_for(if self.result_b.is_some() {
@@ -657,29 +684,23 @@ impl CanSimApp {
         } else {
             "CanSim"
         });
-        if let Some(rb) = &self.result_b {
-            if let Some(fb) = rb
-                .frames
-                .get(self.frame_idx.min(rb.frames.len().saturating_sub(1)))
-            {
-                overlay.canvas = Some(Self::compare_canvas_export(&frame, fb));
-            }
+        if let Some(fb) = self.frame_b_now() {
+            overlay.canvas = Some(Self::compare_canvas_export(&frame, &fb));
         }
         let img = render_scene(&frame, self.cmap, true, &overlay);
         let saved = if let Some(rb) = &self.result_b {
-            if let Some(fb) = rb
-                .frames
-                .get(self.frame_idx.min(rb.frames.len().saturating_sub(1)))
-            {
+            if let Some(fb) = self.frame_b_now() {
                 overlay = self.overlay_for("Can B");
                 overlay.wave_t = rb.trace.t.clone();
                 overlay.wave_p = rb.trace.p_mic.clone();
                 overlay.mic_z = rb.mic_z as f32;
                 overlay.mic_r = rb.mic_r as f32;
                 overlay.wall = rb.wall.clone().or_else(|| self.wall_b.clone());
-                overlay.canvas = Some(Self::compare_canvas_export(&frame, fb));
-                let img_b = render_scene(fb, self.cmap, true, &overlay);
-                let stacked = if self.cmap == ColorMap::ThreePanel {
+                overlay.canvas = Some(Self::compare_canvas_export(&frame, &fb));
+                let img_b = render_scene(&fb, self.cmap, true, &overlay);
+                let stacked = if self.cmap == ColorMap::ThreePanel
+                    || self.compare_layout == CompareLayout::SideBySide
+                {
                     cansim::viz::stack_horizontal(&img, &img_b)
                 } else {
                     stack_png(&img, &img_b)
@@ -816,6 +837,14 @@ impl CanSimApp {
         self.can_a = None;
         self.can_b = None;
         self.compare = false;
+        self.compare_layout = CompareLayout::Stacked;
+        self.baseline_locked = false;
+        self.config_a = None;
+        self.config_b = None;
+        self.saved_a = false;
+        self.saved_b = false;
+        self.play_t = 0.0;
+        self.timeline_idx = 0;
         self.flip = false;
         self.axis_override = None;
         self.mode = SimMode::Full3D;
@@ -890,16 +919,30 @@ impl CanSimApp {
         self.wall_a = session.a.result.wall.clone();
         self.thread_mm_a = session.a.barrel_insert_m * 1000.0;
         self.thread_auto_a = false;
+        self.config_a = Some(session.config.clone());
+        self.saved_a = true;
         self.result_a = Some(session.a.result);
         if let Some(b) = session.b {
             self.can_b = Some(b.loaded_can());
             self.wall_b = b.result.wall.clone();
             self.thread_mm_b = b.barrel_insert_m * 1000.0;
             self.thread_auto_b = false;
+            self.config_b = session
+                .config_b
+                .clone()
+                .or_else(|| Some(session.config.clone()));
+            self.saved_b = true;
             self.result_b = Some(b.result);
         }
-        self.delta = session.delta;
+        self.delta = session
+            .delta
+            .or_else(|| match (&self.result_a, &self.result_b) {
+                (Some(a), Some(b)) => Some(CompareDelta::b_minus_a(&a.metrics, &b.metrics)),
+                _ => None,
+            });
         self.frame_idx = 0;
+        self.timeline_idx = 0;
+        self.play_t = 0.0;
         self.play = false;
         self.progress = 1.0;
         self.view_stamp.clear();
@@ -909,7 +952,11 @@ impl CanSimApp {
             .as_ref()
             .map(|r| r.name.as_str())
             .unwrap_or("session");
-        self.status = format!("DONE  Opened {name}");
+        self.status = if self.result_b.is_some() {
+            format!("DONE  Opened saved Compare {name}")
+        } else {
+            format!("DONE  Opened {name}. Keep Baseline or Open 2nd Sim to compare.")
+        };
     }
 
     fn save_sim_dialog(&mut self) {
@@ -936,7 +983,12 @@ impl CanSimApp {
             can
         });
         let session = SavedSession {
-            config: self.config(),
+            config: self.config_a.clone().unwrap_or_else(|| self.config()),
+            config_b: if self.result_b.is_some() {
+                self.config_b.clone().or_else(|| Some(self.config()))
+            } else {
+                None
+            },
             compare: self.result_b.is_some(),
             a: saved_a,
             b: saved_b,
@@ -971,6 +1023,213 @@ impl CanSimApp {
         self.open_sim_path(&path);
     }
 
+    fn keep_as_baseline(&mut self) {
+        if self.result_a.is_none() {
+            self.status = "Open or run a simulation before keeping it as the baseline.".into();
+            return;
+        }
+        self.baseline_locked = true;
+        self.compare = true;
+        if self.config_a.is_none() {
+            self.config_a = Some(self.config());
+        }
+        self.status = "Baseline locked. Browse B and Run, or Open 2nd Sim.".into();
+    }
+
+    fn close_compare(&mut self) {
+        self.compare = false;
+        self.baseline_locked = false;
+        self.result_b = None;
+        self.delta = None;
+        self.can_b = None;
+        self.path_b = None;
+        self.wall_b = None;
+        self.live_frame_b = None;
+        self.preview_b_tex = None;
+        self.view_b_tex = None;
+        self.preview_key_b = None;
+        self.config_b = None;
+        self.saved_b = false;
+        self.view_stamp.clear();
+        self.view_b_stamp.clear();
+        if let Some(r) = &self.result_a {
+            self.frame_idx = self.frame_idx.min(r.frames.len().saturating_sub(1));
+            self.status = format!("DONE  {}", r.name);
+        } else {
+            self.status = "Compare closed.".into();
+        }
+    }
+
+    fn apply_second_session(&mut self, session: SavedSession) {
+        if self.result_a.is_none() {
+            self.apply_session(session);
+            return;
+        }
+        let can = session.a;
+        self.can_b = Some(can.loaded_can());
+        self.wall_b = can.result.wall.clone();
+        self.thread_mm_b = can.barrel_insert_m * 1000.0;
+        self.thread_auto_b = false;
+        self.config_b = Some(session.config.clone());
+        self.saved_b = true;
+        self.result_b = Some(can.result);
+        self.compare = true;
+        self.path_b = None;
+        if let (Some(a), Some(b)) = (&self.result_a, &self.result_b) {
+            self.delta = Some(CompareDelta::b_minus_a(&a.metrics, &b.metrics));
+        }
+        self.play = false;
+        self.timeline_idx = 0;
+        self.play_t = 0.0;
+        self.frame_idx = 0;
+        self.view_stamp.clear();
+        self.view_b_stamp.clear();
+        let b_name = self
+            .result_b
+            .as_ref()
+            .map(|r| r.name.as_str())
+            .unwrap_or("Can B");
+        self.status = format!("DONE  Comparing saved baseline with {b_name}");
+    }
+
+    fn open_second_sim_dialog(&mut self) {
+        if self.result_a.is_none() {
+            self.status = "Open or run Can A before loading a second saved simulation.".into();
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("CanSim session", &["cansim"])
+            .pick_file()
+        else {
+            return;
+        };
+        match load_session(&path) {
+            Ok(session) => self.apply_second_session(session),
+            Err(e) => self.status = format!("Open 2nd Sim failed: {e}"),
+        }
+    }
+
+    fn open_two_sims_dialog(&mut self) {
+        let Some(path_a) = rfd::FileDialog::new()
+            .add_filter("CanSim session", &["cansim"])
+            .set_title("Open baseline saved simulation")
+            .pick_file()
+        else {
+            return;
+        };
+        let Some(path_b) = rfd::FileDialog::new()
+            .add_filter("CanSim session", &["cansim"])
+            .set_title("Open second saved simulation")
+            .pick_file()
+        else {
+            return;
+        };
+        match (load_session(&path_a), load_session(&path_b)) {
+            (Ok(a), Ok(b)) => {
+                self.apply_session(a);
+                self.apply_second_session(b);
+            }
+            (Err(e), _) | (_, Err(e)) => self.status = format!("Open Two Sims failed: {e}"),
+        }
+    }
+
+    fn keep_baseline_run(&self) -> bool {
+        self.result_a.is_some()
+            && self.compare
+            && (self.baseline_locked || self.path_a.is_none() || self.saved_a)
+    }
+
+    fn comparing_results(&self) -> bool {
+        self.result_b.is_some()
+    }
+
+    fn slot_config(&self, slot_b: bool) -> SimConfig {
+        if slot_b {
+            self.config_b.clone().unwrap_or_else(|| self.config())
+        } else {
+            self.config_a.clone().unwrap_or_else(|| self.config())
+        }
+    }
+
+    fn shared_timeline(&self) -> Vec<f64> {
+        match (&self.result_a, &self.result_b) {
+            (Some(a), Some(b)) => timeline_for_results(a, Some(b)),
+            (Some(a), None) => timeline_for_results(a, None),
+            _ => Vec::new(),
+        }
+    }
+
+    fn current_play_t(&self) -> f64 {
+        if self.running && self.keep_baseline_run() {
+            return self
+                .live_frame_b
+                .as_ref()
+                .or(self.live_frame.as_ref())
+                .map(|f| f.t)
+                .unwrap_or(0.0);
+        }
+        if self.comparing_results() {
+            let timeline = self.shared_timeline();
+            if let Some(&t) = timeline.get(self.timeline_idx.min(timeline.len().saturating_sub(1)))
+            {
+                return t;
+            }
+            return self.play_t;
+        }
+        self.result_a
+            .as_ref()
+            .and_then(|r| {
+                r.frames
+                    .get(self.frame_idx.min(r.frames.len().saturating_sub(1)))
+            })
+            .map(|f| f.t)
+            .or_else(|| self.live_frame.as_ref().map(|f| f.t))
+            .unwrap_or(0.0)
+    }
+
+    fn frame_a_now(&self) -> Option<CutawayFrame> {
+        if let Some(r) = &self.result_a {
+            if self.comparing_results() || (self.running && self.keep_baseline_run()) {
+                return frame_at_time(r, self.current_play_t()).cloned();
+            }
+            return r
+                .frames
+                .get(self.frame_idx.min(r.frames.len().saturating_sub(1)))
+                .cloned();
+        }
+        self.live_frame.clone()
+    }
+
+    fn frame_b_now(&self) -> Option<CutawayFrame> {
+        if let Some(r) = &self.result_b {
+            return frame_at_time(r, self.current_play_t()).cloned();
+        }
+        self.live_frame_b.clone()
+    }
+
+    fn slot_name(&self, slot_b: bool) -> String {
+        if slot_b {
+            self.can_b
+                .as_ref()
+                .map(|c| c.name.clone())
+                .or_else(|| self.result_b.as_ref().map(|r| r.name.clone()))
+                .unwrap_or_else(|| "Can B".into())
+        } else {
+            self.can_a
+                .as_ref()
+                .map(|c| c.name.clone())
+                .or_else(|| self.result_a.as_ref().map(|r| r.name.clone()))
+                .unwrap_or_else(|| "Can A".into())
+        }
+    }
+
+    fn compare_mismatches(&self) -> Vec<cansim::compare::SettingMismatch> {
+        if self.result_b.is_none() && !(self.running && self.keep_baseline_run()) {
+            return Vec::new();
+        }
+        setting_mismatches(&self.slot_config(false), &self.slot_config(true))
+    }
+
     fn browse(&mut self, slot_b: bool) {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("STL", &["stl"])
@@ -993,6 +1252,44 @@ impl CanSimApp {
     }
 
     fn start_run(&mut self) {
+        let baseline_only = self.keep_baseline_run();
+        if baseline_only {
+            let Some(path_b) = self.path_b.clone() else {
+                self.status = "Load STL B to simulate against the saved baseline.".into();
+                return;
+            };
+            self.running = true;
+            self.stop = Arc::new(AtomicBool::new(false));
+            self.started = Some(Instant::now());
+            self.progress = 0.0;
+            self.result_b = None;
+            self.delta = None;
+            self.live_frame_b = None;
+            self.live_slot = 'B';
+            self.saved_b = false;
+            self.config_b = Some(self.config());
+            if self.config_a.is_none() {
+                self.config_a = Some(self.config());
+            }
+            self.view_b_tex = None;
+            self.view_stamp.clear();
+            self.view_b_stamp.clear();
+            self.play = false;
+            self.status = "Baseline held. Building mesh and solving Can B...".into();
+            let (tx, rx) = mpsc::channel();
+            self.rx = Some(rx);
+            let mut cfg = self.config();
+            cfg.barrel_insert_m = cfg.barrel_insert_b_m;
+            let stop = self.stop.clone();
+            thread::spawn(move || {
+                let tx2 = tx.clone();
+                let res = run_simulation(&path_b, &cfg, stop, |p| {
+                    let _ = tx2.send(WorkerMsg::Progress { slot: 'B', p });
+                });
+                let _ = tx.send(WorkerMsg::DoneB(res));
+            });
+            return;
+        }
         let Some(path_a) = self.path_a.clone() else {
             self.status = "Load a suppressor STL first.".into();
             return;
@@ -1007,11 +1304,22 @@ impl CanSimApp {
         self.live_frame = None;
         self.live_frame_b = None;
         self.live_slot = 'A';
+        self.saved_a = false;
+        self.saved_b = false;
+        self.baseline_locked = false;
+        self.config_a = Some(self.config());
+        self.config_b = if self.compare {
+            Some(self.config())
+        } else {
+            None
+        };
         self.view_tex = None;
         self.view_b_tex = None;
         self.view_stamp.clear();
         self.view_b_stamp.clear();
         self.frame_idx = 0;
+        self.timeline_idx = 0;
+        self.play_t = 0.0;
         self.status = "Building mesh and starting solver...".into();
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
@@ -1078,7 +1386,34 @@ impl CanSimApp {
                         Ok(r) => {
                             self.status = format!("Done in {:.1} s. {}", r.wall_s, r.notes);
                             self.frame_idx = r.frames.len().saturating_sub(1);
+                            self.play_t = r.frames.last().map(|f| f.t).unwrap_or(0.0);
                             self.result_a = Some(r);
+                            self.config_a = Some(self.config());
+                            self.play = true;
+                        }
+                        Err(e) => self.status = e,
+                    }
+                    done = true;
+                }
+                WorkerMsg::DoneB(res) => {
+                    match res {
+                        Ok(r) => {
+                            if let Some(a) = &self.result_a {
+                                let d = CompareDelta::b_minus_a(&a.metrics, &r.metrics);
+                                self.status = format!(
+                                    "Baseline compare done.  d peak SPL (B-A) {:+.2} dB",
+                                    d.peak_spl_db
+                                );
+                                self.delta = Some(d);
+                            } else {
+                                self.status = format!("Done in {:.1} s. {}", r.wall_s, r.notes);
+                            }
+                            self.result_b = Some(r);
+                            self.saved_b = false;
+                            self.config_b = Some(self.config());
+                            let timeline = self.shared_timeline();
+                            self.timeline_idx = timeline.len().saturating_sub(1);
+                            self.play_t = timeline.last().copied().unwrap_or(0.0);
                             self.play = true;
                         }
                         Err(e) => self.status = e,
@@ -1094,6 +1429,9 @@ impl CanSimApp {
                             self.result_a = Some(a);
                             self.result_b = Some(b);
                             self.delta = Some(d);
+                            let timeline = self.shared_timeline();
+                            self.timeline_idx = timeline.len().saturating_sub(1);
+                            self.play_t = timeline.last().copied().unwrap_or(0.0);
                             self.play = true;
                         }
                         Err(e) => self.status = e,
@@ -1124,25 +1462,68 @@ impl CanSimApp {
     }
 
     fn compare_slot_title(&self, slot: char) -> String {
-        let slice = slice_angle_label(self.slice, self.slice_angle_deg);
-        if !self.running || self.result_b.is_some() {
-            return if slot == 'B' {
-                format!("Can B   {slice}")
-            } else {
-                format!("Can A   {slice}")
-            };
-        }
-        if slot == 'A' {
-            if self.live_slot == 'B' {
-                format!("CAN A   DONE   {slice}")
-            } else {
-                format!("CAN A   RUNNING   {slice}")
-            }
-        } else if self.live_slot == 'B' || self.live_frame_b.is_some() {
-            format!("CAN B   RUNNING   {slice}")
+        let t = if slot == 'B' {
+            self.frame_b_now()
+                .map(|f| f.t)
+                .unwrap_or(self.current_play_t())
         } else {
-            format!("CAN B   QUEUED   {slice}")
+            self.frame_a_now()
+                .map(|f| f.t)
+                .unwrap_or(self.current_play_t())
+        };
+        let saved = if slot == 'B' {
+            self.saved_b
+        } else {
+            self.saved_a
+        };
+        let role = if slot == 'B' {
+            if self.saved_a || self.baseline_locked {
+                "Can B"
+            } else {
+                "Can B"
+            }
+        } else if self.saved_a || self.baseline_locked {
+            "Baseline"
+        } else {
+            "Can A"
+        };
+        if self.running && self.result_b.is_none() {
+            if slot == 'A' && (self.saved_a || self.baseline_locked) {
+                return slot_caption(
+                    "Baseline",
+                    &self.slot_name(false),
+                    &self.slot_config(false),
+                    t,
+                    true,
+                );
+            }
+            if slot == 'A' {
+                if self.live_slot == 'B' {
+                    return format!("CAN A   DONE   t = {:.2} ms", t * 1e3);
+                }
+                return format!("CAN A   RUNNING   t = {:.2} ms", t * 1e3);
+            }
+            if self.live_slot == 'B' || self.live_frame_b.is_some() {
+                return format!(
+                    "{}   RUNNING",
+                    slot_caption(
+                        "Can B",
+                        &self.slot_name(true),
+                        &self.slot_config(true),
+                        t,
+                        false
+                    )
+                );
+            }
+            return "CAN B   QUEUED".into();
         }
+        slot_caption(
+            role,
+            &self.slot_name(slot == 'B'),
+            &self.slot_config(slot == 'B'),
+            t,
+            saved,
+        )
     }
 
     fn queued_frame(wall: &WallOverlay) -> CutawayFrame {
@@ -1674,7 +2055,14 @@ impl eframe::App for CanSimApp {
                 if let Some(path) = &f.path {
                     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
                     if ext.eq_ignore_ascii_case("cansim") {
-                        self.open_sim_path(path);
+                        if self.result_a.is_some() {
+                            match load_session(path) {
+                                Ok(session) => self.apply_second_session(session),
+                                Err(e) => self.status = format!("Open 2nd Sim failed: {e}"),
+                            }
+                        } else {
+                            self.open_sim_path(path);
+                        }
                     } else if ext.eq_ignore_ascii_case("stl") {
                         if self.path_a.is_none() || !self.compare {
                             self.path_a = Some(path.clone());
@@ -1698,11 +2086,31 @@ impl eframe::App for CanSimApp {
         }
 
         if self.play {
-            if let Some(r) = &self.result_a {
-                if !r.frames.is_empty() {
-                    self.play_speed = cansim::playback::clamp_play_speed(self.play_speed);
-                    let dt = self.last_tick.elapsed().as_secs_f32();
-                    if dt > cansim::playback::live_frame_interval_s(self.play_speed) {
+            self.play_speed = cansim::playback::clamp_play_speed(self.play_speed);
+            let dt = self.last_tick.elapsed().as_secs_f32();
+            if dt > cansim::playback::live_frame_interval_s(self.play_speed) {
+                if self.comparing_results() {
+                    let timeline = self.shared_timeline();
+                    if !timeline.is_empty() {
+                        self.timeline_idx += 1;
+                        if self.timeline_idx >= timeline.len() {
+                            if self.loop_play {
+                                self.timeline_idx = 0;
+                            } else {
+                                self.timeline_idx = timeline.len() - 1;
+                                self.play = false;
+                            }
+                        }
+                        self.play_t = timeline[self.timeline_idx];
+                        if let Some(r) = &self.result_a {
+                            self.frame_idx = cansim::compare::frame_index_at_time(
+                                &cansim::compare::frame_times(r),
+                                self.play_t,
+                            );
+                        }
+                    }
+                } else if let Some(r) = &self.result_a {
+                    if !r.frames.is_empty() {
                         self.frame_idx += 1;
                         if self.frame_idx >= r.frames.len() {
                             if self.loop_play {
@@ -1712,9 +2120,10 @@ impl eframe::App for CanSimApp {
                                 self.play = false;
                             }
                         }
-                        self.last_tick = Instant::now();
+                        self.play_t = r.frames[self.frame_idx].t;
                     }
                 }
+                self.last_tick = Instant::now();
             }
         }
 
@@ -1810,6 +2219,79 @@ impl eframe::App for CanSimApp {
                         self.open_sim_dialog();
                     }
                 });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let half = ((ui.available_width() - 8.0) * 0.5).max(80.0);
+                    if ui
+                        .add_sized(
+                            Vec2::new(half, 26.0),
+                            egui::Button::new(RichText::new("Open 2nd Sim").color(TEXT_PRIMARY).size(12.0))
+                                .fill(BG_CARD)
+                                .stroke(Stroke::new(1.0_f32, BORDER))
+                                .rounding(Rounding::same(6.0)),
+                        )
+                        .hover_tip("Load a second saved .cansim into Can B and compare it with the current baseline, aligned by simulation time.")
+                        .clicked()
+                    {
+                        self.open_second_sim_dialog();
+                    }
+                    if ui
+                        .add_sized(
+                            Vec2::new(half, 26.0),
+                            egui::Button::new(RichText::new("Open Two Sims").color(TEXT_PRIMARY).size(12.0))
+                                .fill(BG_CARD)
+                                .stroke(Stroke::new(1.0_f32, BORDER))
+                                .rounding(Rounding::same(6.0)),
+                        )
+                        .hover_tip("Open two saved .cansim files and compare them side by side without solving again.")
+                        .clicked()
+                    {
+                        self.open_two_sims_dialog();
+                    }
+                });
+                if self.result_a.is_some() {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let half = ((ui.available_width() - 8.0) * 0.5).max(80.0);
+                        if ui
+                            .add_sized(
+                                Vec2::new(half, 26.0),
+                                egui::Button::new(
+                                    RichText::new(if self.baseline_locked {
+                                        "Baseline locked"
+                                    } else {
+                                        "Keep Baseline"
+                                    })
+                                    .color(TEXT_PRIMARY)
+                                    .size(12.0),
+                                )
+                                .fill(if self.baseline_locked { ACCENT_DARK } else { BG_CARD })
+                                .stroke(Stroke::new(1.0_f32, BORDER))
+                                .rounding(Rounding::same(6.0)),
+                            )
+                            .hover_tip("Hold the current Can A result. The next Run solves only Can B and matches the saved frames to the live timestamp.")
+                            .clicked()
+                        {
+                            self.keep_as_baseline();
+                        }
+                        if ui
+                            .add_enabled_ui(self.compare || self.result_b.is_some(), |ui| {
+                                ui.add_sized(
+                                    Vec2::new(half, 26.0),
+                                    egui::Button::new(RichText::new("Close Compare").color(TEXT_PRIMARY).size(12.0))
+                                        .fill(BG_CARD)
+                                        .stroke(Stroke::new(1.0_f32, BORDER))
+                                        .rounding(Rounding::same(6.0)),
+                                )
+                            })
+                            .inner
+                            .hover_tip("Leave comparison mode and return to the single-can view. Can A stays loaded.")
+                            .clicked()
+                        {
+                            self.close_compare();
+                        }
+                    });
+                }
                 ui.add_space(8.0);
 
                 // Keep Run / Stop, the progress bar, and elapsed / ETA pinned
@@ -2292,7 +2774,7 @@ impl eframe::App for CanSimApp {
             });
 
         let dash_h = if self.result_b.is_some() {
-            196.0
+            228.0
         } else if self.result_a.is_some() {
             // Single-can metrics stay in the bottom strip. The mic waveform
             // moves under the cutaway so it can span the full viewport width.
@@ -2340,13 +2822,18 @@ impl eframe::App for CanSimApp {
                 });
                 ui.columns(if self.result_b.is_some() { 3 } else { 2 }, |cols| {
                     if let Some(r) = &self.result_a {
-                        metrics_ui(&mut cols[0], "Can A", &r.metrics);
+                        let title = if self.result_b.is_some() {
+                            if self.saved_a || self.baseline_locked {
+                                "Baseline"
+                            } else {
+                                "Can A"
+                            }
+                        } else {
+                            "Can A"
+                        };
+                        metrics_ui(&mut cols[0], title, &r.metrics);
                         if self.result_b.is_some() {
-                            let play_t = r
-                                .frames
-                                .get(self.frame_idx.min(r.frames.len().saturating_sub(1)))
-                                .map(|f| f.t)
-                                .unwrap_or(0.0);
+                            let play_t = self.current_play_t();
                             let op: Vec<f64> =
                                 r.trace.p_mic.iter().map(|p| *p - 101_325.0).collect();
                             waveform_ui(&mut cols[0], &r.trace.t, &op, play_t, ACCENT_LIGHT);
@@ -2354,14 +2841,11 @@ impl eframe::App for CanSimApp {
                     }
                     if let Some(r) = &self.result_b {
                         metrics_ui(&mut cols[1], "Can B", &r.metrics);
-                        let play_t = r
-                            .frames
-                            .get(self.frame_idx.min(r.frames.len().saturating_sub(1)))
-                            .map(|f| f.t)
-                            .unwrap_or(0.0);
+                        let play_t = self.current_play_t();
                         let op: Vec<f64> = r.trace.p_mic.iter().map(|p| *p - 101_325.0).collect();
                         waveform_ui(&mut cols[1], &r.trace.t, &op, play_t, ORANGE);
-                        if let Some(d) = &self.delta {
+                        if let Some(a) = &self.result_a {
+                            let d = MetricDeltas::b_minus_a(&a.metrics, &r.metrics);
                             cols[2].label(
                                 RichText::new("COMPARE DELTA  B - A")
                                     .size(11.0)
@@ -2369,6 +2853,7 @@ impl eframe::App for CanSimApp {
                                     .strong(),
                             );
                             delta_badge(&mut cols[2], "Peak SPL", d.peak_spl_db, "dB");
+                            delta_badge(&mut cols[2], "Peak +OP", d.peak_overpressure_pa, "Pa");
                             delta_badge(&mut cols[2], "A-SEL", d.a_sel_db, "dB");
                             delta_badge(
                                 &mut cols[2],
@@ -2376,13 +2861,20 @@ impl eframe::App for CanSimApp {
                                 d.breech_impulse_pa_s,
                                 "Pa.s",
                             );
+                            delta_badge(&mut cols[2], "Peak breech", d.peak_breech_pa, "Pa");
                             delta_badge(&mut cols[2], "Exit jet", d.exit_jet_peak_mps, "m/s");
+                            if let Some(badge) = mismatch_badge(&self.compare_mismatches()) {
+                                cols[2].add_space(4.0);
+                                status_pill(&mut cols[2], &badge, STATUS_WARN);
+                            }
                         }
                     } else if self.result_a.is_some() {
                         cols[1].label(
-                            RichText::new("Load STL B and enable Compare to see delta badges.")
-                                .size(12.0)
-                                .color(TEXT_SECONDARY),
+                            RichText::new(
+                                "Keep Baseline and Run STL B, or Open 2nd Sim, to compare.",
+                            )
+                            .size(12.0)
+                            .color(TEXT_SECONDARY),
                         );
                     }
                 });
@@ -2407,18 +2899,33 @@ impl eframe::App for CanSimApp {
                                 self.last_tick = Instant::now();
                             }
                             if ghost_button(ui, "<")
-                                .hover_tip("Step back one frame.")
+                                .hover_tip("Step back one frame, keeping both cans on the same timestamp.")
                                 .clicked()
                             {
                                 self.play = false;
-                                self.frame_idx = self.frame_idx.saturating_sub(1);
+                                if self.comparing_results() {
+                                    self.timeline_idx = self.timeline_idx.saturating_sub(1);
+                                    let timeline = self.shared_timeline();
+                                    if let Some(&t) = timeline.get(self.timeline_idx) {
+                                        self.play_t = t;
+                                    }
+                                } else {
+                                    self.frame_idx = self.frame_idx.saturating_sub(1);
+                                }
                             }
                             if ghost_button(ui, ">")
-                                .hover_tip("Step forward one frame.")
+                                .hover_tip("Step forward one frame, keeping both cans on the same timestamp.")
                                 .clicked()
                             {
                                 self.play = false;
-                                if let Some(r) = &self.result_a {
+                                if self.comparing_results() {
+                                    let timeline = self.shared_timeline();
+                                    if !timeline.is_empty() {
+                                        self.timeline_idx = (self.timeline_idx + 1)
+                                            .min(timeline.len().saturating_sub(1));
+                                        self.play_t = timeline[self.timeline_idx];
+                                    }
+                                } else if let Some(r) = &self.result_a {
                                     self.frame_idx =
                                         (self.frame_idx + 1).min(r.frames.len().saturating_sub(1));
                                 }
@@ -2449,12 +2956,48 @@ impl eframe::App for CanSimApp {
                                 })
                                 .response
                                 .hover_tip(colormap_tip(self.cmap));
-                            if let Some(r) = &self.result_a {
+                            if self.comparing_results() {
+                                let timeline = self.shared_timeline();
+                                let max = timeline.len().saturating_sub(1);
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut self.timeline_idx, 0..=max)
+                                            .text("Timeline"),
+                                    )
+                                    .hover_tip("Scrub both cans by the same simulation time.")
+                                    .changed()
+                                {
+                                    if let Some(&t) = timeline.get(self.timeline_idx) {
+                                        self.play_t = t;
+                                    }
+                                }
+                                ui.label(
+                                    RichText::new(format!("t = {:.2} ms", self.current_play_t() * 1e3))
+                                        .size(12.0)
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.selectable_value(
+                                    &mut self.compare_layout,
+                                    CompareLayout::Stacked,
+                                    "Stacked",
+                                )
+                                .hover_tip("Stack Can A over Can B. Best for long suppressors.");
+                                ui.selectable_value(
+                                    &mut self.compare_layout,
+                                    CompareLayout::SideBySide,
+                                    "Side by side",
+                                )
+                                .hover_tip("Place the two cutaways next to each other.");
+                            } else if let Some(r) = &self.result_a {
                                 let max = r.frames.len().saturating_sub(1);
                                 ui.add(egui::Slider::new(&mut self.frame_idx, 0..=max).text("Timeline"))
                                     .hover_tip("Scrub through the saved blast frames.");
                             }
                         });
+                        if let Some(badge) = mismatch_badge(&self.compare_mismatches()) {
+                            ui.add_space(4.0);
+                            status_pill(ui, &badge, STATUS_WARN);
+                        }
                         if self.cmap == ColorMap::ThreePanel {
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
@@ -2551,29 +3094,37 @@ impl eframe::App for CanSimApp {
                             .show(ui, |ui| {
                         ui.set_min_width(pane_w);
                         if self.compare && self.running && self.result_b.is_none() {
-                            let a_t = self
-                                .live_frame
-                                .as_ref()
-                                .map(|f| f.t)
-                                .unwrap_or(-1.0);
+                            let live_t = self.current_play_t();
+                            let a_t = if self.result_a.is_some() {
+                                self.frame_a_now().map(|f| f.t).unwrap_or(live_t)
+                            } else {
+                                self.live_frame.as_ref().map(|f| f.t).unwrap_or(-1.0)
+                            };
                             let b_t = self
                                 .live_frame_b
                                 .as_ref()
                                 .map(|f| f.t)
                                 .unwrap_or(-1.0);
                             let stamp = format!(
-                                "compare-live|{}|{:.6}|{:.6}|{}|{}|{}|{}",
+                                "compare-live|{}|{:.6}|{:.6}|{}|{}|{}|{:.6}|{}",
                                 self.live_slot,
                                 a_t,
                                 b_t,
                                 self.view_mode_key(),
                                 self.wall_a.is_some(),
                                 self.wall_b.is_some(),
+                                live_t,
                                 self.slice_angle_deg as i32
                             );
-                            let frame_a = self.live_frame.clone().or_else(|| {
-                                self.wall_a.as_ref().map(|w| Self::queued_frame(w))
-                            });
+                            let frame_a = if self.result_a.is_some() {
+                                self.frame_a_now().or_else(|| {
+                                    self.wall_a.as_ref().map(|w| Self::queued_frame(w))
+                                })
+                            } else {
+                                self.live_frame.clone().or_else(|| {
+                                    self.wall_a.as_ref().map(|w| Self::queued_frame(w))
+                                })
+                            };
                             let frame_b = self.live_frame_b.clone().or_else(|| {
                                 match (&self.wall_b, &frame_a) {
                                     (Some(wall), Some(like)) => {
@@ -2623,22 +3174,8 @@ impl eframe::App for CanSimApp {
                                     (Some(a), Some(b)) => pair_fit_scale(ui, a, b, 108.0),
                                     _ => 1.0,
                                 };
-                                let a_time = self
-                                    .live_frame
-                                    .as_ref()
-                                    .map(|f| f.t)
-                                    .unwrap_or(0.0);
-                                let b_time = self
-                                    .live_frame_b
-                                    .as_ref()
-                                    .map(|f| f.t)
-                                    .unwrap_or(0.0);
                                 ui.label(
-                                    RichText::new(format!(
-                                        "{}    t = {:.2} ms",
-                                        self.compare_slot_title('A'),
-                                        a_time * 1e3
-                                    ))
+                                    RichText::new(self.compare_slot_title('A'))
                                     .size(14.0)
                                     .color(TEXT_PRIMARY)
                                     .strong(),
@@ -2647,7 +3184,12 @@ impl eframe::App for CanSimApp {
                                     show_scaled_image(ui, tex, scale);
                                 }
                                 if let Some(res) = &self.result_a {
-                                    draw_panel_footer(ui, res, self.frame_idx, self.cmap);
+                                    draw_panel_footer(
+                                        ui,
+                                        res,
+                                        footer_index(res, self.current_play_t()),
+                                        self.cmap,
+                                    );
                                 } else {
                                     ui.label(
                                         RichText::new("20 mm    MIC OVERPRESSURE")
@@ -2656,11 +3198,7 @@ impl eframe::App for CanSimApp {
                                     );
                                 }
                                 ui.label(
-                                    RichText::new(format!(
-                                        "{}    t = {:.2} ms",
-                                        self.compare_slot_title('B'),
-                                        b_time * 1e3
-                                    ))
+                                    RichText::new(self.compare_slot_title('B'))
                                     .size(14.0)
                                     .color(TEXT_PRIMARY)
                                     .strong(),
@@ -2669,7 +3207,12 @@ impl eframe::App for CanSimApp {
                                     show_scaled_image(ui, tex, scale);
                                 }
                                 if let Some(res) = &self.result_b {
-                                    draw_panel_footer(ui, res, self.frame_idx, self.cmap);
+                                    draw_panel_footer(
+                                        ui,
+                                        res,
+                                        footer_index(res, self.current_play_t()),
+                                        self.cmap,
+                                    );
                                 } else {
                                     ui.label(
                                         RichText::new("20 mm    MIC OVERPRESSURE")
@@ -2743,7 +3286,11 @@ impl eframe::App for CanSimApp {
                                 }
                             }
                         } else if self.current_frame().is_some() {
-                            let frame_t = self.current_frame().map(|f| f.t).unwrap_or(0.0);
+                            let frame_t = self
+                                .frame_a_now()
+                                .or_else(|| self.current_frame().cloned())
+                                .map(|f| f.t)
+                                .unwrap_or(0.0);
                             let wall_ready = self
                                 .result_a
                                 .as_ref()
@@ -2758,27 +3305,32 @@ impl eframe::App for CanSimApp {
                             };
                             let mode_key = self.view_mode_key();
                             let mut stamp = view_cache_stamp(
-                                self.frame_idx,
+                                if self.comparing_results() {
+                                    self.timeline_idx
+                                } else {
+                                    self.frame_idx
+                                },
                                 &mode_key,
                                 frame_t,
                                 self.result_b.is_some(),
                                 wall_ready,
                                 self.slice_angle_deg,
                             );
-                            stamp.push_str(&format!("|{pane_w:.0}x{pane_h:.0}"));
+                            stamp.push_str(&format!(
+                                "|{pane_w:.0}x{pane_h:.0}|{:?}|{:.6}",
+                                self.compare_layout,
+                                self.current_play_t()
+                            ));
                             if view_cache_needs_rebuild(
                                 &self.view_stamp,
                                 &stamp,
                                 self.view_tex.is_none(),
                             ) {
-                                if let Some(frame) = self.current_frame().cloned() {
+                                if let Some(frame) = self.frame_a_now().or_else(|| self.current_frame().cloned()) {
                                     if self.cmap == ColorMap::ThreePanel {
                                         if let Some(rb) = &self.result_b {
-                                            if let Some(fb) = rb.frames.get(
-                                                self.frame_idx
-                                                    .min(rb.frames.len().saturating_sub(1)),
-                                            ) {
-                                                let canvas = self.compare_canvas(&frame, fb);
+                                            if let Some(fb) = self.frame_b_now() {
+                                                let canvas = self.compare_canvas(&frame, &fb);
                                                 let mut ov_a = self.overlay_for("Can A");
                                                 ov_a.canvas = Some(canvas);
                                                 let img_a = render_scene(
@@ -2794,7 +3346,7 @@ impl eframe::App for CanSimApp {
                                                 ov.mic_r = rb.mic_r as f32;
                                                 ov.canvas = Some(canvas);
                                                 let img_b =
-                                                    render_scene(fb, self.cmap, true, &ov);
+                                                    render_scene(&fb, self.cmap, true, &ov);
                                                 let both =
                                                     cansim::viz::stack_horizontal(&img_a, &img_b);
                                                 self.view_tex = Some(Self::texture_from_rgb(
@@ -2829,13 +3381,11 @@ impl eframe::App for CanSimApp {
                                         } else {
                                             "CanSim"
                                         });
-                                        if let Some(rb) = &self.result_b {
-                                            if let Some(fb) = rb.frames.get(
-                                                self.frame_idx.min(rb.frames.len().saturating_sub(1)),
-                                            ) {
-                                                ov.canvas = Some(self.compare_canvas(&frame, fb));
-                                                ov.hud = false;
-                                            }
+                                        if let Some(fb) = self.frame_b_now() {
+                                            ov.canvas = Some(self.compare_canvas(&frame, &fb));
+                                            ov.hud = false;
+                                        } else if self.result_b.is_some() {
+                                            ov.hud = false;
                                         } else {
                                             ov.canvas =
                                                 Some(self.single_canvas(&frame, pane_w, pane_h));
@@ -2851,11 +3401,9 @@ impl eframe::App for CanSimApp {
                             }
                             if self.cmap != ColorMap::ThreePanel {
                                 if let Some(rb) = &self.result_b {
-                                    if let Some(fb) = rb.frames.get(
-                                        self.frame_idx.min(rb.frames.len().saturating_sub(1)),
-                                    ) {
+                                    if let Some(fb) = self.frame_b_now() {
                                         let stamp_b = view_cache_stamp(
-                                            self.frame_idx,
+                                            self.timeline_idx,
                                             &self.view_mode_key(),
                                             fb.t,
                                             true,
@@ -2872,11 +3420,11 @@ impl eframe::App for CanSimApp {
                                             ov.wave_p = rb.trace.p_mic.clone();
                                             ov.mic_z = rb.mic_z as f32;
                                             ov.mic_r = rb.mic_r as f32;
-                                            if let Some(fa) = self.current_frame() {
-                                                ov.canvas = Some(self.compare_canvas(fa, fb));
+                                            if let Some(fa) = self.frame_a_now() {
+                                                ov.canvas = Some(self.compare_canvas(&fa, &fb));
                                             }
                                             ov.hud = false;
-                                            let img_b = render_scene(fb, self.cmap, true, &ov);
+                                            let img_b = render_scene(&fb, self.cmap, true, &ov);
                                             self.view_b_tex = Some(Self::texture_from_rgb(
                                                 ctx, "viewb", &img_b,
                                             ));
@@ -2901,23 +3449,73 @@ impl eframe::App for CanSimApp {
                             } else {
                                 1.0
                             };
-                            if compare_pair {
-                                let t = self
-                                    .current_frame()
-                                    .map(|f| f.t)
-                                    .unwrap_or(0.0);
+                            if compare_pair && self.compare_layout != CompareLayout::SideBySide {
                                 ui.label(
-                                    RichText::new(format!("Can A    t = {:.2} ms", t * 1e3))
+                                    RichText::new(self.compare_slot_title('A'))
                                         .size(14.0)
                                         .color(TEXT_PRIMARY)
                                         .strong(),
                                 );
                             }
-                            if let Some(tex) = &self.view_tex {
+                            if compare_pair && self.compare_layout == CompareLayout::SideBySide {
+                                let title_a = self.compare_slot_title('A');
+                                let title_b = self.compare_slot_title('B');
+                                let tex_a = self.view_tex.clone();
+                                let tex_b = self.view_b_tex.clone();
+                                ui.columns(2, |cols| {
+                                    cols[0].add(
+                                        egui::Label::new(
+                                            RichText::new(title_a)
+                                                .size(13.0)
+                                                .color(TEXT_PRIMARY)
+                                                .strong(),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if let Some(tex) = &tex_a {
+                                        let width = cols[0].available_width();
+                                        show_width_image(&mut cols[0], tex, width);
+                                    }
+                                    if let Some(res) = &self.result_a {
+                                        draw_panel_footer(
+                                            &mut cols[0],
+                                            res,
+                                            footer_index(res, self.current_play_t()),
+                                            self.cmap,
+                                        );
+                                    }
+                                    cols[1].add(
+                                        egui::Label::new(
+                                            RichText::new(title_b)
+                                                .size(13.0)
+                                                .color(TEXT_PRIMARY)
+                                                .strong(),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if let Some(tex) = &tex_b {
+                                        let width = cols[1].available_width();
+                                        show_width_image(&mut cols[1], tex, width);
+                                    }
+                                    if let Some(res) = &self.result_b {
+                                        draw_panel_footer(
+                                            &mut cols[1],
+                                            res,
+                                            footer_index(res, self.current_play_t()),
+                                            self.cmap,
+                                        );
+                                    }
+                                });
+                            } else if let Some(tex) = &self.view_tex {
                                 if compare_pair {
                                     show_scaled_image(ui, tex, pair_scale);
                                     if let Some(res) = &self.result_a {
-                                        draw_panel_footer(ui, res, self.frame_idx, self.cmap);
+                                        draw_panel_footer(
+                                            ui,
+                                            res,
+                                            footer_index(res, self.current_play_t()),
+                                            self.cmap,
+                                        );
                                     }
                                 } else {
                                     show_fitted_image_in(ui, tex, panel_h);
@@ -2945,23 +3543,25 @@ impl eframe::App for CanSimApp {
                                     }
                                 }
                             }
-                            if self.cmap != ColorMap::ThreePanel {
+                            if self.cmap != ColorMap::ThreePanel
+                                && self.compare_layout != CompareLayout::SideBySide
+                            {
                                 if let Some(rb) = &self.result_b {
-                                    if let Some(fb) = rb.frames.get(
-                                        self.frame_idx.min(rb.frames.len().saturating_sub(1)),
-                                    ) {
+                                    if self.frame_b_now().is_some() {
                                         ui.label(
-                                            RichText::new(format!(
-                                                "Can B    t = {:.2} ms",
-                                                fb.t * 1e3
-                                            ))
+                                            RichText::new(self.compare_slot_title('B'))
                                             .size(14.0)
                                             .color(TEXT_PRIMARY)
                                             .strong(),
                                         );
                                         if let Some(tex_b) = &self.view_b_tex {
                                             show_scaled_image(ui, tex_b, pair_scale);
-                                            draw_panel_footer(ui, rb, self.frame_idx, self.cmap);
+                                            draw_panel_footer(
+                                                ui,
+                                                rb,
+                                                footer_index(rb, self.current_play_t()),
+                                                self.cmap,
+                                            );
                                         }
                                     }
                                 }
@@ -3089,7 +3689,7 @@ fn help_guide(ui: &mut egui::Ui) {
     );
     help_body(
         ui,
-        "Save Sim writes the finished single or Compare run to a .cansim file. Open Sim reloads that file with the same frames, waveforms, metrics, and crisp walls, even if the original STL was moved. Reset stops any run and clears both cans so a new STL can be loaded.",
+        "Save Sim writes the finished single or Compare run to a .cansim file. Open Sim reloads that file with the same frames, waveforms, metrics, and crisp walls, even if the original STL was moved. Keep Baseline holds that saved can, then Browse B and Run to simulate only the new design. Open 2nd Sim or Open Two Sims compares two saved runs without solving again. Close Compare returns to the single-can view. Reset stops any run and clears both cans so a new STL can be loaded.",
     );
 
     help_heading(ui, "Moving Bullet");
@@ -3157,6 +3757,10 @@ fn help_guide(ui: &mut egui::Ui) {
         ui,
         "Absolute dB numbers move with ammo, barrel, mic distance, and mic angle. The relative delta dB between two cans, run with the same settings, is the most reliable comparison.",
     );
+}
+
+fn footer_index(res: &SimResult, t: f64) -> usize {
+    cansim::compare::frame_index_at_time(&cansim::compare::frame_times(res), t)
 }
 
 fn draw_panel_footer(ui: &mut egui::Ui, res: &SimResult, frame_idx: usize, cmap: ColorMap) {
@@ -3335,6 +3939,16 @@ fn show_fitted_image_in(ui: &mut egui::Ui, tex: &TextureHandle, max_height: f32)
         img_rect,
         egui::Image::new(tex)
             .fit_to_exact_size(drawn)
+            .maintain_aspect_ratio(true),
+    );
+}
+
+fn show_width_image(ui: &mut egui::Ui, tex: &TextureHandle, max_width: f32) {
+    let size = tex.size_vec2();
+    let scale = (max_width / size.x.max(1.0)).clamp(0.05, 8.0);
+    ui.add(
+        egui::Image::new(tex)
+            .fit_to_exact_size(size * scale)
             .maintain_aspect_ratio(true),
     );
 }

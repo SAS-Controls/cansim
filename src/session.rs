@@ -16,8 +16,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"CANSIM01";
-const VERSION: u32 = 5;
-const VERSION_BLAST: u32 = 5;
+/// Combined format: PR #4 Can B settings plus PR #5 3D blast metadata.
+const VERSION: u32 = 6;
+const VERSION_BLAST: u32 = 6;
+/// v0.2.20 saved-comparison files. Same as v4 plus optional Can B settings.
+const VERSION_COMPARE: u32 = 5;
 const VERSION_SLICE: u32 = 4;
 const VERSION_THREAD: u32 = 3;
 const VERSION_BULLET: u32 = 2;
@@ -31,6 +34,9 @@ const MAX_WALL_CELLS: usize = 8_000_000;
 #[derive(Clone, Debug)]
 pub struct SavedSession {
     pub config: SimConfig,
+    /// Can B settings when a mixed saved comparison used a different setup.
+    /// Older files leave this empty and both cans share [`SavedSession::config`].
+    pub config_b: Option<SimConfig>,
     pub compare: bool,
     pub a: SavedCan,
     pub b: Option<SavedCan>,
@@ -131,6 +137,7 @@ pub fn load_session(path: &Path) -> Result<SavedSession, String> {
         .map_err(|_| "This CanSim session is truncated.".to_string())?;
     let version = u32::from_le_bytes(ver);
     if version != VERSION
+        && version != VERSION_COMPARE
         && version != VERSION_SLICE
         && version != VERSION_THREAD
         && version != VERSION_BULLET
@@ -236,6 +243,7 @@ fn synthetic_session(compare: bool) -> SavedSession {
             mic_angle_deg: 90.0,
             ..SimConfig::default()
         },
+        config_b: None,
         compare,
         a,
         b,
@@ -343,7 +351,13 @@ fn write_session(out: &mut Vec<u8>, session: &SavedSession) -> Result<(), String
         write_f64(out, d.breech_impulse_pa_s);
         write_f64(out, d.exit_jet_peak_mps);
     }
-    write_f32(out, session.a.barrel_insert_m.clamp(0.0, crate::mesh::BARREL_INSERT_MAX_M));
+    write_f32(
+        out,
+        session
+            .a
+            .barrel_insert_m
+            .clamp(0.0, crate::mesh::BARREL_INSERT_MAX_M),
+    );
     if session.compare {
         let insert_b = session
             .b
@@ -356,7 +370,37 @@ fn write_session(out: &mut Vec<u8>, session: &SavedSession) -> Result<(), String
         out,
         crate::mesh::clamp_slice_angle_deg(session.config.slice_angle_deg as f32),
     );
+    if session.compare {
+        match &session.config_b {
+            Some(cfg) => {
+                write_u8(out, 1);
+                write_full_config(out, cfg);
+            }
+            None => write_u8(out, 0),
+        }
+    }
     Ok(())
+}
+
+fn write_full_config(out: &mut Vec<u8>, cfg: &SimConfig) {
+    write_config(out, cfg);
+    write_u8(out, cfg.simulate_bullet as u8);
+    write_f32(
+        out,
+        (cfg.barrel_insert_m as f32).clamp(0.0, crate::mesh::BARREL_INSERT_MAX_M),
+    );
+    write_f32(
+        out,
+        crate::mesh::clamp_slice_angle_deg(cfg.slice_angle_deg as f32),
+    );
+}
+
+fn read_full_config(cur: &mut Cursor<'_>) -> Result<SimConfig, String> {
+    let mut cfg = read_config(cur)?;
+    cfg.simulate_bullet = cur.u8()? != 0;
+    cfg.barrel_insert_m = cur.f32()?.clamp(0.0, crate::mesh::BARREL_INSERT_MAX_M) as f64;
+    cfg.slice_angle_deg = crate::mesh::clamp_slice_angle_deg(cur.f32()?) as f64;
+    Ok(cfg)
 }
 
 fn read_session(raw: &[u8], version: u32) -> Result<SavedSession, String> {
@@ -412,6 +456,12 @@ fn read_session(raw: &[u8], version: u32) -> Result<SavedSession, String> {
             0.0
         };
     }
+    let mut config_b = None;
+    if version >= VERSION_COMPARE && compare {
+        if cur.u8()? != 0 {
+            config_b = Some(read_full_config(&mut cur)?);
+        }
+    }
     let solved = config.slice_angle();
     a.result.solved_slice_angle_deg = solved;
     if let Some(can_b) = b.as_mut() {
@@ -422,6 +472,7 @@ fn read_session(raw: &[u8], version: u32) -> Result<SavedSession, String> {
     }
     Ok(SavedSession {
         config,
+        config_b,
         compare,
         a,
         b,
@@ -1187,6 +1238,167 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    fn write_result_compare_v5(out: &mut Vec<u8>, result: &SimResult) -> Result<(), String> {
+        write_string(out, &result.name)?;
+        write_u32(out, result.steps as u32);
+        write_f64(out, result.t_end);
+        write_f64(out, result.wall_s);
+        write_string(out, &result.notes)?;
+        write_f64(out, result.mic_z);
+        write_f64(out, result.mic_r);
+        write_metrics(out, &result.metrics);
+        write_trace(out, &result.trace)?;
+        write_mask(out, &result.preview)?;
+        match &result.wall {
+            Some(wall) => {
+                write_u8(out, 1);
+                write_wall(out, wall)?;
+            }
+            None => write_u8(out, 0),
+        }
+        write_u32(out, result.frames.len() as u32);
+        for frame in &result.frames {
+            write_frame(out, frame)?;
+        }
+        Ok(())
+    }
+
+    fn save_compare_v5(path: &Path, session: &SavedSession) -> Result<(), String> {
+        let mut raw = Vec::new();
+        write_config(&mut raw, &session.config);
+        write_u8(&mut raw, session.config.simulate_bullet as u8);
+        write_u8(&mut raw, session.compare as u8);
+        write_string(&mut raw, &session.a.stl_name)?;
+        for v in session.a.bbox_min.into_iter().chain(session.a.bbox_max) {
+            write_f32(&mut raw, v);
+        }
+        write_f32(&mut raw, session.a.length);
+        write_f32(&mut raw, session.a.od);
+        write_u8(&mut raw, session.a.axis_index as u8);
+        write_u8(&mut raw, session.a.breech_at_input_max as u8);
+        write_u8(&mut raw, session.a.flipped_by_user as u8);
+        write_result_compare_v5(&mut raw, &session.a.result)?;
+        if session.compare {
+            let b = session.b.as_ref().ok_or("missing Can B")?;
+            write_string(&mut raw, &b.stl_name)?;
+            for v in b.bbox_min.into_iter().chain(b.bbox_max) {
+                write_f32(&mut raw, v);
+            }
+            write_f32(&mut raw, b.length);
+            write_f32(&mut raw, b.od);
+            write_u8(&mut raw, b.axis_index as u8);
+            write_u8(&mut raw, b.breech_at_input_max as u8);
+            write_u8(&mut raw, b.flipped_by_user as u8);
+            write_result_compare_v5(&mut raw, &b.result)?;
+            let d = session.delta.clone().unwrap_or_default();
+            write_f64(&mut raw, d.peak_spl_db);
+            write_f64(&mut raw, d.a_sel_db);
+            write_f64(&mut raw, d.breech_impulse_pa_s);
+            write_f64(&mut raw, d.exit_jet_peak_mps);
+        }
+        write_f32(&mut raw, session.a.barrel_insert_m);
+        if session.compare {
+            write_f32(
+                &mut raw,
+                session.b.as_ref().map(|c| c.barrel_insert_m).unwrap_or(0.0),
+            );
+        }
+        write_f32(
+            &mut raw,
+            crate::mesh::clamp_slice_angle_deg(session.config.slice_angle_deg as f32),
+        );
+        if session.compare {
+            match &session.config_b {
+                Some(cfg) => {
+                    write_u8(&mut raw, 1);
+                    write_full_config(&mut raw, cfg);
+                }
+                None => write_u8(&mut raw, 0),
+            }
+        }
+        let file = fs::File::create(path).map_err(|e| e.to_string())?;
+        let mut enc = GzEncoder::new(file, Compression::default());
+        enc.write_all(MAGIC)
+            .and_then(|_| enc.write_all(&VERSION_COMPARE.to_le_bytes()))
+            .and_then(|_| enc.write_all(&raw))
+            .map_err(|e| e.to_string())?;
+        enc.finish().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn compare_v5_sessions_still_load_without_blast_metadata() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("cansim_selftest_compare_v5.cansim");
+        let mut session = synthetic_session(true);
+        let mut cfg_b = session.config.clone();
+        cfg_b.quality = Quality::Fast;
+        session.config_b = Some(cfg_b.clone());
+        save_compare_v5(&path, &session).expect("save v5 compare");
+        let loaded = load_session(&path).expect("load v5 compare");
+        assert!(loaded.compare);
+        assert_eq!(loaded.config_b.expect("Can B settings").quality, Quality::Fast);
+        assert!(!loaded.a.result.blast_z0.is_finite());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mixed_compare_roundtrip_keeps_can_b_settings() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("cansim_selftest_mixed_compare.cansim");
+        let mut session = synthetic_session(true);
+        let mut cfg_b = session.config.clone();
+        cfg_b.ammo = AmmoPreset::Lr22Standard;
+        cfg_b.quality = crate::sim::Quality::Fast;
+        cfg_b.simulate_bullet = true;
+        session.config_b = Some(cfg_b.clone());
+        save_session(&path, &session).expect("save mixed compare");
+        let loaded = load_session(&path).expect("load mixed compare");
+        let loaded_b = loaded.config_b.expect("saved comparison stores Can B settings");
+        assert_eq!(loaded_b.ammo, cfg_b.ammo);
+        assert_eq!(loaded_b.quality, cfg_b.quality);
+        assert!(loaded_b.simulate_bullet);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn two_saved_sessions_load_and_compare_by_time() {
+        let dir = std::env::temp_dir();
+        let path_a = dir.join("cansim_selftest_pair_a.cansim");
+        let path_b = dir.join("cansim_selftest_pair_b.cansim");
+        let mut a = synthetic_session(false);
+        a.a.result.frames[0].t = 0.00040;
+        a.a.result.metrics.peak_spl_db = 162.4;
+        let mut b = synthetic_session(false);
+        b.config.ammo = AmmoPreset::Lr22Standard;
+        b.a.stl_name = "can_b.stl".into();
+        b.a.result.name = "can_b".into();
+        b.a.result.frames[0].t = 0.00055;
+        b.a.result.metrics.peak_spl_db = 159.1;
+        save_session(&path_a, &a).expect("save A");
+        save_session(&path_b, &b).expect("save B");
+        let loaded_a = load_session(&path_a).expect("load A");
+        let loaded_b = load_session(&path_b).expect("load B");
+        let pair = crate::compare::compare_loaded_cans(
+            loaded_a.a.stl_name.clone(),
+            loaded_a.config.clone(),
+            loaded_a.a.result.clone(),
+            loaded_b.a.stl_name.clone(),
+            loaded_b.config.clone(),
+            loaded_b.a.result.clone(),
+        );
+        assert_eq!(pair.result_a.frames.len(), 1);
+        assert_eq!(pair.result_b.frames.len(), 1);
+        let fa = crate::compare::frame_at_time(&pair.result_a, 0.00050).unwrap();
+        let fb = crate::compare::frame_at_time(&pair.result_b, 0.00050).unwrap();
+        assert!((fa.t - 0.00040).abs() < 1e-12);
+        assert!((fb.t - 0.00055).abs() < 1e-12);
+        assert!((pair.deltas.peak_spl_db + 3.3).abs() < 1e-9);
+        assert!(!pair.mismatches.is_empty());
+        let _ = fs::remove_file(&path_a);
+        let _ = fs::remove_file(&path_b);
     }
 
     #[test]

@@ -12,6 +12,7 @@ pub mod ammo;
 pub mod axi;
 pub mod bullet;
 pub mod cli;
+pub mod compare;
 pub mod euler3d;
 pub mod euler3d_gpu;
 pub mod export;
