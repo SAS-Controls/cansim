@@ -56,7 +56,7 @@ fn bullet_radius_at(s: f32) -> f32 {
         return 0.0;
     }
     let nose = max(params.bullet_nose_len, 1e-6);
-    if (s > nose) {
+    if (s >= nose) {
         return params.bullet_radius;
     }
     let x = (nose - s) / nose;
@@ -67,6 +67,7 @@ fn bullet_contains(z: f32, r: f32) -> bool {
     if (params.bullet_on == 0u) {
         return false;
     }
+    // `bullet_nose_z` is the tip. The solid body occupies [nose - length, nose].
     let bullet_base = params.bullet_nose_z - params.bullet_len;
     if (z < bullet_base || z > params.bullet_nose_z) {
         return false;

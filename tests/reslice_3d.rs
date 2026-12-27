@@ -45,13 +45,14 @@ fn tiny_snap() -> VolumeSnap {
         w: vec![20.0; n],
         blast_z0: f32::NAN,
         body_shell_r: 0.0,
+        bullet_nose_m: Some(0.012),
+        bullet_len_m: 0.010,
+        bullet_radius_m: 0.0028,
     }
 }
 
 fn dummy_frame(snap: &VolumeSnap) -> CutawayFrame {
-    let mut frame = snap.cut(0.0);
-    frame.set_bullet(Some((0.012, 0.010, 0.0028)));
-    frame
+    snap.cut(0.0)
 }
 
 fn result_with_volumes(snap: VolumeSnap) -> SimResult {

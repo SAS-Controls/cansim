@@ -1,8 +1,8 @@
-# CanSim v0.2.22 User Guide
+# CanSim v0.2.23 User Guide
 
 How to set up CanSim, what every setting does, and how to choose between 2D and 3D and between the five quality levels.
 
-CanSim v0.2.22 · Windows 10/11 · Portable desktop app
+CanSim v0.2.23 · Windows 10/11 · Portable desktop app
 
 ## Contents
 
@@ -119,7 +119,7 @@ In Custom mode, changing Barrel does not rescale Peak, Gas T, or Decay, but it s
 | Mode | 3D (default), 2D Axi | Chooses a full three-dimensional flow calculation or an axisymmetric approximation. |
 | Quality | Fast, Standard (default), High, Ultra, Max | Sets the solver grid size. Higher quality uses smaller cells and takes longer. |
 | View slice | Open clips (default), Slice 0°, Slice 90° | Chooses how the cutaway is taken. In 2D Axi it also determines the wall shape used by the solver. |
-| Slice angle | 0–359°, in 1° steps; default 0° | Rotates the can to show different view angles. Shortcut buttons: 0°, 30°, 45°, 60°, 90°. After a 3D run, drag it during playback to re-cut the stored volume. 2D Axi needs a new Run for a new flow cut. |
+| Slice angle | 0–359°, in 1° steps; default 0° | Rotates the can to show different view angles. Shortcut buttons: 0°, 30°, 45°, 60°, 90°. After a 3D run, drag it during playback to re-cut the stored volume. The copper bullet stays on the solver body in that re-cut. 2D Axi needs a new Run for a new flow cut. |
 | Azimuthal avg | Off by default | Builds a 2D wall profile from samples taken all the way around the bore. Unchecking it returns to the previous slice mode. |
 | Virtual Mic: Distance | 30–300 mm; default 35 mm | Distance from the muzzle exit to the virtual microphone. |
 | Virtual Mic: Angle | 0–90°; default 90° | 0° points straight downrange into the jet; 90° is beside the muzzle. This is separate from Slice angle. |
@@ -345,4 +345,4 @@ Command-line runs detect orientation and thread depth automatically. They have n
 
 ---
 
-Based on the CanSim v0.2.22 README and source code.
+Based on the CanSim v0.2.23 README and source code.

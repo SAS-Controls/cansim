@@ -164,17 +164,12 @@ impl SimResult {
         };
         self.frames.par_iter_mut().for_each(|frame| {
             let snap = nearest_volume(&volumes, frame.t);
-            let bullet = (
-                frame.bullet_nose_m,
-                frame.bullet_len_m,
-                frame.bullet_radius_m,
-            );
             let t = frame.t;
+            // The cut carries the snapshot's bullet pose so the copper overlay
+            // sits on the solid body in that same volume, even when snapshots
+            // are strided and the nearest volume is a neighbouring instant.
             let mut cut = snap.cut(angle);
             cut.t = t;
-            cut.bullet_nose_m = bullet.0;
-            cut.bullet_len_m = bullet.1;
-            cut.bullet_radius_m = bullet.2;
             *frame = cut;
         });
         self.solved_slice_angle_deg = angle;
@@ -570,7 +565,8 @@ pub fn run_simulation(
                 frame.set_bullet(solver.bullet_pose());
                 volumes.push(
                     crate::viz::VolumeSnap::from_field(solver.field(), solver.gamma(), solver.t())
-                        .with_blast_mask(z_blast, shell_r),
+                        .with_blast_mask(z_blast, shell_r)
+                        .with_bullet(solver.bullet_pose()),
                 );
                 on_progress(Progress {
                     t: solver.t(),
@@ -624,7 +620,8 @@ pub fn run_simulation(
                                 solver.gamma(),
                                 solver.t(),
                             )
-                            .with_blast_mask(z_blast, shell_r),
+                            .with_blast_mask(z_blast, shell_r)
+                            .with_bullet(solver.bullet_pose()),
                         );
                     }
                     volume_i += 1;

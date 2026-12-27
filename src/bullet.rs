@@ -46,6 +46,13 @@ impl BulletSpec {
         nose0 + self.speed_mps * t.max(0.0)
     }
 
+    /// Axial span of the rigid bullet. `nose_z` is the tip; the base sits one
+    /// length aft. Solvers, the GPU shader, recorded frames, and the copper
+    /// overlay all use this same `[z_base, z_tip]` convention.
+    pub fn z_span(self, nose_z: f64) -> (f64, f64) {
+        (nose_z - self.length_m, nose_z)
+    }
+
     /// Time for the bullet base to clear the barrel muzzle.
     pub fn uncork_time(self) -> f64 {
         self.length_m / self.speed_mps.max(1.0)

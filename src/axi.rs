@@ -115,6 +115,12 @@ impl AxiSolver {
         ))
     }
 
+    /// Solver bullet span `[z_base, z_tip]`. `bullet_nose_z` is the tip.
+    pub fn bullet_z_span(&self) -> Option<(f64, f64)> {
+        let spec = self.bullet?;
+        Some(spec.z_span(self.bullet_nose_z))
+    }
+
     fn drive_time(&self) -> f64 {
         if self.bullet.is_some() {
             (self.t - self.t_uncork).max(0.0)
