@@ -18,8 +18,8 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 
 ## Key features
 
+- **Full 3D** voxel solver for clips, ports, and lattices, with a wgpu GPU path and automatic CPU fallback
 - **2D axisymmetric** solver for fast screening of baffle count, cone angle, spacing, and blast-chamber volume
-- **Full 3D** voxel solver for clips, ports, and lattices
 - **Simulate bullet**, on by default, with a copper bullet silhouette in the cutaway, 3-Panel, Compare, and exports. Gas-only remains available for older-run comparison
 - **Thread depth** seats a cylindrical barrel inside the rear thread socket, so the blast chamber and bullet start at the barrel muzzle instead of the rear face. Auto-detect stops at the thread shoulder, and the cutaway preview updates as you drag, type millimetres, pick a preset, or click the can
 - Cutaway modes: **Open clips**, **Slice 0°**, **Slice 90°**, and **Azimuthal average**
@@ -78,9 +78,9 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 | **Axis** | Auto uses the longest STL axis. X, Y, or Z forces the bore axis. |
 | **Load / Caliber** | Presets: `.22 LR` Quiet / Standard / High Velocity, `9mm` 147 gr subsonic, `9mm` 115 gr supersonic, `.300 BLK` subsonic, `5.56 NATO`, and Custom. Custom exposes peak pressure, gas temperature, blowdown time, and bore diameter. |
 | **Barrel** | 3–20 in. A shorter barrel raises uncorking pressure and sharpens the blast. A longer barrel lowers uncorking pressure. |
-| **Mode: 2D Axi** | Fast high-resolution axisymmetric slice. Default screening mode. |
-| **Mode: 3D** | Full voxel solver for asymmetric clips, ports, and lattices, at a coarser grid than 2D. |
-| **Quality: Fast / Standard / High** | 2D cell size about 0.50 mm, 0.35 mm, and 0.25 mm. Crisp CAD walls render in all three. |
+| **Mode: 2D Axi** | Fast high-resolution axisymmetric slice. |
+| **Mode: 3D** | Default full voxel solver for asymmetric clips, ports, and lattices. Exterior air along the tube is skipped; the muzzle blast zone stays wide enough for the virtual mic. |
+| **Quality: Fast / Standard / High / Ultra** | 2D cell size about 0.50 mm, 0.35 mm, 0.25 mm, and 0.22 mm. 3D uses a finer GPU grid when a compatible adapter is present. Crisp CAD walls render in all four. |
 | **View slice: Open clips** | Keeps clips, ports, and lattice passages open in the 2D cutaway. |
 | **Slice 0°** / **Slice 90°** | Literal flat X-Z or Y-Z cut through the suppressor. |
 | **Slice angle** | Continuous 0°–359° rotation of the cutaway around the bore. Presets: 0°, 30°, 45°, 60°, 90°. The canvas title shows the current angle, for example `SLICE 30°`. After a 3D run, drag it during playback to re-cut the stored volume. 2D Axi needs a new Run for a new flow cut. |
@@ -163,6 +163,7 @@ Both files are stored threads-up (`Z = 180` breech, `Z = 0` muzzle). CanSim flip
 
 ## Changelog
 
+- **v0.2.20** — Startup mode is 3D. The 3D grid drops unused exterior air along the suppressor body and keeps a wide muzzle-blast zone for the virtual mic. A wgpu compute solver runs on DirectX 12 or Vulkan when a compatible GPU is present and falls back to the CPU otherwise. The header shows `GPU: <adapter>` or `CPU`. 3D High/Ultra can reach sub-millimetre cells on GPU, and 3D cutaways use fluid-only interpolation with a soft fade into the dark background outside the tube.
 - **v0.2.19** — The window title shows `CanSim v0.2.19`. Slice angle sits in its own Solver panel with a short note that it rotates the can to show different view angles. After a 3D run, that control re-cuts the stored volume during playback. Setting hover tooltips are larger, higher-contrast, and easier to read. The seated barrel is a true cylinder at the thread opening. It no longer widens into the blast chamber, auto-detect stops at the thread shoulder instead of a downstream taper, and the cutaway preview shows the barrel in a distinct color with a gold muzzle mark. Insertion depth updates live from the slider, a typed millimetre value, 1/2×28 and 5/8×24 presets, or a click on the preview.
 - **v0.2.18** — Playback Speed goes down to 0.02× on a logarithmic slider. Slow-motion values can be typed directly, live playback advances on the matching frame interval, and Export MP4 repeats frames so the clip stays a valid slow-motion movie.
 - **v0.2.17** — Rotated slices keep the outer shell, baffles, and white outline. The cutaway fills from every plane-triangle segment, including slightly open or T-junction meshes, instead of dropping any chain that fails to close.

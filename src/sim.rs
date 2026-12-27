@@ -2,7 +2,6 @@
 
 use crate::ammo::{AmmoPreset, BlastDrive};
 use crate::axi::AxiSolver;
-use crate::euler3d::Euler3D;
 use crate::mesh::{
     extract_cutaway_angled, make_domain, plane_angle_for, voxelize, LoadedCan, OrientOptions,
     SliceMode,
@@ -36,6 +35,7 @@ pub enum Quality {
     Fast,
     Standard,
     High,
+    Ultra,
 }
 
 impl Quality {
@@ -44,6 +44,7 @@ impl Quality {
             Quality::Fast => "Fast",
             Quality::Standard => "Standard",
             Quality::High => "High",
+            Quality::Ultra => "Ultra",
         }
     }
 }
@@ -75,7 +76,7 @@ pub struct SimConfig {
 impl Default for SimConfig {
     fn default() -> Self {
         Self {
-            mode: SimMode::Axisymmetric,
+            mode: SimMode::Full3D,
             quality: Quality::Standard,
             slice: SliceMode::OpenClip,
             slice_angle_deg: 0.0,
@@ -128,6 +129,12 @@ pub struct SimResult {
     pub volumes: Option<std::sync::Arc<Vec<crate::viz::VolumeSnap>>>,
     /// Slice angle used for the stored fluid frames.
     pub solved_slice_angle_deg: f32,
+    /// Axial start of the 3D muzzle blast zone. `NAN` for 2D runs.
+    pub blast_z0: f32,
+    /// Live shell radius around the tube behind `blast_z0`.
+    pub body_shell_r: f32,
+    /// `GPU: <adapter>` or `CPU`.
+    pub backend: String,
 }
 
 impl SimResult {
@@ -232,20 +239,52 @@ pub fn wall_slice_for(mode: SimMode, slice: SliceMode) -> SliceMode {
     }
 }
 
-fn dx_for(cfg: &SimConfig, can: &LoadedCan, r_max: f32, z_span: f32) -> f32 {
+fn dx_for(
+    cfg: &SimConfig,
+    can: &LoadedCan,
+    r_max: f32,
+    z_span: f32,
+    active_vol: f32,
+    gpu: bool,
+) -> f32 {
     match (cfg.mode, cfg.quality) {
         (SimMode::Axisymmetric, Quality::Fast) => 0.00050,
         (SimMode::Axisymmetric, Quality::Standard) => 0.00035,
         (SimMode::Axisymmetric, Quality::High) => 0.00025,
+        (SimMode::Axisymmetric, Quality::Ultra) => 0.00022,
         (SimMode::Full3D, q) => {
-            let budget = match q {
-                Quality::Fast => 140_000.0,
-                Quality::Standard => 280_000.0,
-                Quality::High => 520_000.0,
+            let budget = match (gpu, q) {
+                (true, Quality::Fast) => 420_000.0,
+                (true, Quality::Standard) => 1_100_000.0,
+                (true, Quality::High) => 2_400_000.0,
+                (true, Quality::Ultra) => 4_000_000.0,
+                (false, Quality::Fast) => 180_000.0,
+                (false, Quality::Standard) => 340_000.0,
+                (false, Quality::High) => 620_000.0,
+                (false, Quality::Ultra) => 860_000.0,
             };
-            let vol = (2.0 * r_max) * (2.0 * r_max) * z_span;
+            let vol = if active_vol > 0.0 {
+                active_vol
+            } else {
+                (2.0 * r_max) * (2.0 * r_max) * z_span
+            };
             let dx = (vol / budget).cbrt();
-            dx.clamp(0.0013, 0.0032)
+            let (lo, hi) = if gpu {
+                match q {
+                    Quality::Fast => (0.00095, 0.0026),
+                    Quality::Standard => (0.00075, 0.0022),
+                    Quality::High => (0.00060, 0.0018),
+                    Quality::Ultra => (0.00055, 0.0015),
+                }
+            } else {
+                match q {
+                    Quality::Fast => (0.00115, 0.0028),
+                    Quality::Standard => (0.00100, 0.0024),
+                    Quality::High => (0.00088, 0.0020),
+                    Quality::Ultra => (0.00080, 0.0018),
+                }
+            };
+            dx.clamp(lo, hi)
         }
     }
     .max(can.length / 900.0)
@@ -275,21 +314,31 @@ pub fn run_simulation(
     let (mic_z, mic_r) = mic_zr(cfg, muzzle_z);
     let bullet = crate::bullet::spec_for(&drive);
     let stub = if cfg.simulate_bullet {
-        0.018f32.max(bullet.length_m as f32 + 0.006)
+        0.014f32.max(bullet.length_m as f32 + 0.004)
     } else {
-        0.018f32
+        0.014f32
     };
-    let exterior = ((mic_z as f32 - can.bbox.max[2]) + 0.035).max(0.070);
+    let muzzle_zf = can.bbox.max[2];
+    let z_blast = crate::mesh::blast_zone_start_z(muzzle_zf, cfg.mic_distance_m as f32);
+    let shell_r = crate::mesh::body_shell_radius_m(can.od);
+    let exterior = match cfg.mode {
+        SimMode::Axisymmetric => ((mic_z as f32 - muzzle_zf) + 0.035).max(0.070),
+        // Keep only the outflow room past the mic / muzzle, not a 70 mm air box.
+        SimMode::Full3D => ((mic_z as f32 - muzzle_zf) + 0.026).max(0.036),
+    };
     let r_can = can.od * 0.5 + 0.008;
     let r_vis = match (cfg.mode, cfg.quality) {
         (SimMode::Axisymmetric, Quality::Fast) => 0.064,
         (SimMode::Axisymmetric, Quality::Standard) => 0.082,
         (SimMode::Axisymmetric, Quality::High) => 0.096,
-        (SimMode::Full3D, _) => can.od * 0.5 + 0.028,
+        (SimMode::Axisymmetric, Quality::Ultra) => 0.104,
+        (SimMode::Full3D, _) => shell_r + 0.004,
     };
     let r_max = match cfg.mode {
         SimMode::Axisymmetric => r_vis.max(mic_r as f32 + 0.024),
-        SimMode::Full3D => r_vis.min(mic_r as f32 + 0.012).max(can.od * 0.5 + 0.016),
+        // Symmetric box so 360° re-slice stays clean. Sized for the mic plus a
+        // modest non-reflecting buffer; body exterior cells are masked later.
+        SimMode::Full3D => r_vis.max(mic_r as f32 + 0.014).max(0.030),
     };
     // Voxelize only the can neighbourhood; 2D exterior air is padded afterwards.
     let r_vox = match cfg.mode {
@@ -298,9 +347,20 @@ pub fn run_simulation(
     };
     let domain = make_domain(&can, stub, exterior, r_vox);
     let z_span = domain.z1 - domain.z0;
-    let dx = dx_for(cfg, &can, r_max, z_span);
+    let gpu_ready = cfg.mode == SimMode::Full3D && crate::euler3d_gpu::gpu_available();
+    let active_vol = if cfg.mode == SimMode::Full3D {
+        crate::mesh::active_domain_volume(r_max, domain.z0, domain.z1, shell_r, z_blast)
+    } else {
+        0.0
+    };
+    let dx = dx_for(cfg, &can, r_max, z_span, active_vol, gpu_ready);
     let mut grid = voxelize(&can, &domain, dx, drive.bore_radius() as f32);
     crate::mesh::seat_barrel_insert(&mut grid, &can, drive.bore_radius() as f32, insert_m);
+    let active_mask = if cfg.mode == SimMode::Full3D {
+        crate::mesh::body_exterior_active(&grid, shell_r, z_blast)
+    } else {
+        Vec::new()
+    };
     // The solver must never run on an inside-out solid mask.
     if grid.solid.first().copied().unwrap_or(true) {
         return Err("3D solid mask inverted: domain corner is not fluid".into());
@@ -323,6 +383,11 @@ pub fn run_simulation(
     let mut volumes: Vec<crate::viz::VolumeSnap> = Vec::new();
     let mut volume_stride = 1usize;
     let mut volume_i = 1usize;
+    let mut backend_used = if cfg.mode == SimMode::Full3D {
+        crate::euler3d_gpu::backend_label()
+    } else {
+        "CPU".into()
+    };
 
     match cfg.mode {
         SimMode::Axisymmetric => {
@@ -403,27 +468,34 @@ pub fn run_simulation(
             let mic_r = mic_r.min((r_max as f64) - 1.5 * dx as f64);
             let mic_z = mic_z.min(domain.z1 as f64 - 1.5 * dx as f64);
             let mic = [mic_r, 0.0, mic_z];
-            let mut solver = Euler3D::new(&grid, drive.clone(), muzzle_z, breech_z, mic);
+            let mut solver = crate::euler3d_gpu::Solver3D::new(
+                &grid,
+                drive.clone(),
+                muzzle_z,
+                breech_z,
+                mic,
+                &active_mask,
+            );
             if cfg.simulate_bullet {
                 solver.enable_bullet(bullet);
             }
+            let backend = solver.backend_label();
             let slice_angle = cfg.slice_angle();
-            volume_stride = crate::viz::volume_snap_stride(solver.field.w.len(), 110);
+            volume_stride = crate::viz::volume_snap_stride(solver.field().w.len(), 110);
             {
                 let mut frame = CutawayFrame::from_3d_cut_angle(
-                    &solver.field,
-                    solver.gamma,
-                    solver.t,
+                    solver.field(),
+                    solver.gamma(),
+                    solver.t(),
                     slice_angle,
                 );
                 frame.set_bullet(solver.bullet_pose());
-                volumes.push(crate::viz::VolumeSnap::from_field(
-                    &solver.field,
-                    solver.gamma,
-                    solver.t,
-                ));
+                volumes.push(
+                    crate::viz::VolumeSnap::from_field(solver.field(), solver.gamma(), solver.t())
+                        .with_blast_mask(z_blast, shell_r),
+                );
                 on_progress(Progress {
-                    t: solver.t,
+                    t: solver.t(),
                     t_end,
                     step: 0,
                     frame: Some(frame.clone()),
@@ -432,7 +504,7 @@ pub fn run_simulation(
                 });
                 frames.push(frame);
             }
-            while solver.t < t_end {
+            while solver.t() < t_end {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
@@ -441,41 +513,44 @@ pub fn run_simulation(
                         break;
                     }
                 }
-                let dt = solver.cfl_dt().min(t_end - solver.t).max(1e-12);
+                let dt = solver.cfl_dt().min(t_end - solver.t()).max(1e-12);
                 if dt < 1e-11 {
-                    return Err("axisymmetric CFL timestep collapsed".into());
+                    return Err("3D CFL timestep collapsed".into());
                 }
                 solver.step(dt)?;
                 steps += 1;
                 if steps > 250_000 {
-                    return Err("axisymmetric step limit exceeded".into());
+                    return Err("3D step limit exceeded".into());
                 }
                 if steps % 2 == 0 {
                     trace.push(
-                        solver.t,
+                        solver.t(),
                         solver.mic_pressure(),
                         solver.breech_pressure(),
                         solver.muzzle_speed(),
                     );
                 }
-                if solver.t - last_snap >= snap_every_t || solver.t >= t_end {
+                if solver.t() - last_snap >= snap_every_t || solver.t() >= t_end {
                     let mut frame = CutawayFrame::from_3d_cut_angle(
-                        &solver.field,
-                        solver.gamma,
-                        solver.t,
+                        solver.field(),
+                        solver.gamma(),
+                        solver.t(),
                         slice_angle,
                     );
                     frame.set_bullet(solver.bullet_pose());
-                    if volume_i % volume_stride == 0 || solver.t >= t_end {
-                        volumes.push(crate::viz::VolumeSnap::from_field(
-                            &solver.field,
-                            solver.gamma,
-                            solver.t,
-                        ));
+                    if volume_i % volume_stride == 0 || solver.t() >= t_end {
+                        volumes.push(
+                            crate::viz::VolumeSnap::from_field(
+                                solver.field(),
+                                solver.gamma(),
+                                solver.t(),
+                            )
+                            .with_blast_mask(z_blast, shell_r),
+                        );
                     }
                     volume_i += 1;
                     on_progress(Progress {
-                        t: solver.t,
+                        t: solver.t(),
                         t_end,
                         step: steps,
                         frame: Some(frame.clone()),
@@ -483,10 +558,10 @@ pub fn run_simulation(
                         breech_p: solver.breech_pressure(),
                     });
                     frames.push(frame);
-                    last_snap = solver.t;
+                    last_snap = solver.t();
                 } else if steps % 8 == 0 {
                     on_progress(Progress {
-                        t: solver.t,
+                        t: solver.t(),
                         t_end,
                         step: steps,
                         frame: None,
@@ -495,6 +570,7 @@ pub fn run_simulation(
                     });
                 }
             }
+            backend_used = backend;
         }
     }
 
@@ -529,7 +605,7 @@ pub fn run_simulation(
         t_end,
         wall_s: t0.elapsed().as_secs_f64(),
         notes: format!(
-            "{} | {} | dx={:.2} mm | steps={} | t={:.2} ms{slice_note}{volume_note}",
+            "{} | {} | dx={:.2} mm | steps={} | t={:.2} ms | {backend_used}{slice_note}{volume_note}",
             cfg.mode.label(),
             cfg.quality.label(),
             dx * 1000.0,
@@ -545,6 +621,17 @@ pub fn run_simulation(
             Some(std::sync::Arc::new(volumes))
         },
         solved_slice_angle_deg: cfg.slice_angle(),
+        blast_z0: if cfg.mode == SimMode::Full3D {
+            z_blast
+        } else {
+            f32::NAN
+        },
+        body_shell_r: if cfg.mode == SimMode::Full3D {
+            shell_r
+        } else {
+            0.0
+        },
+        backend: backend_used,
     })
 }
 

@@ -16,7 +16,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"CANSIM01";
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
+const VERSION_BLAST: u32 = 5;
+const VERSION_SLICE: u32 = 4;
 const VERSION_THREAD: u32 = 3;
 const VERSION_BULLET: u32 = 2;
 const VERSION_LEGACY: u32 = 1;
@@ -129,6 +131,7 @@ pub fn load_session(path: &Path) -> Result<SavedSession, String> {
         .map_err(|_| "This CanSim session is truncated.".to_string())?;
     let version = u32::from_le_bytes(ver);
     if version != VERSION
+        && version != VERSION_SLICE
         && version != VERSION_THREAD
         && version != VERSION_BULLET
         && version != VERSION_LEGACY
@@ -304,6 +307,9 @@ fn synthetic_can(name: &str, spl: f64, wall_r: f32) -> SavedCan {
         wall: Some(Arc::new(wall)),
         volumes: None,
         solved_slice_angle_deg: 0.0,
+        blast_z0: f32::NAN,
+        body_shell_r: 0.0,
+        backend: "CPU".into(),
     };
     let _ = wall_r;
     SavedCan {
@@ -396,7 +402,7 @@ fn read_session(raw: &[u8], version: u32) -> Result<SavedSession, String> {
         config.barrel_insert_m = 0.0;
         config.barrel_insert_b_m = 0.0;
     }
-    if version >= VERSION {
+    if version >= VERSION_SLICE {
         config.slice_angle_deg = crate::mesh::clamp_slice_angle_deg(cur.f32()?) as f64;
     } else {
         // Older sessions stored only the named slice. Slice 90° reopens at 90°.
@@ -555,6 +561,8 @@ fn write_result(out: &mut Vec<u8>, result: &SimResult) -> Result<(), String> {
     write_string(out, &result.notes)?;
     write_f64(out, result.mic_z);
     write_f64(out, result.mic_r);
+    write_f32(out, result.blast_z0);
+    write_f32(out, result.body_shell_r);
     write_metrics(out, &result.metrics);
     write_trace(out, &result.trace)?;
     write_mask(out, &result.preview)?;
@@ -583,6 +591,16 @@ fn read_result(cur: &mut Cursor<'_>, version: u32) -> Result<SimResult, String> 
     let notes = cur.string()?;
     let mic_z = cur.f64()?;
     let mic_r = cur.f64()?;
+    let blast_z0 = if version >= VERSION_BLAST {
+        cur.f32()?
+    } else {
+        f32::NAN
+    };
+    let body_shell_r = if version >= VERSION_BLAST {
+        cur.f32()?
+    } else {
+        0.0
+    };
     let metrics = read_metrics(cur)?;
     let trace = read_trace(cur)?;
     let preview = read_mask(cur)?;
@@ -614,6 +632,9 @@ fn read_result(cur: &mut Cursor<'_>, version: u32) -> Result<SimResult, String> 
         wall,
         volumes: None,
         solved_slice_angle_deg: 0.0,
+        blast_z0,
+        body_shell_r,
+        backend: String::new(),
     })
 }
 
@@ -937,6 +958,7 @@ fn quality_id(q: Quality) -> u8 {
         Quality::Fast => 0,
         Quality::Standard => 1,
         Quality::High => 2,
+        Quality::Ultra => 3,
     }
 }
 fn quality_from(id: u8) -> Result<Quality, String> {
@@ -944,6 +966,7 @@ fn quality_from(id: u8) -> Result<Quality, String> {
         0 => Ok(Quality::Fast),
         1 => Ok(Quality::Standard),
         2 => Ok(Quality::High),
+        3 => Ok(Quality::Ultra),
         _ => Err("This CanSim session has an invalid quality preset.".into()),
     }
 }

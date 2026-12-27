@@ -154,7 +154,7 @@ impl Default for CanSimApp {
             compare: false,
             flip: false,
             axis_override: None,
-            mode: SimMode::Axisymmetric,
+            mode: SimMode::Full3D,
             quality: Quality::Standard,
             slice: SliceMode::OpenClip,
             slice_plain: SliceMode::OpenClip,
@@ -818,7 +818,7 @@ impl CanSimApp {
         self.compare = false;
         self.flip = false;
         self.axis_override = None;
-        self.mode = SimMode::Axisymmetric;
+        self.mode = SimMode::Full3D;
         self.quality = Quality::Standard;
         self.slice = SliceMode::OpenClip;
         self.slice_plain = SliceMode::OpenClip;
@@ -1229,6 +1229,33 @@ impl CanSimApp {
             // Keep the live texture near the viewport size. Export still renders finer.
             max_field_w: 1600,
             three_panel: self.three_panel.sanitize(),
+            blast_z0: result.map(|r| r.blast_z0).unwrap_or_else(|| {
+                if self.mode == SimMode::Full3D {
+                    self.can_a
+                        .as_ref()
+                        .or(self.can_b.as_ref())
+                        .map(|can| {
+                            cansim::mesh::blast_zone_start_z(
+                                can.bbox.max[2],
+                                self.mic_mm / 1000.0,
+                            )
+                        })
+                        .unwrap_or(f32::NAN)
+                } else {
+                    f32::NAN
+                }
+            }),
+            body_shell_r: result.map(|r| r.body_shell_r).unwrap_or_else(|| {
+                if self.mode == SimMode::Full3D {
+                    self.can_a
+                        .as_ref()
+                        .or(self.can_b.as_ref())
+                        .map(|can| cansim::mesh::body_shell_radius_m(can.od))
+                        .unwrap_or(0.0)
+                } else {
+                    0.0
+                }
+            }),
         }
     }
 
@@ -1596,9 +1623,11 @@ fn solver_hint(mode: SimMode, quality: Quality, slice: SliceMode) -> String {
         (SimMode::Axisymmetric, Quality::Fast) => "quickest ranking (~seconds)",
         (SimMode::Axisymmetric, Quality::Standard) => "default balance of speed and detail",
         (SimMode::Axisymmetric, Quality::High) => "finest 2D mesh",
+        (SimMode::Axisymmetric, Quality::Ultra) => "finest 2D mesh",
         (SimMode::Full3D, Quality::Fast) => "captures asymmetric baffles and clips, coarser grid",
         (SimMode::Full3D, Quality::Standard) => "captures asymmetric baffles and clips",
         (SimMode::Full3D, Quality::High) => "captures asymmetric baffles and clips, finer 3D grid",
+        (SimMode::Full3D, Quality::Ultra) => "finest 3D grid, GPU preferred",
     };
     let slice_txt = if slice == SliceMode::AzimuthalAverage {
         " · azimuthal wall average"
@@ -1719,6 +1748,13 @@ impl eframe::App for CanSimApp {
                         } else {
                             status_pill(ui, "IDLE", TEXT_MUTED);
                         }
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(cansim::euler3d_gpu::backend_label())
+                                .size(11.0)
+                                .color(TEXT_SECONDARY),
+                        )
+                        .hover_tip("3D solve backend. Uses a GPU when a compatible adapter is present, otherwise the CPU.");
                         ui.add_space(8.0);
                         if ghost_button(ui, "? Help")
                             .hover_tip("Open the CanSim Help and Settings Guide. Esc closes it.")
@@ -2021,6 +2057,8 @@ impl eframe::App for CanSimApp {
                                             .hover_tip("2D grid cell size 0.35 mm. Default balance of speed and blast detail. Crisp CAD walls still render.");
                                         ui.selectable_value(&mut self.quality, Quality::High, Quality::High.label())
                                             .hover_tip("2D grid cell size 0.25 mm. Finest 2D mesh. Crisp CAD walls still render.");
+                                        ui.selectable_value(&mut self.quality, Quality::Ultra, Quality::Ultra.label())
+                                            .hover_tip("Finest 3D mesh. Uses the GPU when one is available, otherwise a capped CPU grid.");
                                     });
                                     field_label(ui, "View slice", "How the cutaway draws the suppressor wall.");
                                     ui.horizontal_wrapped(|ui| {
@@ -3067,11 +3105,11 @@ fn help_guide(ui: &mut egui::Ui) {
     );
     help_body(
         ui,
-        "3D is the full voxel solver. It captures asymmetric single-side clips, round ports, and helical lattices, at a coarser resolution than 2D Axi.",
+        "3D is the default full voxel solver. It captures asymmetric single-side clips, round ports, and helical lattices. Exterior air along the tube is skipped so the grid can stay finer around the baffles and muzzle blast.",
     );
     help_body(
         ui,
-        "Fast, Standard, and High set the 2D grid cell size to 0.50 mm, 0.35 mm, and 0.25 mm. Crisp CAD walls render in all three.",
+        "Fast, Standard, High, and Ultra set the grid fineness. 2D cells are 0.50 mm, 0.35 mm, 0.25 mm, and 0.22 mm. 3D uses a GPU when one is available and falls back to the CPU automatically. The header shows GPU: adapter or CPU.",
     );
     help_body(
         ui,

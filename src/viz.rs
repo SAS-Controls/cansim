@@ -13,11 +13,14 @@ pub struct VolumeSnap {
     pub t: f64,
     pub gamma: f64,
     pub solid: Vec<bool>,
+    pub active: Vec<bool>,
     pub rho: Vec<f32>,
     pub p: Vec<f32>,
     pub u: Vec<f32>,
     pub v: Vec<f32>,
     pub w: Vec<f32>,
+    pub blast_z0: f32,
+    pub body_shell_r: f32,
 }
 
 impl VolumeSnap {
@@ -48,12 +51,25 @@ impl VolumeSnap {
             t,
             gamma,
             solid: field.solid.clone(),
+            active: if field.active.len() == n {
+                field.active.clone()
+            } else {
+                vec![true; n]
+            },
             rho,
             p,
             u,
             v,
             w: wvel,
+            blast_z0: f32::NAN,
+            body_shell_r: 0.0,
         }
+    }
+
+    pub fn with_blast_mask(mut self, blast_z0: f32, body_shell_r: f32) -> Self {
+        self.blast_z0 = blast_z0;
+        self.body_shell_r = body_shell_r;
+        self
     }
 
     pub fn bytes(&self) -> usize {
@@ -66,23 +82,7 @@ impl VolumeSnap {
     }
 
     fn sample(&self, x: f32, y: f32, z: f32) -> (Prim, bool) {
-        let i = (((x - self.origin[0]) / self.dx).floor() as isize).clamp(0, self.nx as isize - 1)
-            as usize;
-        let j = (((y - self.origin[1]) / self.dx).floor() as isize).clamp(0, self.ny as isize - 1)
-            as usize;
-        let k = (((z - self.origin[2]) / self.dx).floor() as isize).clamp(0, self.nz as isize - 1)
-            as usize;
-        let id = self.idx(i, j, k);
-        (
-            Prim {
-                rho: self.rho[id] as f64,
-                u: self.u[id] as f64,
-                v: self.v[id] as f64,
-                w: self.w[id] as f64,
-                p: self.p[id] as f64,
-            },
-            self.solid[id],
-        )
+        sample_volume_trilinear(self, x, y, z)
     }
 
     /// Re-cut this snapshot onto the display plane at `angle_deg`.
@@ -178,14 +178,123 @@ impl VolumeSnap {
 }
 
 fn sample_field3(field: &crate::euler3d::Field3D, x: f64, y: f64, z: f64) -> (Prim, bool) {
-    let i = (((x - field.origin[0]) / field.dx).floor() as isize).clamp(0, field.nx as isize - 1)
-        as usize;
-    let j = (((y - field.origin[1]) / field.dx).floor() as isize).clamp(0, field.ny as isize - 1)
-        as usize;
-    let k = (((z - field.origin[2]) / field.dx).floor() as isize).clamp(0, field.nz as isize - 1)
-        as usize;
-    let id = field.idx(i, j, k);
-    (field.w[id], field.solid[id])
+    crate::euler3d::sample_field_trilinear(field, x, y, z)
+}
+
+fn sample_volume_trilinear(snap: &VolumeSnap, x: f32, y: f32, z: f32) -> (Prim, bool) {
+    let fx = (x - snap.origin[0]) / snap.dx.max(1e-8) - 0.5;
+    let fy = (y - snap.origin[1]) / snap.dx.max(1e-8) - 0.5;
+    let fz = (z - snap.origin[2]) / snap.dx.max(1e-8) - 0.5;
+    let i0 = fx.floor() as isize;
+    let j0 = fy.floor() as isize;
+    let k0 = fz.floor() as isize;
+    let tx = (fx - i0 as f32).clamp(0.0, 1.0);
+    let ty = (fy - j0 as f32).clamp(0.0, 1.0);
+    let tz = (fz - k0 as f32).clamp(0.0, 1.0);
+    let nearest = {
+        let i = (((x - snap.origin[0]) / snap.dx).floor() as isize).clamp(0, snap.nx as isize - 1)
+            as usize;
+        let j = (((y - snap.origin[1]) / snap.dx).floor() as isize).clamp(0, snap.ny as isize - 1)
+            as usize;
+        let k = (((z - snap.origin[2]) / snap.dx).floor() as isize).clamp(0, snap.nz as isize - 1)
+            as usize;
+        snap.idx(i, j, k)
+    };
+    let mut wsum = 0.0f32;
+    let mut rho = 0.0f32;
+    let mut p = 0.0f32;
+    let mut u = 0.0f32;
+    let mut v = 0.0f32;
+    let mut wvel = 0.0f32;
+    for dk in 0..2 {
+        for dj in 0..2 {
+            for di in 0..2 {
+                let i = i0 + di;
+                let j = j0 + dj;
+                let k = k0 + dk;
+                if i < 0
+                    || j < 0
+                    || k < 0
+                    || i >= snap.nx as isize
+                    || j >= snap.ny as isize
+                    || k >= snap.nz as isize
+                {
+                    continue;
+                }
+                let id = snap.idx(i as usize, j as usize, k as usize);
+                let live = snap.active.get(id).copied().unwrap_or(true);
+                if snap.solid[id] || !live {
+                    continue;
+                }
+                let wx = if di == 0 { 1.0 - tx } else { tx };
+                let wy = if dj == 0 { 1.0 - ty } else { ty };
+                let wz = if dk == 0 { 1.0 - tz } else { tz };
+                let w = wx * wy * wz;
+                if w <= 0.0 {
+                    continue;
+                }
+                wsum += w;
+                rho += snap.rho[id] * w;
+                p += snap.p[id] * w;
+                u += snap.u[id] * w;
+                v += snap.v[id] * w;
+                wvel += snap.w[id] * w;
+            }
+        }
+    }
+    let solid = snap.solid[nearest];
+    if wsum > 1.0e-6 {
+        let inv = 1.0 / wsum;
+        (
+            Prim {
+                rho: (rho * inv) as f64,
+                u: (u * inv) as f64,
+                v: (v * inv) as f64,
+                w: (wvel * inv) as f64,
+                p: (p * inv) as f64,
+            },
+            solid,
+        )
+    } else {
+        (
+            Prim {
+                rho: snap.rho[nearest] as f64,
+                u: snap.u[nearest] as f64,
+                v: snap.v[nearest] as f64,
+                w: snap.w[nearest] as f64,
+                p: snap.p[nearest] as f64,
+            },
+            solid,
+        )
+    }
+}
+
+/// Brightness of a 3D cutaway sample. Interior, CAD walls, and the muzzle jet
+/// stay at 1. Unused body exterior is 0. The blast-zone rim fades over ~10 mm.
+pub fn blast_cutaway_alpha(z: f32, r: f32, r_edge: f32, blast_z0: f32, body_shell_r: f32) -> f32 {
+    if !blast_z0.is_finite() || body_shell_r <= 0.0 {
+        return 1.0;
+    }
+    let rr = r.abs();
+    if rr <= body_shell_r {
+        return 1.0;
+    }
+    let fade = crate::mesh::BLAST_FADE_M;
+    let mut alpha = 1.0f32;
+    if z < blast_z0 {
+        alpha = 0.0;
+    } else if z < blast_z0 + fade {
+        alpha *= smoothstep01((z - blast_z0) / fade);
+    }
+    if r_edge > fade && rr > r_edge - fade {
+        alpha *= 1.0 - smoothstep01((rr - (r_edge - fade)) / fade);
+    }
+    alpha.clamp(0.0, 1.0)
+}
+
+fn smoothstep01(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// Keep 3D re-slice snapshots inside this memory budget.
@@ -405,6 +514,10 @@ pub struct SceneOverlay {
     /// Field mode for each 3-Panel slot. Defaults to Pressure, Velocity, and
     /// Schlieren so existing 3-Panel renders stay unchanged.
     pub three_panel: ThreePanelModes,
+    /// Axial start of the 3D muzzle blast zone. `NAN` disables the exterior fade.
+    pub blast_z0: f32,
+    /// Live shell radius around the tube behind `blast_z0`.
+    pub body_shell_r: f32,
 }
 
 /// Shared physical window for a pair of Compare panels.
@@ -517,6 +630,8 @@ impl Default for SceneOverlay {
             canvas: None,
             max_field_w: 0,
             three_panel: ThreePanelModes::default(),
+            blast_z0: f32::NAN,
+            body_shell_r: 0.0,
         }
     }
 }
@@ -878,11 +993,12 @@ pub fn render_scene(
             gmax,
             lo,
             hi,
+            overlay,
         );
     } else {
         paint_smooth_field(
             &mut img, frame, None, cmap, mirror, nr, pad_l, pad_t, field_w, field_h, pitch,
-            z_origin, None, v_ref, gmax, lo, hi,
+            z_origin, None, v_ref, gmax, lo, hi, overlay,
         );
         let _ = scale;
     }
@@ -1121,6 +1237,20 @@ fn mix(a: f32, b: f32, t: f32) -> f32 {
     (a * (1.0 - t) + b * t).clamp(0.0, 255.0)
 }
 
+fn fade_rgb(src: Rgb<u8>, bg: Rgb<u8>, alpha: f32) -> Rgb<u8> {
+    if alpha >= 0.999 {
+        return src;
+    }
+    if alpha <= 0.001 {
+        return bg;
+    }
+    Rgb([
+        mix(bg[0] as f32, src[0] as f32, alpha) as u8,
+        mix(bg[1] as f32, src[1] as f32, alpha) as u8,
+        mix(bg[2] as f32, src[2] as f32, alpha) as u8,
+    ])
+}
+
 fn paint_bullet(
     img: &mut RgbImage,
     frame: &CutawayFrame,
@@ -1210,6 +1340,7 @@ fn paint_smooth_field(
     gmax: f32,
     lo: f32,
     hi: f32,
+    overlay: &SceneOverlay,
 ) {
     let r_span = r_span_override.unwrap_or(nr as f32 * frame.dr);
     let rows = if mirror { 2.0 * r_span } else { r_span };
@@ -1234,7 +1365,9 @@ fn paint_smooth_field(
             };
             for (px, slot) in row.iter_mut().enumerate() {
                 let z = z_origin + (px as f32 + 0.5) * pitch;
-                *slot = display_pixel(wall, frame, &sch, z, r, pitch, nr, cmap, v_ref, lo, hi);
+                *slot = display_pixel(
+                    wall, frame, &sch, z, r, pitch, nr, cmap, v_ref, lo, hi, overlay,
+                );
             }
         });
     let img_w = img.width() as usize;
@@ -1284,9 +1417,13 @@ fn display_pixel(
     v_ref: f32,
     lo: f32,
     hi: f32,
+    overlay: &SceneOverlay,
 ) -> Rgb<u8> {
-    let fluid = fluid_color_at(frame, sch, z, r, nr, cmap, v_ref, lo, hi)
-        .unwrap_or(Rgb([0x14, 0x14, 0x14]));
+    let bg = Rgb([0x14, 0x14, 0x14]);
+    let r_edge = nr as f32 * frame.dr;
+    let alpha = blast_cutaway_alpha(z, r, r_edge, overlay.blast_z0, overlay.body_shell_r);
+    let fluid_raw = fluid_color_at(frame, sch, z, r, nr, cmap, v_ref, lo, hi).unwrap_or(bg);
+    let fluid = fade_rgb(fluid_raw, bg, alpha);
     let Some(wall) = wall else {
         if coarse_solid_at(frame, z, r, nr) {
             return Rgb([0x3A, 0x40, 0x48]);
@@ -2669,6 +2806,61 @@ mod tests {
     }
 
     #[test]
+    fn blast_fade_keeps_interior_sharp_and_clears_body_exterior() {
+        let blast_z0 = 0.160;
+        let shell = 0.022;
+        assert!((blast_cutaway_alpha(0.080, 0.010, 0.050, blast_z0, shell) - 1.0).abs() < 1e-5);
+        assert!(blast_cutaway_alpha(0.080, 0.040, 0.050, blast_z0, shell) < 0.02);
+        let mid = blast_cutaway_alpha(0.165, 0.040, 0.050, blast_z0, shell);
+        assert!(mid > 0.2 && mid < 0.8, "fade band should be partial, got {mid}");
+        assert!((blast_cutaway_alpha(0.180, 0.020, 0.050, blast_z0, shell) - 1.0).abs() < 1e-5);
+        assert!(blast_cutaway_alpha(0.180, 0.049, 0.050, blast_z0, shell) < 0.35);
+    }
+
+    #[test]
+    fn volume_trilinear_ignores_solid_and_inactive_cells() {
+        let nx = 4;
+        let ny = 4;
+        let nz = 4;
+        let n = nx * ny * nz;
+        let mut p = vec![1.0e5f32; n];
+        let mut solid = vec![false; n];
+        let mut active = vec![true; n];
+        // A solid wall and an inactive exterior cell must not pull the sample.
+        solid[(1 * ny + 1) * nx + 1] = true;
+        p[(1 * ny + 1) * nx + 1] = 9.0e5;
+        active[(1 * ny + 1) * nx + 2] = false;
+        p[(1 * ny + 1) * nx + 2] = 8.0e5;
+        p[(1 * ny + 2) * nx + 1] = 2.0e5;
+        let snap = VolumeSnap {
+            nx,
+            ny,
+            nz,
+            dx: 0.002,
+            origin: [0.0, 0.0, 0.0],
+            t: 0.0,
+            gamma: 1.4,
+            solid,
+            active,
+            rho: vec![1.2; n],
+            p,
+            u: vec![0.0; n],
+            v: vec![0.0; n],
+            w: vec![0.0; n],
+            blast_z0: f32::NAN,
+            body_shell_r: 0.0,
+        };
+        // Fluid cell beside the solid wall and inactive exterior.
+        let (prim, solid_hit) = snap.sample(0.003, 0.005, 0.003);
+        assert!(!solid_hit);
+        assert!(
+            (prim.p - 2.0e5).abs() < 2.0e4,
+            "solid/inactive neighbours must not dominate the fluid sample, p={}",
+            prim.p
+        );
+    }
+
+    #[test]
     fn three_d_slice_keeps_a_radial_half() {
         let nx = 11;
         let ny = 11;
@@ -2695,6 +2887,7 @@ mod tests {
             },
             static_solid: solid,
             bullet: vec![false; n],
+            active: vec![true; n],
             bullet_speed: 0.0,
             w: vec![crate::gas::Prim::ambient(); n],
         };

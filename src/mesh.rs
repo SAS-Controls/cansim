@@ -275,6 +275,63 @@ pub fn make_domain(can: &LoadedCan, stub: f32, exterior_z: f32, r_max: f32) -> D
     }
 }
 
+/// Radial shell kept live around the suppressor OD so side ports can vent.
+pub const BODY_SHELL_MARGIN_M: f32 = 0.007;
+/// Soft display fade from the muzzle blast zone into the unsimulated body exterior.
+pub const BLAST_FADE_M: f32 = 0.010;
+
+/// Axial station where the wide muzzle-blast exterior begins.
+///
+/// Behind this plane the 3D solver keeps only the can interior plus a thin
+/// shell. Ahead of it the domain opens to the virtual mic.
+pub fn blast_zone_start_z(muzzle_z: f32, mic_distance_m: f32) -> f32 {
+    let lead = (0.5 * mic_distance_m).max(0.020);
+    muzzle_z - lead
+}
+
+/// Live radius around the tube behind the muzzle blast zone.
+pub fn body_shell_radius_m(can_od: f32) -> f32 {
+    can_od * 0.5 + BODY_SHELL_MARGIN_M
+}
+
+/// Mark unused exterior air along the suppressor body as inactive.
+///
+/// Cells stay in the Cartesian grid so 360° re-slice still has a symmetric
+/// box, but the solver skips them and the cutaway paints them as background.
+pub fn body_exterior_active(grid: &Grid3, shell_r: f32, z_blast_start: f32) -> Vec<bool> {
+    let n = grid.nx * grid.ny * grid.nz;
+    let mut active = vec![true; n];
+    for k in 0..grid.nz {
+        for j in 0..grid.ny {
+            for i in 0..grid.nx {
+                let c = grid.center(i, j, k);
+                let r = (c[0] * c[0] + c[1] * c[1]).sqrt();
+                let id = grid.idx(i, j, k);
+                if c[2] < z_blast_start && r > shell_r && !grid.solid[id] {
+                    active[id] = false;
+                }
+            }
+        }
+    }
+    active
+}
+
+/// Approximate solved volume after the body-exterior mask, used to size `dx`.
+pub fn active_domain_volume(
+    r_max: f32,
+    z0: f32,
+    z1: f32,
+    shell_r: f32,
+    z_blast_start: f32,
+) -> f32 {
+    let z_blast = z_blast_start.clamp(z0, z1);
+    let body_len = (z_blast - z0).max(0.0);
+    let blast_len = (z1 - z_blast).max(0.0);
+    let body = std::f32::consts::PI * shell_r * shell_r * body_len;
+    let blast = (2.0 * r_max) * (2.0 * r_max) * blast_len;
+    (body + blast).max(1.0e-9)
+}
+
 /// Longest rear thread engagement CanSim will seat the stub barrel into.
 pub const BARREL_INSERT_MAX_M: f32 = 0.035;
 
@@ -994,6 +1051,53 @@ mod tests {
     use super::*;
     use crate::stl::load_stl;
     use std::path::Path;
+
+    #[test]
+    fn body_exterior_mask_keeps_tube_shell_and_muzzle_blast_zone() {
+        let can = crate::walls::synthetic_suppressor();
+        let r_max = can.od * 0.5 + 0.034;
+        let domain = make_domain(&can, 0.014, 0.040, r_max);
+        let dx = 0.0020;
+        let grid = voxelize(&can, &domain, dx, 0.0028);
+        let muzzle = can.bbox.max[2];
+        let z_blast = blast_zone_start_z(muzzle, 0.035);
+        let shell = body_shell_radius_m(can.od);
+        let active = body_exterior_active(&grid, shell, z_blast);
+        let mut inactive_body = 0usize;
+        let mut live_blast = 0usize;
+        let mut live_shell = 0usize;
+        for k in 0..grid.nz {
+            for j in 0..grid.ny {
+                for i in 0..grid.nx {
+                    let c = grid.center(i, j, k);
+                    let r = (c[0] * c[0] + c[1] * c[1]).sqrt();
+                    let id = grid.idx(i, j, k);
+                    if c[2] < z_blast && r > shell + dx && !grid.solid[id] {
+                        assert!(!active[id], "body exterior should be inactive");
+                        inactive_body += 1;
+                    }
+                    if c[2] > z_blast + dx && r > can.od * 0.5 + 0.012 && r < r_max - dx {
+                        assert!(active[id], "muzzle blast exterior must stay live");
+                        live_blast += 1;
+                    }
+                    if c[2] < z_blast && r < shell - dx && r > can.od * 0.5 + dx && !grid.solid[id]
+                    {
+                        assert!(active[id], "thin shell around the tube stays live");
+                        live_shell += 1;
+                    }
+                }
+            }
+        }
+        assert!(inactive_body > 50, "expected a large unused body exterior");
+        assert!(live_blast > 20, "muzzle blast zone missing live exterior cells");
+        assert!(live_shell > 5, "port shell around the tube was masked away");
+        let full = (2.0 * r_max) * (2.0 * r_max) * (domain.z1 - domain.z0);
+        let trimmed = active_domain_volume(r_max, domain.z0, domain.z1, shell, z_blast);
+        assert!(
+            trimmed < full,
+            "mask should drop body exterior volume, trimmed {trimmed} full {full}"
+        );
+    }
 
     #[test]
     fn v21_v22_orient_breech_and_muzzle() {
