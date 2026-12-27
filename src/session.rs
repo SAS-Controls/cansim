@@ -16,7 +16,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"CANSIM01";
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
+const VERSION_SLICE: u32 = 4;
 const VERSION_THREAD: u32 = 3;
 const VERSION_BULLET: u32 = 2;
 const VERSION_LEGACY: u32 = 1;
@@ -29,6 +30,9 @@ const MAX_WALL_CELLS: usize = 8_000_000;
 #[derive(Clone, Debug)]
 pub struct SavedSession {
     pub config: SimConfig,
+    /// Can B settings when a mixed saved comparison used a different setup.
+    /// Older files leave this empty and both cans share [`SavedSession::config`].
+    pub config_b: Option<SimConfig>,
     pub compare: bool,
     pub a: SavedCan,
     pub b: Option<SavedCan>,
@@ -129,6 +133,7 @@ pub fn load_session(path: &Path) -> Result<SavedSession, String> {
         .map_err(|_| "This CanSim session is truncated.".to_string())?;
     let version = u32::from_le_bytes(ver);
     if version != VERSION
+        && version != VERSION_SLICE
         && version != VERSION_THREAD
         && version != VERSION_BULLET
         && version != VERSION_LEGACY
@@ -233,6 +238,7 @@ fn synthetic_session(compare: bool) -> SavedSession {
             mic_angle_deg: 90.0,
             ..SimConfig::default()
         },
+        config_b: None,
         compare,
         a,
         b,
@@ -333,7 +339,13 @@ fn write_session(out: &mut Vec<u8>, session: &SavedSession) -> Result<(), String
         write_f64(out, d.breech_impulse_pa_s);
         write_f64(out, d.exit_jet_peak_mps);
     }
-    write_f32(out, session.a.barrel_insert_m.clamp(0.0, crate::mesh::BARREL_INSERT_MAX_M));
+    write_f32(
+        out,
+        session
+            .a
+            .barrel_insert_m
+            .clamp(0.0, crate::mesh::BARREL_INSERT_MAX_M),
+    );
     if session.compare {
         let insert_b = session
             .b
@@ -346,7 +358,37 @@ fn write_session(out: &mut Vec<u8>, session: &SavedSession) -> Result<(), String
         out,
         crate::mesh::clamp_slice_angle_deg(session.config.slice_angle_deg as f32),
     );
+    if session.compare {
+        match &session.config_b {
+            Some(cfg) => {
+                write_u8(out, 1);
+                write_full_config(out, cfg);
+            }
+            None => write_u8(out, 0),
+        }
+    }
     Ok(())
+}
+
+fn write_full_config(out: &mut Vec<u8>, cfg: &SimConfig) {
+    write_config(out, cfg);
+    write_u8(out, cfg.simulate_bullet as u8);
+    write_f32(
+        out,
+        (cfg.barrel_insert_m as f32).clamp(0.0, crate::mesh::BARREL_INSERT_MAX_M),
+    );
+    write_f32(
+        out,
+        crate::mesh::clamp_slice_angle_deg(cfg.slice_angle_deg as f32),
+    );
+}
+
+fn read_full_config(cur: &mut Cursor<'_>) -> Result<SimConfig, String> {
+    let mut cfg = read_config(cur)?;
+    cfg.simulate_bullet = cur.u8()? != 0;
+    cfg.barrel_insert_m = cur.f32()?.clamp(0.0, crate::mesh::BARREL_INSERT_MAX_M) as f64;
+    cfg.slice_angle_deg = crate::mesh::clamp_slice_angle_deg(cur.f32()?) as f64;
+    Ok(cfg)
 }
 
 fn read_session(raw: &[u8], version: u32) -> Result<SavedSession, String> {
@@ -392,7 +434,7 @@ fn read_session(raw: &[u8], version: u32) -> Result<SavedSession, String> {
         config.barrel_insert_m = 0.0;
         config.barrel_insert_b_m = 0.0;
     }
-    if version >= VERSION {
+    if version >= VERSION_SLICE {
         config.slice_angle_deg = crate::mesh::clamp_slice_angle_deg(cur.f32()?) as f64;
     } else {
         // Older sessions stored only the named slice. Slice 90° reopens at 90°.
@@ -401,6 +443,12 @@ fn read_session(raw: &[u8], version: u32) -> Result<SavedSession, String> {
         } else {
             0.0
         };
+    }
+    let mut config_b = None;
+    if version >= VERSION && compare {
+        if cur.u8()? != 0 {
+            config_b = Some(read_full_config(&mut cur)?);
+        }
     }
     let solved = config.slice_angle();
     a.result.solved_slice_angle_deg = solved;
@@ -412,6 +460,7 @@ fn read_session(raw: &[u8], version: u32) -> Result<SavedSession, String> {
     }
     Ok(SavedSession {
         config,
+        config_b,
         compare,
         a,
         b,
@@ -1156,6 +1205,63 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn mixed_compare_roundtrip_keeps_can_b_settings() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("cansim_selftest_mixed_compare.cansim");
+        let mut session = synthetic_session(true);
+        let mut cfg_b = session.config.clone();
+        cfg_b.ammo = AmmoPreset::Lr22Standard;
+        cfg_b.quality = crate::sim::Quality::Fast;
+        cfg_b.simulate_bullet = true;
+        session.config_b = Some(cfg_b.clone());
+        save_session(&path, &session).expect("save mixed compare");
+        let loaded = load_session(&path).expect("load mixed compare");
+        let loaded_b = loaded.config_b.expect("v5 stores Can B settings");
+        assert_eq!(loaded_b.ammo, cfg_b.ammo);
+        assert_eq!(loaded_b.quality, cfg_b.quality);
+        assert!(loaded_b.simulate_bullet);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn two_saved_sessions_load_and_compare_by_time() {
+        let dir = std::env::temp_dir();
+        let path_a = dir.join("cansim_selftest_pair_a.cansim");
+        let path_b = dir.join("cansim_selftest_pair_b.cansim");
+        let mut a = synthetic_session(false);
+        a.a.result.frames[0].t = 0.00040;
+        a.a.result.metrics.peak_spl_db = 162.4;
+        let mut b = synthetic_session(false);
+        b.config.ammo = AmmoPreset::Lr22Standard;
+        b.a.stl_name = "can_b.stl".into();
+        b.a.result.name = "can_b".into();
+        b.a.result.frames[0].t = 0.00055;
+        b.a.result.metrics.peak_spl_db = 159.1;
+        save_session(&path_a, &a).expect("save A");
+        save_session(&path_b, &b).expect("save B");
+        let loaded_a = load_session(&path_a).expect("load A");
+        let loaded_b = load_session(&path_b).expect("load B");
+        let pair = crate::compare::compare_loaded_cans(
+            loaded_a.a.stl_name.clone(),
+            loaded_a.config.clone(),
+            loaded_a.a.result.clone(),
+            loaded_b.a.stl_name.clone(),
+            loaded_b.config.clone(),
+            loaded_b.a.result.clone(),
+        );
+        assert_eq!(pair.result_a.frames.len(), 1);
+        assert_eq!(pair.result_b.frames.len(), 1);
+        let fa = crate::compare::frame_at_time(&pair.result_a, 0.00050).unwrap();
+        let fb = crate::compare::frame_at_time(&pair.result_b, 0.00050).unwrap();
+        assert!((fa.t - 0.00040).abs() < 1e-12);
+        assert!((fb.t - 0.00055).abs() < 1e-12);
+        assert!((pair.deltas.peak_spl_db + 3.3).abs() < 1e-9);
+        assert!(!pair.mismatches.is_empty());
+        let _ = fs::remove_file(&path_a);
+        let _ = fs::remove_file(&path_b);
     }
 
     #[test]

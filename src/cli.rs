@@ -166,6 +166,7 @@ fn self_test() -> Result<(), String> {
     crate::walls::self_test_six_hole_slice()?;
     crate::walls::self_test_open_seam_slice()?;
     crate::session::self_test_session()?;
+    crate::compare::self_test_compare()?;
     Ok(())
 }
 

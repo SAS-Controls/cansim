@@ -1,8 +1,8 @@
-# CanSim v0.2.18 User Guide
+# CanSim v0.2.19 User Guide
 
 How to set up CanSim, what every setting does, and how to choose between 2D and 3D and between the three quality levels.
 
-CanSim v0.2.18 · Windows 10/11 · Portable desktop app
+CanSim v0.2.19 · Windows 10/11 · Portable desktop app
 
 ## Contents
 
@@ -256,11 +256,18 @@ Use CanSim to rank designs run under identical conditions. Absolute decibel valu
 | --- | --- | --- |
 | Save Sim | .cansim | Saves a finished single or Compare run: settings, recorded frames, waveforms, metrics, and wall display. |
 | Open Sim | .cansim | Reopens a saved run for viewing and export without the original STL. Reload the STL if you want to run the simulation again. |
+| Keep Baseline | Button | Holds the current Can A result. Browse B, then Run, solves only the new STL and matches the saved frames to the live timestamp. |
+| Open 2nd Sim | .cansim | Loads a second saved run into Can B and compares it with the current baseline. |
+| Open Two Sims | Two .cansim files | Opens two saved simulations and compares them without solving again. |
+| Close Compare | Button | Leaves comparison mode and returns to the single-can view. Can A stays loaded. |
+| Stacked / Side by side | Layout toggle | Stacked places Can A above Can B. Side by side uses two columns. Both panels share the colormap and the same simulation time. |
 | MP4 / Export MP4 | H.264 .mp4 | Exports the current view as an animation, including Compare and 3-Panel, at the selected playback Speed. |
 | PNG / Export Frame (PNG) | .png | Saves the current frame. |
 | CSV / Export CSV | .csv | Saves time in seconds, microphone pressure, microphone overpressure, breech pressure, and exit velocity. |
 
 The CSV columns are `t_s`, `p_mic_Pa`, `dp_mic_Pa`, `p_breech_Pa`, and `v_exit_m_s`. Saved files from v0.2.10 and v0.2.11 reopen as gas-only runs. Sessions saved before thread detection was added reopen with the barrel flush against the rear face.
+
+Saved comparison aligns both cans by physical time `t`, even when the two runs have different frame counts. Play, Pause, step, Loop, Speed, and the timeline stay locked to that shared clock. Each panel caption shows the can name, cartridge, solver mode, quality preset, and timestamp. If cartridge, barrel length, 2D versus 3D, Fast/Standard/High, bullet, or mic placement differ, a **Settings differ** badge appears so the delta is not read as a same-setup ranking. The metrics strip shows both cans and B − A deltas for peak SPL, peak overpressure, A-weighted SEL, breech impulse, peak breech pressure, and exit jet speed.
 
 ## Command-line runs
 
