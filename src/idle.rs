@@ -65,7 +65,11 @@ pub fn should_request_repaint(activity: RepaintActivity) -> bool {
 }
 
 /// True when the rendered viewport texture must be rebuilt.
-pub fn view_cache_needs_rebuild(cached_stamp: &str, current_stamp: &str, texture_missing: bool) -> bool {
+pub fn view_cache_needs_rebuild(
+    cached_stamp: &str,
+    current_stamp: &str,
+    texture_missing: bool,
+) -> bool {
     texture_missing || cached_stamp != current_stamp
 }
 
@@ -76,8 +80,9 @@ pub fn view_cache_stamp(
     time_s: f64,
     compare: bool,
     wall_ready: bool,
+    slice_angle_deg: f32,
 ) -> String {
-    format!("{frame_idx}|{colormap}|{time_s:.6}|{compare}|{wall_ready}")
+    format!("{frame_idx}|{colormap}|{time_s:.6}|{compare}|{wall_ready}|{slice_angle_deg:.0}")
 }
 
 #[cfg(test)]
@@ -85,15 +90,7 @@ mod tests {
     use super::*;
 
     fn sample_key() -> PreviewCacheKey {
-        PreviewCacheKey::new(
-            "V22.stl",
-            false,
-            None,
-            "Open clips",
-            0.0028,
-            true,
-            0.0,
-        )
+        PreviewCacheKey::new("V22.stl", false, None, "Open clips", 0.0028, true, 0.0)
     }
 
     #[test]
@@ -103,10 +100,15 @@ mod tests {
             !PreviewCacheKey::needs_rebuild(Some(&key), &key),
             "identical preview keys must stay cached"
         );
-        let stamp = view_cache_stamp(4, "OpenFOAM Pro", 0.00042, true, true);
+        let stamp = view_cache_stamp(4, "OpenFOAM Pro", 0.00042, true, true, 0.0);
         assert!(
             !view_cache_needs_rebuild(&stamp, &stamp, false),
             "identical viewport stamps must stay cached"
+        );
+        let rotated = view_cache_stamp(4, "OpenFOAM Pro", 0.00042, true, true, 45.0);
+        assert!(
+            view_cache_needs_rebuild(&stamp, &rotated, false),
+            "slice angle changes must redraw the playback viewport"
         );
         assert!(
             !should_request_repaint(RepaintActivity::default()),
@@ -126,8 +128,8 @@ mod tests {
         assert!(PreviewCacheKey::needs_rebuild(Some(&key), &other));
         assert!(PreviewCacheKey::needs_rebuild(None, &key));
 
-        let stamp = view_cache_stamp(4, "OpenFOAM Pro", 0.00042, true, true);
-        let next = view_cache_stamp(5, "OpenFOAM Pro", 0.00050, true, true);
+        let stamp = view_cache_stamp(4, "OpenFOAM Pro", 0.00042, true, true, 0.0);
+        let next = view_cache_stamp(5, "OpenFOAM Pro", 0.00050, true, true, 0.0);
         assert!(view_cache_needs_rebuild(&stamp, &next, false));
         assert!(view_cache_needs_rebuild(&stamp, &stamp, true));
     }

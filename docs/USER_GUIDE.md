@@ -1,8 +1,8 @@
-# CanSim v0.2.18 User Guide
+# CanSim v0.2.19 User Guide
 
 How to set up CanSim, what every setting does, and how to choose between 2D and 3D and between the three quality levels.
 
-CanSim v0.2.18 · Windows 10/11 · Portable desktop app
+CanSim v0.2.19 · Windows 10/11 · Portable desktop app
 
 ## Contents
 
@@ -93,7 +93,7 @@ In Custom mode, changing Barrel does not rescale Peak, Gas T, or Decay, but it s
 | Mode | 2D Axi (default), 3D | Chooses an axisymmetric approximation or a full three-dimensional flow calculation. |
 | Quality | Fast, Standard (default), High | Sets the solver grid size. Higher quality uses smaller cells and takes longer. |
 | View slice | Open clips (default), Slice 0°, Slice 90° | Chooses how the cutaway is taken. In 2D Axi it also determines the wall shape used by the solver. |
-| Slice angle | 0–359°, in 1° steps; default 0° | Rotates the cutting plane around the bore. Shortcut buttons: 0°, 30°, 45°, 60°, 90°. |
+| Slice angle | 0–359°, in 1° steps; default 0° | Rotates the can to show different view angles. Shortcut buttons: 0°, 30°, 45°, 60°, 90°. After a 3D run, drag it during playback to re-cut the stored volume. 2D Axi needs a new Run for a new flow cut. |
 | Azimuthal avg | Off by default | Builds a 2D wall profile from samples taken all the way around the bore. Unchecking it returns to the previous slice mode. |
 | Virtual Mic: Distance | 30–300 mm; default 35 mm | Distance from the muzzle exit to the virtual microphone. |
 | Virtual Mic: Angle | 0–90°; default 90° | 0° points straight downrange into the jet; 90° is beside the muzzle. This is separate from Slice angle. |
@@ -130,7 +130,7 @@ Both modes use the same compressible Euler physics: an HLLC solver with MUSCL re
 
 ## Rotating the cutaway with Slice angle
 
-CanSim v0.2.18 has no control literally named Rotation. The rotation control is Slice angle, under 3. Solver, below View slice. It turns the cutting plane around the bore axis. It does not rotate or reorient the STL itself: use Axis to choose the bore direction and Flip Breech / Muzzle to swap the ends.
+CanSim has no control literally named Rotation. The rotation control is Slice angle, under 3. Solver, in its own panel below View slice. It turns the cutting plane around the bore axis so the can shows a different view angle. It does not rotate or reorient the STL itself: use Axis to choose the bore direction and Flip Breech / Muzzle to swap the ends.
 
 | Setting | Position of the cut |
 | --- | --- |
@@ -164,7 +164,7 @@ Moving Slice angle, or clicking one of its preset buttons, switches View slice t
 | --- | --- |
 | Before Run | The preview updates as you drag. The canvas title shows the angle, for example SLICE 30°. |
 | After a 2D Axi run | The wall preview can change, but the saved flow frames remain on the original slice. The status line asks you to re-run. Click Run to solve the new cut. |
-| After a 3D run, in the same session | CanSim re-cuts stored volume snapshots and updates the wall overlay. Microphone readings and metrics stay the same because the underlying 3D solution and microphone position do not change. |
+| After a 3D run, in the same session | CanSim re-cuts stored volume snapshots and updates the wall overlay while playback or scrubbing continues. Microphone readings and metrics stay the same because the underlying 3D solution and microphone position do not change. |
 | After reopening a saved .cansim file | The saved cut is restored, but the 3D volume snapshots are not stored in the file. To view another angle, reload the original STL and run again. |
 
 To limit memory, CanSim may store only every few 3D frames for re-slicing and then use the nearest stored snapshot. The run summary reports this, for example as "3D re-slice uses every 4 frame". If you need every displayed frame taken directly at a particular angle, set that angle before running.
@@ -174,7 +174,7 @@ To limit memory, CanSim may store only every few 3D frames for re-slicing and th
 1. **Set the bore and ends first.** Choose Axis and correct the direction with Flip Breech / Muzzle before choosing a slice angle.
 2. **Find the feature.** Drag Slice angle while watching the preview until the cut passes through the clip, port, or bypass hole. Start with the 0°, 30°, 45°, 60°, and 90° buttons, then fine-tune.
 3. **Check the opposite side.** Add or subtract 180° to inspect the opposite side. A one-sided clip appears on only one of those two sides.
-4. **Run with the intended mode.** For 2D Axi, run each literal angle you want to compare, or use Open clips for a broader approximation. For 3D, run once and then rotate through the result.
+4. **Run with the intended mode.** For 2D Axi, run each literal angle you want to compare, or use Open clips for a broader approximation. For 3D, run once and then rotate through the result during playback.
 5. **Keep comparisons consistent.** Compare A vs B applies the same Axis, flip, and Slice angle to both cans. Export both models in the same rotational orientation, or compare them in separate runs.
 
 The viewer draws one radial half of the flow and mirrors it across the bore, so the image is symmetric even when the real 3D flow differs between opposite sides. Use the opposite angle to see the other side. For a fully round suppressor, leave Slice angle at 0°.
@@ -311,4 +311,4 @@ Command-line runs detect orientation and thread depth automatically. They have n
 
 ---
 
-Based on the [CanSim v0.2.18 README and source code](https://github.com/SAS-Controls/cansim/tree/1230370).
+Based on the CanSim v0.2.19 README and source code.
