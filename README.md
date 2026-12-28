@@ -27,7 +27,8 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 - Cutaway Preview, **Open clips**, **Slice 0°**, and **Slice 90°** draw one flat cut through the true axis center, so threads, baffle throats, and the muzzle bore stay sharp on off-origin STLs
 - Single-can cutaway fills a widescreen window without stretching millimetres. The mic waveform spans the full viewport under the image
 - Smooth masked bilinear rendering with a razor-sharp STL wall overlay, so baffle cones and threads stay crisp on top of the coarse solver grid
-- **Compare A vs B** with both cans on the same ammo, barrel, mic distance, and mic angle
+- **Compare A vs B** with both cans on the same ammo, barrel, mic distance, and mic angle. Stacked and Side by side Fit both cutaways in the viewport
+- **Zoom** with Fit, `-`, `+`, a percent readout, and Ctrl+mouse wheel. Past Fit, the viewport scrolls and drags so baffles stay inspectable
 - **Saved comparison**: keep a finished can as a baseline, simulate a new STL against it, or open two `.cansim` files and play them side by side on one shared timestamp
 - **3-Panel** view that stacks three field modes at once. The slots start as Pressure, Velocity, and Schlieren, and each slot can be switched to any field mode
 - **Reset** stops a run and clears both cans so a new STL can be loaded without restarting
@@ -84,7 +85,8 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 | **Open 2nd Sim** | Load a second `.cansim` into Can B and compare it with the current baseline. |
 | **Open Two Sims** | Open two saved simulations and compare them without solving again. |
 | **Close Compare** | Leave comparison mode and return to the single-can view. Can A stays loaded. |
-| **Stacked / Side by side** | Choose the Compare layout. Stacked keeps long suppressors readable; side by side places the cutaways in two columns. |
+| **Stacked / Side by side** | Choose the Compare layout. Stacked splits the viewport so Can A and Can B both stay fully visible. Side by side places the cutaways in two columns that fit the pane. |
+| **Fit / − / + / zoom %** | Fit shows the whole cutaway, or both Compare cans. `−` and `+` zoom, the readout is relative to Fit, and Ctrl+mouse wheel zooms while the pointer is over the viewport. Past Fit, scroll or drag to pan. |
 | **Flip Breech / Muzzle** | Swap the ends if the cutaway shows the muzzle on the left. |
 | **Axis** | Auto uses the longest STL axis. X, Y, or Z forces the bore axis. |
 | **Load / Caliber** | Presets: `.22 LR` Quiet / Standard / High Velocity, `9mm` 147 gr subsonic, `9mm` 115 gr supersonic, `.300 BLK` subsonic, `5.56 NATO`, and Custom. Custom exposes peak pressure, gas temperature, blowdown time, and bore diameter. |
@@ -176,6 +178,7 @@ Both files are stored threads-up (`Z = 180` breech, `Z = 0` muzzle). CanSim flip
 
 ## Changelog
 
+- **v0.2.24** — Fine STL cuts keep short wall chords, so rotated slices no longer drop a crossing and paint vertical streaks through the chamber or outside the tube. Multi-body STLs fill each closed shell and union the solids, so overlapping baffle or clip bodies no longer cancel into criss-cross walls. The white cutaway outline follows that gray solid boundary, and the seated barrel still shows the STL thread teeth. Compare Stacked Fit splits the viewport evenly so both cans stay on screen at 1920×1080 and on shorter laptop windows. Side by side fits both columns. The view bar adds Fit, zoom out, a percent readout, zoom in, and Ctrl+mouse wheel, and a zoomed viewport scrolls and pans. The Acoustics and Backpressure strip keeps waveforms, metrics, deltas, and the Settings differ badge reachable, and it scrolls when the window is too short.
 - **v0.2.23** — After a 3D run, rotating Slice angle keeps the copper bullet on the solver's solid body. Re-slice snapshots now store the bullet nose from the same instant as the fluid, so the overlay no longer sits one step ahead of a trailing blue ghost.
 - **v0.2.22** — 3D GPU High, Ultra, and Max now target about 0.50 mm / 4.0M cells, 0.40 mm / 10.0M cells, and 0.32 mm / 18.0M cells. Fast and Standard stay on the quicker grids. CanSim reads the GPU storage-buffer limits and coarsens `dx` when a laptop or integrated adapter cannot hold the chosen grid. Large 3D submits are split and polled so a Windows DX12 run stays under the TDR timeout. Playback upsamples the 3D fluid slice and draws the crisp STL wall at the current Slice angle, including live re-slice after a run.
 - **v0.2.21** — Typing a Thread depth and pressing Enter, or dragging the Thread slider, now seats the barrel at that exact millimetre value. The cutaway no longer keeps a stale insertion from an earlier preview job, so the same 20.0 mm always draws the same barrel position whether it was reached by sliding up, sliding down, typing, or a preset.

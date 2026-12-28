@@ -1,8 +1,8 @@
-# CanSim v0.2.23 User Guide
+# CanSim v0.2.24 User Guide
 
 How to set up CanSim, what every setting does, and how to choose between 2D and 3D and between the five quality levels.
 
-CanSim v0.2.23 · Windows 10/11 · Portable desktop app
+CanSim v0.2.24 · Windows 10/11 · Portable desktop app
 
 ## Contents
 
@@ -140,7 +140,7 @@ In Custom mode, changing Barrel does not rescale Peak, Gas T, or Decay, but it s
 | Resources | Much faster and lighter. The app describes 2D Fast as a run of seconds. | Slower and uses more memory. Each can also keeps a budgeted set of snapshots, targeting 160 MB, for later re-slicing. |
 | Best use | Screening baffle count, cone angle, spacing, and blast-chamber volume. | Checking asymmetric clips, round ports, bypass holes, and helical or flow-through lattices. |
 
-Both modes use the same compressible Euler physics: an HLLC solver with MUSCL reconstruction and two-stage Runge-Kutta time stepping, plus the optional moving bullet. Neither mode is a viscous turbulence simulation. The sharp white wall outlines are drawn separately from the STL in both modes and at every quality, so a crisp outline does not mean the flow itself was calculated at that resolution.
+Both modes use the same compressible Euler physics: an HLLC solver with MUSCL reconstruction and two-stage Runge-Kutta time stepping, plus the optional moving bullet. Neither mode is a viscous turbulence simulation. The sharp white wall outlines are drawn from the STL cutaway boundary in both modes and at every quality, so a crisp outline does not mean the flow itself was calculated at that resolution. The outline follows the gray solid fill. Multi-body STLs fill each closed shell and union the solids, so overlapping baffle or clip bodies keep a single matching outline. The seated barrel still draws the STL thread teeth.
 
 ### Which mode fits the geometry
 
@@ -253,6 +253,7 @@ As a real timing reference, one 3D Standard run of a 30 × 180 mm can on a Core 
 | Timeline | Slider | Moves directly to any recorded frame. |
 | Loop | On by default | Restarts from the first frame at the end. |
 | Speed | 0.02×–4.00×; default 1.00× | Logarithmic slider; you can also type a value. Changes playback and MP4 export speed only, not the simulation. |
+| Fit / − / + | Fit is 100% | Fit shows the whole cutaway. In Compare, Stacked Fit splits the viewport so Can A and Can B both stay fully visible, including on 1366×768 and 1280×800 windows. Side by side fits both columns in the pane. − and + zoom, and the percent readout is relative to Fit. Ctrl+mouse wheel zooms while the pointer is over the viewport. Past Fit, scroll or drag to pan. |
 | OpenFOAM Pro | Default view | Gas speed in m/s with a Turbo color scale and light Schlieren contrast. |
 | Velocity (m/s) | View | Local gas speed. |
 | Mach number | View | Local gas speed divided by the local speed of sound. |
@@ -287,14 +288,14 @@ Use CanSim to rank designs run under identical conditions. Absolute decibel valu
 | Open 2nd Sim | .cansim | Loads a second saved run into Can B and compares it with the current baseline. |
 | Open Two Sims | Two .cansim files | Opens two saved simulations and compares them without solving again. |
 | Close Compare | Button | Leaves comparison mode and returns to the single-can view. Can A stays loaded. |
-| Stacked / Side by side | Layout toggle | Stacked places Can A above Can B. Side by side uses two columns. Both panels share the colormap and the same simulation time. |
+| Stacked / Side by side | Layout toggle | Stacked places Can A above Can B and Fit splits the available height evenly so both cans stay on screen together. Side by side uses two columns that fit the pane. Both panels share the colormap and the same simulation time. |
 | MP4 / Export MP4 | H.264 .mp4 | Exports the current view as an animation, including Compare and the chosen 3-Panel slots, at the selected playback Speed. |
 | PNG / Export Frame (PNG) | .png | Saves the current frame, including the chosen 3-Panel slots. |
 | CSV / Export CSV | .csv | Saves time in seconds, microphone pressure, microphone overpressure, breech pressure, and exit velocity. |
 
 The CSV columns are `t_s`, `p_mic_Pa`, `dp_mic_Pa`, `p_breech_Pa`, and `v_exit_m_s`. Saved files from v0.2.10 and v0.2.11 reopen as gas-only runs. Sessions saved before thread detection was added reopen with the barrel flush against the rear face.
 
-Saved comparison aligns both cans by physical time `t`, even when the two runs have different frame counts. Play, Pause, step, Loop, Speed, and the timeline stay locked to that shared clock. Each panel caption shows the can name, cartridge, solver mode, quality preset, and timestamp. If cartridge, barrel length, 2D versus 3D, Fast/Standard/High, bullet, or mic placement differ, a **Settings differ** badge appears so the delta is not read as a same-setup ranking. The metrics strip shows both cans and B − A deltas for peak SPL, peak overpressure, A-weighted SEL, breech impulse, peak breech pressure, and exit jet speed.
+Saved comparison aligns both cans by physical time `t`, even when the two runs have different frame counts. Play, Pause, step, Loop, Speed, and the timeline stay locked to that shared clock. Each panel caption shows the can name, cartridge, solver mode, quality preset, and timestamp. If cartridge, barrel length, 2D versus 3D, Fast/Standard/High, bullet, or mic placement differ, a **Settings differ** badge appears so the delta is not read as a same-setup ranking. The metrics strip shows both cans and B − A deltas for peak SPL, peak overpressure, A-weighted SEL, breech impulse, peak breech pressure, and exit jet speed. The Acoustics and Backpressure strip stays on screen with the waveforms, metrics, delta badges, and Settings differ badge. If the window is too short for that strip, the strip itself scrolls so nothing is left unreachable.
 
 ## Command-line runs
 
@@ -345,4 +346,4 @@ Command-line runs detect orientation and thread depth automatically. They have n
 
 ---
 
-Based on the CanSim v0.2.23 README and source code.
+Based on the CanSim v0.2.24 README and source code.
