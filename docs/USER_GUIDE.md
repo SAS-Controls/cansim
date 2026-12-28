@@ -140,7 +140,7 @@ In Custom mode, changing Barrel does not rescale Peak, Gas T, or Decay, but it s
 | Resources | Much faster and lighter. The app describes 2D Fast as a run of seconds. | Slower and uses more memory. Each can also keeps a budgeted set of snapshots, targeting 160 MB, for later re-slicing. |
 | Best use | Screening baffle count, cone angle, spacing, and blast-chamber volume. | Checking asymmetric clips, round ports, bypass holes, and helical or flow-through lattices. |
 
-Both modes use the same compressible Euler physics: an HLLC solver with MUSCL reconstruction and two-stage Runge-Kutta time stepping, plus the optional moving bullet. Neither mode is a viscous turbulence simulation. The sharp white wall outlines are drawn separately from the STL in both modes and at every quality, so a crisp outline does not mean the flow itself was calculated at that resolution.
+Both modes use the same compressible Euler physics: an HLLC solver with MUSCL reconstruction and two-stage Runge-Kutta time stepping, plus the optional moving bullet. Neither mode is a viscous turbulence simulation. The sharp white wall outlines are drawn from the STL cutaway boundary in both modes and at every quality, so a crisp outline does not mean the flow itself was calculated at that resolution. The outline follows the gray solid fill. Multi-body STLs fill each closed shell and union the solids, so overlapping baffle or clip bodies keep a single matching outline. The seated barrel still draws the STL thread teeth.
 
 ### Which mode fits the geometry
 

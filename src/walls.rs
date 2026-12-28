@@ -29,7 +29,8 @@ pub struct WallOverlay {
     pub nz: usize,
     pub nr: usize,
     pub solid: Vec<bool>,
-    /// Raster of every plane-triangle segment. Empty after a `.cansim` load.
+    /// Solid cells that touch air. Empty after a `.cansim` load, in which case
+    /// the renderer falls back to the solid-boundary test.
     pub outline: Vec<bool>,
     /// Barrel metal, distinct from the suppressor body. Empty after a legacy load.
     pub barrel: Vec<bool>,
@@ -228,12 +229,16 @@ pub fn build_wall_cutaway(
         // 0° is the X-Z plane and 90° is the Y-Z plane.
         SliceMode::Angle0 | SliceMode::Angle90 | SliceMode::OpenClip => {
             let angle = plane_angle_for(mode, angle_deg);
-            fill_plane_slice_angle(can, angle, z0, dz, dr, nz, nr, &mut solid, &mut outline);
+            fill_plane_slice_angle(can, angle, z0, dz, dr, nz, nr, &mut solid);
         }
     }
     // Exterior air is the polarity anchor. A dropped slice hit must never leave
     // the chamber solid and the outer wall empty.
     repair_slice_polarity(can, z0, dz, dr, nz, nr, &mut solid);
+    // Draw the white edge from the filled solid, not from every triangle-plane
+    // chord. Overlapping shells and coplanar CAD edges otherwise paint
+    // criss-cross lines that the gray fill does not contain.
+    outline_from_solid(&solid, nz, nr, &mut outline);
 
     WallOverlay {
         z0,
@@ -257,6 +262,10 @@ pub fn seat_wall_overlay(wall: &mut WallOverlay, can: &LoadedCan, bore_r: f32, i
     } else {
         wall.barrel.fill(false);
     }
+    // The seated barrel is a smooth cylinder, so the solid boundary loses the
+    // female thread teeth. Keep the unseated STL edges and put them back after
+    // the seated outline is rebuilt from the fill.
+    let thread_edges = wall.outline.clone();
     paint_stub(
         can,
         bore_r,
@@ -279,10 +288,50 @@ pub fn seat_wall_overlay(wall: &mut WallOverlay, can: &LoadedCan, bore_r: f32, i
         wall.nr,
         &mut wall.solid,
     );
+    outline_from_solid(&wall.solid, wall.nz, wall.nr, &mut wall.outline);
+    restore_thread_outline(wall, can, bore_r, insert_m, &thread_edges);
     let insert = crate::mesh::clamp_barrel_insert_m(insert_m);
     wall.muzzle_z = crate::mesh::barrel_muzzle_z(can, insert);
     wall.barrel_od = crate::mesh::barrel_outer_radius_m(can, bore_r);
     wall.breech_z = can.bbox.min[2];
+}
+
+/// Put the STL thread profile back on the seated barrel. Seating fills the
+/// socket with a cylinder, so these edges are the only remaining CAD teeth.
+fn restore_thread_outline(
+    wall: &mut WallOverlay,
+    can: &LoadedCan,
+    bore_r: f32,
+    insert_m: f32,
+    thread_edges: &[bool],
+) {
+    let insert = crate::mesh::clamp_barrel_insert_m(insert_m);
+    if insert <= 0.0 || thread_edges.len() != wall.outline.len() {
+        return;
+    }
+    let breech = can.bbox.min[2];
+    let mount = crate::mesh::detect_barrel_insert_m(can).max(insert);
+    let z0 = breech - wall.dz;
+    let z1 = breech + mount + wall.dz;
+    let barrel_od = crate::mesh::barrel_outer_radius_m(can, bore_r);
+    let r0 = (bore_r - wall.dr).max(0.0);
+    let r1 = barrel_od + 0.0025;
+    for iz in 0..wall.nz {
+        let z = wall.z0 + (iz as f32 + 0.5) * wall.dz;
+        if z < z0 || z > z1 {
+            continue;
+        }
+        for ir in 0..wall.nr {
+            let r = (ir as f32 + 0.5) * wall.dr;
+            if r < r0 || r > r1 {
+                continue;
+            }
+            let id = iz * wall.nr + ir;
+            if thread_edges[id] {
+                wall.outline[id] = true;
+            }
+        }
+    }
 }
 
 /// Fast 2D preview mask from the triangle cutaway, not a 3D voxel grid.
@@ -443,27 +492,179 @@ fn fill_plane_slice_angle(
     nz: usize,
     nr: usize,
     solid: &mut [bool],
-    outline: &mut [bool],
 ) {
     // Slice the true bbox/axis center. STLs are often stored in the positive
     // octant, so the plane is not the world origin.
     let (cx, cy) = axis_center(can);
     let (_n, u) = slice_plane_axes(angle_deg);
     let (ct, st) = (u[0], u[1]);
-    let segs: Vec<([f32; 2], [f32; 2])> = can
-        .tris
+    let shells = connected_shells(&can.tris);
+    if shells.len() <= 1 {
+        let tris: Vec<&Tri> = can.tris.iter().collect();
+        fill_shell_slice(&tris, cx, cy, ct, st, z0, dz, dr, nz, nr, solid);
+        return;
+    }
+    // Even-odd fill of every shell at once cancels the overlap of separate
+    // closed bodies. Slice each shell, then union the solids.
+    solid.fill(false);
+    let mut part = vec![false; solid.len()];
+    for shell in &shells {
+        part.fill(false);
+        let tris: Vec<&Tri> = shell.iter().map(|&i| &can.tris[i]).collect();
+        fill_shell_slice(&tris, cx, cy, ct, st, z0, dz, dr, nz, nr, &mut part);
+        for (dst, src) in solid.iter_mut().zip(part.iter()) {
+            *dst |= *src;
+        }
+    }
+}
+
+fn fill_shell_slice(
+    tris: &[&Tri],
+    cx: f32,
+    cy: f32,
+    ct: f32,
+    st: f32,
+    z0: f32,
+    dz: f32,
+    dr: f32,
+    nz: usize,
+    nr: usize,
+    solid: &mut [bool],
+) {
+    let segs: Vec<([f32; 2], [f32; 2])> = tris
         .par_iter()
         .filter_map(|t| {
             tri_plane_segment_angle(t, cx, cy, ct, st).and_then(|(a, b)| clip_positive_radial(a, b))
         })
         .collect();
-
     // Keep every unique segment. Loop closure is never a keep/discard test.
     let segs = dedup_slice_segments(&segs, SNAP_GAP);
-    for (a, b) in &segs {
-        raster_slice_segment(outline, nz, nr, z0, dz, dr, *a, *b);
-    }
     fill_scanline_segments(&segs, z0, dz, dr, nz, nr, solid);
+}
+
+/// Group triangles into vertex-connected shells. Suppressor STLs are often
+/// exported as a tube plus separate baffle or clip bodies.
+fn connected_shells(tris: &[Tri]) -> Vec<Vec<usize>> {
+    const WELD: f32 = 1.0e-5;
+    let mut weld = ShellWeld::new(WELD);
+    let mut tri_vert = Vec::with_capacity(tris.len());
+    for t in tris {
+        let ia = weld.intern(t.a);
+        let ib = weld.intern(t.b);
+        let ic = weld.intern(t.c);
+        tri_vert.push(ia);
+        weld.union(ia, ib);
+        weld.union(ib, ic);
+    }
+
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (ti, &v) in tri_vert.iter().enumerate() {
+        let root = weld.find(v);
+        groups.entry(root).or_default().push(ti);
+    }
+    let mut shells: Vec<Vec<usize>> = groups.into_values().collect();
+    shells.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    shells
+}
+
+struct ShellWeld {
+    weld: f32,
+    weld2: f32,
+    pts: Vec<[f32; 3]>,
+    bins: HashMap<(i32, i32, i32), Vec<usize>>,
+    parent: Vec<usize>,
+    rank: Vec<u8>,
+}
+
+impl ShellWeld {
+    fn new(weld: f32) -> Self {
+        Self {
+            weld,
+            weld2: weld * weld,
+            pts: Vec::new(),
+            bins: HashMap::new(),
+            parent: Vec::new(),
+            rank: Vec::new(),
+        }
+    }
+
+    fn intern(&mut self, p: [f32; 3]) -> usize {
+        let key = (
+            (p[0] / self.weld).floor() as i32,
+            (p[1] / self.weld).floor() as i32,
+            (p[2] / self.weld).floor() as i32,
+        );
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(ids) = self.bins.get(&(key.0 + dx, key.1 + dy, key.2 + dz)) {
+                        for &id in ids {
+                            let q = self.pts[id];
+                            let d0 = q[0] - p[0];
+                            let d1 = q[1] - p[1];
+                            let d2 = q[2] - p[2];
+                            if d0 * d0 + d1 * d1 + d2 * d2 <= self.weld2 {
+                                return id;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let id = self.pts.len();
+        self.pts.push(p);
+        self.parent.push(id);
+        self.rank.push(0);
+        self.bins.entry(key).or_default().push(id);
+        id
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            self.parent[x] = self.parent[self.parent[x]];
+            x = self.parent[x];
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let mut ra = self.find(a);
+        let mut rb = self.find(b);
+        if ra == rb {
+            return;
+        }
+        if self.rank[ra] < self.rank[rb] {
+            std::mem::swap(&mut ra, &mut rb);
+        }
+        self.parent[rb] = ra;
+        if self.rank[ra] == self.rank[rb] {
+            self.rank[ra] = self.rank[ra].saturating_add(1);
+        }
+    }
+}
+
+/// Mark solid cells that share an edge with air. This is the visible cutaway
+/// boundary. Raw slice chords include internal CAD edges and the hidden side of
+/// an overlapping shell, which do not belong on the drawing.
+fn outline_from_solid(solid: &[bool], nz: usize, nr: usize, outline: &mut [bool]) {
+    outline.fill(false);
+    for iz in 0..nz {
+        for ir in 0..nr {
+            let id = iz * nr + ir;
+            if !solid[id] {
+                continue;
+            }
+            let air = |jz: isize, jr: isize| -> bool {
+                if jz < 0 || jr < 0 || jz >= nz as isize || jr >= nr as isize {
+                    return true;
+                }
+                !solid[jz as usize * nr + jr as usize]
+            };
+            let iz = iz as isize;
+            let ir = ir as isize;
+            outline[id] = air(iz - 1, ir) || air(iz + 1, ir) || air(iz, ir - 1) || air(iz, ir + 1);
+        }
+    }
 }
 
 /// Keep the +radial half of the center plane. Folding the opposite half onto
@@ -501,30 +702,6 @@ fn clip_positive_radial(a: [f32; 2], b: [f32; 2]) -> Option<([f32; 2], [f32; 2])
         None
     } else {
         Some((mid, b))
-    }
-}
-
-fn raster_slice_segment(
-    barrier: &mut [bool],
-    nz: usize,
-    nr: usize,
-    z0: f32,
-    dz: f32,
-    dr: f32,
-    a: [f32; 2],
-    b: [f32; 2],
-) {
-    let za = a[0];
-    let zb = b[0];
-    let ra = a[1].max(0.0);
-    let rb = b[1].max(0.0);
-    let span = ((zb - za) / dz).hypot((rb - ra) / dr);
-    let steps = (span * 4.0).ceil().max(1.0) as i32;
-    for s in 0..=steps {
-        let u = s as f32 / steps as f32;
-        let z = za + u * (zb - za);
-        let r = ra + u * (rb - ra);
-        stamp_barrier(barrier, nz, nr, z0, dz, dr, z, r);
     }
 }
 
@@ -729,33 +906,6 @@ fn nearest_even_row(odd: &[bool], iz: usize) -> Option<usize> {
         }
     }
     None
-}
-
-fn stamp_barrier(
-    barrier: &mut [bool],
-    nz: usize,
-    nr: usize,
-    z0: f32,
-    dz: f32,
-    dr: f32,
-    z: f32,
-    r: f32,
-) {
-    let iz = ((z - z0) / dz).floor() as i32;
-    let ir = (r / dr).floor() as i32;
-    let reach = 0.72 * dz.max(dr);
-    for jz in (iz - 1)..=(iz + 1) {
-        for jr in (ir - 1)..=(ir + 1) {
-            if jz < 0 || jr < 0 || jz >= nz as i32 || jr >= nr as i32 {
-                continue;
-            }
-            let cz = z0 + (jz as f32 + 0.5) * dz;
-            let cr = (jr as f32 + 0.5) * dr;
-            if (cz - z).hypot(cr - r) <= reach {
-                barrier[jz as usize * nr + jr as usize] = true;
-            }
-        }
-    }
 }
 
 /// Intersect a triangle with the plane through `(cx, cy)` whose radial axis is
@@ -1992,6 +2142,145 @@ mod tests {
                     can.name
                 );
             }
+        }
+    }
+
+    fn push_box(tris: &mut Vec<Tri>, min: [f32; 3], max: [f32; 3]) {
+        let p = |x: f32, y: f32, z: f32| [x, y, z];
+        let quad = |tris: &mut Vec<Tri>, a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]| {
+            tris.push(Tri {
+                n: [0.0, 0.0, 1.0],
+                a,
+                b,
+                c,
+            });
+            tris.push(Tri {
+                n: [0.0, 0.0, 1.0],
+                a,
+                b: c,
+                c: d,
+            });
+        };
+        let (x0, y0, z0) = (min[0], min[1], min[2]);
+        let (x1, y1, z1) = (max[0], max[1], max[2]);
+        quad(tris, p(x0, y0, z0), p(x1, y0, z0), p(x1, y1, z0), p(x0, y1, z0));
+        quad(tris, p(x0, y0, z1), p(x0, y1, z1), p(x1, y1, z1), p(x1, y0, z1));
+        quad(tris, p(x0, y0, z0), p(x0, y0, z1), p(x1, y0, z1), p(x1, y0, z0));
+        quad(tris, p(x0, y1, z0), p(x1, y1, z0), p(x1, y1, z1), p(x0, y1, z1));
+        quad(tris, p(x0, y0, z0), p(x0, y1, z0), p(x0, y1, z1), p(x0, y0, z1));
+        quad(tris, p(x1, y0, z0), p(x1, y0, z1), p(x1, y1, z1), p(x1, y1, z0));
+    }
+
+    fn overlapping_shell_can() -> LoadedCan {
+        let mut tris = Vec::new();
+        // Two closed bodies that overlap on the +X side of a 0° cut.
+        push_box(&mut tris, [0.004, -0.003, 0.010], [0.012, 0.003, 0.020]);
+        push_box(&mut tris, [0.008, -0.003, 0.010], [0.016, 0.003, 0.020]);
+        LoadedCan {
+            name: "overlapping-shells".into(),
+            tris,
+            bbox: crate::stl::BBox {
+                min: [-0.020, -0.020, 0.0],
+                max: [0.020, 0.020, 0.040],
+            },
+            length: 0.040,
+            od: 0.040,
+            axis_index: 2,
+            breech_at_input_max: false,
+            flipped_by_user: false,
+            thread_cache: std::sync::OnceLock::new(),
+        }
+    }
+
+    #[test]
+    fn overlapping_shells_union_instead_of_cancelling() {
+        let can = overlapping_shell_can();
+        assert_eq!(connected_shells(&can.tris).len(), 2);
+        let wall = build_wall_overlay_angled(&can, SliceMode::Angle0, 0.0028, 0.0, 0.0);
+        let z = 0.015;
+        assert!(wall.sample(z, 0.006), "first shell must stay solid");
+        assert!(
+            wall.sample(z, 0.010),
+            "overlap of two closed shells must stay solid"
+        );
+        assert!(wall.sample(z, 0.014), "second shell must stay solid");
+        assert!(!wall.sample(z, 0.002), "air inside the first shell");
+        assert!(!wall.sample(z, 0.018), "air outside the second shell");
+        assert!(!wall.sample(z, 0.0004), "bore centre must stay air");
+    }
+
+    #[test]
+    fn seated_barrel_keeps_the_stl_thread_outline() {
+        let can = off_origin_threaded_can();
+        let insert = 0.012;
+        let wall = build_wall_overlay_angled(&can, SliceMode::Angle0, 0.0028, insert, 0.0);
+        let mut teeth = 0usize;
+        let mut z = 0.007f32;
+        while z < 0.011 {
+            let mut saw = false;
+            let mut r = 0.0032f32;
+            while r < 0.0056 {
+                if wall.outline_hit(z, r) {
+                    saw = true;
+                    break;
+                }
+                r += wall.dr;
+            }
+            if saw {
+                teeth += 1;
+            }
+            z += wall.dz;
+        }
+        assert!(
+            teeth > 12,
+            "seated barrel lost the STL thread outline, hits={teeth}"
+        );
+        // The restored teeth stay in the socket. They must not repaint baffle chords.
+        assert!(
+            !wall.outline_hit(0.055, 0.012),
+            "thread restore leaked onto the baffle interior"
+        );
+    }
+
+    #[test]
+    fn outline_follows_the_solid_boundary() {
+        let can = watertight_can();
+        for angle in [0.0, 30.0, 60.0, 90.0] {
+            let wall = build_wall_overlay_angled(&can, SliceMode::Angle0, 0.0028, 0.0, angle);
+            assert_eq!(wall.outline.len(), wall.solid.len());
+            let mut boundary = 0usize;
+            for iz in 0..wall.nz {
+                for ir in 0..wall.nr {
+                    let id = iz * wall.nr + ir;
+                    if !wall.outline[id] {
+                        continue;
+                    }
+                    assert!(
+                        wall.solid[id],
+                        "{angle}° outline left the solid fill at z-index {iz}, r-index {ir}"
+                    );
+                    let air = |jz: isize, jr: isize| -> bool {
+                        if jz < 0
+                            || jr < 0
+                            || jz >= wall.nz as isize
+                            || jr >= wall.nr as isize
+                        {
+                            return true;
+                        }
+                        !wall.solid[jz as usize * wall.nr + jr as usize]
+                    };
+                    let on_edge = air(iz as isize - 1, ir as isize)
+                        || air(iz as isize + 1, ir as isize)
+                        || air(iz as isize, ir as isize - 1)
+                        || air(iz as isize, ir as isize + 1);
+                    assert!(
+                        on_edge,
+                        "{angle}° outline painted an interior solid cell at {iz},{ir}"
+                    );
+                    boundary += 1;
+                }
+            }
+            assert!(boundary > 20, "{angle}° outline vanished");
         }
     }
 
