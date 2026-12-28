@@ -15,6 +15,9 @@ const STUB: f32 = 0.020;
 /// cannot split one wall into two crossings. 0.05 mm, enough for a 0.02 mm gap
 /// and fine enough to keep thread teeth apart.
 const SNAP_GAP: f32 = 0.00005;
+/// Drop only numerically empty segments. Fine CAD tessellations produce many
+/// real slice chords shorter than `SNAP_GAP`; those still have to cross scanlines.
+const DEGEN_SEG: f32 = 1.0e-7;
 /// Vertices closer than this to the cutting plane count as on-plane.
 const PLANE_EPS: f32 = 1.0e-7;
 
@@ -533,12 +536,17 @@ fn dist2(a: [f32; 2], b: [f32; 2]) -> f32 {
 
 /// Weld nearby endpoints and drop duplicate undirected segments.
 /// Coincident triangle edges stay in the slice; they are never chained away.
+///
+/// A fine STL can cut into chords shorter than the weld gap. Those chords are
+/// kept in their original coordinates so a scanline still sees the wall. Only
+/// numerically empty segments are discarded.
 fn dedup_slice_segments(segs: &[([f32; 2], [f32; 2])], gap: f32) -> Vec<([f32; 2], [f32; 2])> {
     let gap2 = gap * gap;
     let cell = gap.max(1.0e-6);
     let mut pts: Vec<[f32; 2]> = Vec::new();
     let mut bins: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
     let mut seen: HashSet<(usize, usize)> = HashSet::new();
+    let mut seen_short: HashSet<(i32, i32, i32, i32)> = HashSet::new();
     let mut out = Vec::with_capacity(segs.len());
 
     let key = |p: [f32; 2]| -> (i32, i32) {
@@ -563,11 +571,34 @@ fn dedup_slice_segments(segs: &[([f32; 2], [f32; 2])], gap: f32) -> Vec<([f32; 2
             bins.entry((kx, ky)).or_default().push(id);
             id
         };
+    let short_key = |a: [f32; 2], b: [f32; 2]| -> (i32, i32, i32, i32) {
+        let qa = (
+            (a[0] / DEGEN_SEG).round() as i32,
+            (a[1] / DEGEN_SEG).round() as i32,
+        );
+        let qb = (
+            (b[0] / DEGEN_SEG).round() as i32,
+            (b[1] / DEGEN_SEG).round() as i32,
+        );
+        if qa <= qb {
+            (qa.0, qa.1, qb.0, qb.1)
+        } else {
+            (qb.0, qb.1, qa.0, qa.1)
+        }
+    };
 
     for (a, b) in segs {
+        if dist2(*a, *b) <= DEGEN_SEG * DEGEN_SEG {
+            continue;
+        }
         let ia = intern(*a, &mut pts, &mut bins);
         let ib = intern(*b, &mut pts, &mut bins);
         if ia == ib {
+            // Welding would collapse a real short chord. Keep the original
+            // endpoints so the wall crossing is not lost.
+            if seen_short.insert(short_key(*a, *b)) {
+                out.push((*a, *b));
+            }
             continue;
         }
         let edge = if ia < ib { (ia, ib) } else { (ib, ia) };
@@ -622,6 +653,9 @@ fn fill_scanline_segments(
             }
         }
         hits.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        // Duplicate edges land within a few microns. Keep the gap well below
+        // thread-tooth and baffle-wall thickness so a real thin wall survives.
+        merge_close_hits(&mut hits, 8.0e-6);
         odd[iz] = hits.len() % 2 == 1;
         let mut hi = 0usize;
         let mut inside = false;
@@ -640,26 +674,61 @@ fn fill_scanline_segments(
         }
     }
 
-    // A 0.02 mm seam can land on one pixel row and leave an odd crossing count.
-    // Copy that row from the neighbouring rows so the outer shell cannot leak.
+    // A seam or a vertex-on-scanline miss can leave an odd crossing count.
+    // Copy each bad row from the nearest even row so a multi-row band cannot
+    // keep leaking just because both immediate neighbours are also odd.
     if nz >= 3 {
         let snapshot = fill.to_vec();
-        for iz in 1..nz - 1 {
+        for iz in 0..nz {
             if !odd[iz] {
                 continue;
             }
-            let src = if !odd[iz - 1] {
-                iz - 1
-            } else if !odd[iz + 1] {
-                iz + 1
-            } else {
-                iz - 1
-            };
-            let dst = iz * nr;
-            let from = src * nr;
-            fill[dst..dst + nr].copy_from_slice(&snapshot[from..from + nr]);
+            if let Some(src) = nearest_even_row(&odd, iz) {
+                let dst = iz * nr;
+                let from = src * nr;
+                fill[dst..dst + nr].copy_from_slice(&snapshot[from..from + nr]);
+            }
         }
     }
+}
+
+fn merge_close_hits(hits: &mut Vec<f32>, gap: f32) {
+    if hits.len() < 2 {
+        return;
+    }
+    let gap = gap.max(1.0e-7);
+    let mut merged = Vec::with_capacity(hits.len());
+    let mut i = 0usize;
+    while i < hits.len() {
+        let mut j = i + 1;
+        let mut sum = hits[i];
+        let mut n = 1.0f32;
+        while j < hits.len() && hits[j] - hits[j - 1] <= gap {
+            sum += hits[j];
+            n += 1.0;
+            j += 1;
+        }
+        // An even cluster is a duplicated edge: both crossings cancel.
+        // An odd cluster is one real wall with a numerical double.
+        if (j - i) % 2 == 1 {
+            merged.push(sum / n);
+        }
+        i = j;
+    }
+    *hits = merged;
+}
+
+fn nearest_even_row(odd: &[bool], iz: usize) -> Option<usize> {
+    let n = odd.len();
+    for d in 1..n {
+        if iz >= d && !odd[iz - d] {
+            return Some(iz - d);
+        }
+        if iz + d < n && !odd[iz + d] {
+            return Some(iz + d);
+        }
+    }
+    None
 }
 
 fn stamp_barrier(
@@ -1924,5 +1993,67 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn short_slice_chords_survive_endpoint_weld() {
+        // 0.02 mm is a real CAD chord and shorter than the 0.05 mm weld gap.
+        // Collapsing it used to drop the wall crossing and invert the scanline.
+        let segs = [
+            ([0.01000, 0.0120], [0.01002, 0.0120]),
+            ([0.02000, 0.0000], [0.02000, 0.0150]),
+        ];
+        let out = dedup_slice_segments(&segs, SNAP_GAP);
+        assert_eq!(out.len(), 2, "short wall chords must stay in the slice");
+        let short = out
+            .iter()
+            .any(|(a, b)| dist2(*a, *b) < SNAP_GAP * SNAP_GAP && dist2(*a, *b) > DEGEN_SEG * DEGEN_SEG);
+        assert!(short, "the sub-weld chord was discarded");
+    }
+
+    #[test]
+    fn fine_rectangle_of_short_chords_fills_without_leak() {
+        let z0 = 0.0;
+        let dz = 0.00008;
+        let dr = 0.00008;
+        let nz = 90;
+        let nr = 50;
+        let mut segs = Vec::new();
+        let step = 0.00002f32;
+        let z_lo = 0.0012f32;
+        let z_hi = 0.0056f32;
+        let r_lo = 0.0016f32;
+        let r_hi = 0.0032f32;
+        let mut z = z_lo;
+        while z < z_hi - 1.0e-7 {
+            let z2 = (z + step).min(z_hi);
+            segs.push(([z, r_lo], [z2, r_lo]));
+            segs.push(([z, r_hi], [z2, r_hi]));
+            z = z2;
+        }
+        let mut r = r_lo;
+        while r < r_hi - 1.0e-7 {
+            let r2 = (r + step).min(r_hi);
+            segs.push(([z_lo, r], [z_lo, r2]));
+            segs.push(([z_hi, r], [z_hi, r2]));
+            r = r2;
+        }
+        let segs = dedup_slice_segments(&segs, SNAP_GAP);
+        assert!(
+            segs.len() > 20,
+            "short rectangle chords were welded away: {}",
+            segs.len()
+        );
+        let mut solid = vec![false; nz * nr];
+        fill_scanline_segments(&segs, z0, dz, dr, nz, nr, &mut solid);
+        let sample = |z: f32, r: f32| {
+            let iz = ((z - z0) / dz).floor() as usize;
+            let ir = (r / dr).floor() as usize;
+            solid[iz * nr + ir]
+        };
+        assert!(sample(0.0034, 0.0024), "rectangle interior must stay solid");
+        assert!(!sample(0.0034, 0.0006), "inside the bore side must stay air");
+        assert!(!sample(0.0034, 0.0038), "outside the wall must stay air");
+        assert!(!sample(0.0004, 0.0024), "upstream of the rectangle must stay air");
     }
 }

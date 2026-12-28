@@ -176,6 +176,8 @@ pub struct CanSimApp {
     view_b_stamp: String,
     theme_ready: bool,
     help_open: bool,
+    /// Multiplier on the Fit scale. 1.0 shows the whole cutaway.
+    view_zoom: f32,
 }
 
 impl Default for CanSimApp {
@@ -260,6 +262,7 @@ impl Default for CanSimApp {
             view_b_stamp: String::new(),
             theme_ready: false,
             help_open: false,
+            view_zoom: 1.0,
         }
     }
 }
@@ -1068,6 +1071,7 @@ impl CanSimApp {
         self.saved_path = None;
         self.view_stamp.clear();
         self.view_b_stamp.clear();
+        self.view_zoom = 1.0;
         self.status = "IDLE  Drop an STL or click Browse.".into();
     }
 
@@ -2990,15 +2994,11 @@ impl eframe::App for CanSimApp {
                     .hover_tip("Elapsed time and estimated time remaining for the current solve.");
             });
 
-        let dash_h = if self.result_b.is_some() {
-            228.0
-        } else if self.result_a.is_some() {
-            // Single-can metrics stay in the bottom strip. The mic waveform
-            // moves under the cutaway so it can span the full viewport width.
-            164.0
-        } else {
-            34.0
-        };
+        let dash_h = cansim::layout::dash_panel_height(
+            ctx.screen_rect().height(),
+            self.result_b.is_some(),
+            self.result_a.is_some(),
+        );
         egui::TopBottomPanel::bottom("dash")
             .exact_height(dash_h)
             .frame(
@@ -3007,6 +3007,10 @@ impl eframe::App for CanSimApp {
                     .inner_margin(Margin::same(10.0)),
             )
             .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("dash-scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("ACOUSTICS AND BACKPRESSURE")
@@ -3037,64 +3041,82 @@ impl eframe::App for CanSimApp {
                         }
                     });
                 });
-                ui.columns(if self.result_b.is_some() { 3 } else { 2 }, |cols| {
-                    if let Some(r) = &self.result_a {
-                        let title = if self.result_b.is_some() {
-                            if self.saved_a || self.baseline_locked {
-                                "Baseline"
+                // Size columns to their content. `ui.columns` fills the panel
+                // height and clips waveforms instead of letting the dash scroll.
+                let ncol = if self.result_b.is_some() { 3usize } else { 2usize };
+                let gap = 10.0;
+                let col_w = ((ui.available_width() - gap * (ncol as f32 - 1.0)) / ncol as f32)
+                    .max(140.0);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.vertical(|ui| {
+                        ui.set_min_width(col_w);
+                        ui.set_max_width(col_w);
+                        if let Some(r) = &self.result_a {
+                            let title = if self.result_b.is_some() {
+                                if self.saved_a || self.baseline_locked {
+                                    "Baseline"
+                                } else {
+                                    "Can A"
+                                }
                             } else {
                                 "Can A"
+                            };
+                            metrics_ui(ui, title, &r.metrics);
+                            if self.result_b.is_some() {
+                                let play_t = self.current_play_t();
+                                let op: Vec<f64> =
+                                    r.trace.p_mic.iter().map(|p| *p - 101_325.0).collect();
+                                waveform_ui(ui, &r.trace.t, &op, play_t, ACCENT_LIGHT);
                             }
-                        } else {
-                            "Can A"
-                        };
-                        metrics_ui(&mut cols[0], title, &r.metrics);
-                        if self.result_b.is_some() {
+                        }
+                    });
+                    ui.vertical(|ui| {
+                        ui.set_min_width(col_w);
+                        ui.set_max_width(col_w);
+                        if let Some(r) = &self.result_b {
+                            metrics_ui(ui, "Can B", &r.metrics);
                             let play_t = self.current_play_t();
                             let op: Vec<f64> =
                                 r.trace.p_mic.iter().map(|p| *p - 101_325.0).collect();
-                            waveform_ui(&mut cols[0], &r.trace.t, &op, play_t, ACCENT_LIGHT);
+                            waveform_ui(ui, &r.trace.t, &op, play_t, ORANGE);
+                        } else if self.result_a.is_some() {
+                            ui.label(
+                                RichText::new(
+                                    "Keep Baseline and Run STL B, or Open 2nd Sim, to compare.",
+                                )
+                                .size(12.0)
+                                .color(TEXT_SECONDARY),
+                            );
                         }
-                    }
-                    if let Some(r) = &self.result_b {
-                        metrics_ui(&mut cols[1], "Can B", &r.metrics);
-                        let play_t = self.current_play_t();
-                        let op: Vec<f64> = r.trace.p_mic.iter().map(|p| *p - 101_325.0).collect();
-                        waveform_ui(&mut cols[1], &r.trace.t, &op, play_t, ORANGE);
-                        if let Some(a) = &self.result_a {
-                            let d = MetricDeltas::b_minus_a(&a.metrics, &r.metrics);
-                            cols[2].label(
-                                RichText::new("COMPARE DELTA  B - A")
-                                    .size(11.0)
-                                    .color(TEXT_MUTED)
-                                    .strong(),
-                            );
-                            delta_badge(&mut cols[2], "Peak SPL", d.peak_spl_db, "dB");
-                            delta_badge(&mut cols[2], "Peak +OP", d.peak_overpressure_pa, "Pa");
-                            delta_badge(&mut cols[2], "A-SEL", d.a_sel_db, "dB");
-                            delta_badge(
-                                &mut cols[2],
-                                "Breech impulse",
-                                d.breech_impulse_pa_s,
-                                "Pa.s",
-                            );
-                            delta_badge(&mut cols[2], "Peak breech", d.peak_breech_pa, "Pa");
-                            delta_badge(&mut cols[2], "Exit jet", d.exit_jet_peak_mps, "m/s");
-                            if let Some(badge) = mismatch_badge(&self.compare_mismatches()) {
-                                cols[2].add_space(4.0);
-                                status_pill(&mut cols[2], &badge, STATUS_WARN);
+                    });
+                    if self.result_b.is_some() {
+                        ui.vertical(|ui| {
+                            ui.set_min_width(col_w);
+                            ui.set_max_width(col_w);
+                            if let (Some(a), Some(b)) = (&self.result_a, &self.result_b) {
+                                let d = MetricDeltas::b_minus_a(&a.metrics, &b.metrics);
+                                ui.label(
+                                    RichText::new("COMPARE DELTA  B - A")
+                                        .size(11.0)
+                                        .color(TEXT_MUTED)
+                                        .strong(),
+                                );
+                                delta_badge(ui, "Peak SPL", d.peak_spl_db, "dB");
+                                delta_badge(ui, "Peak +OP", d.peak_overpressure_pa, "Pa");
+                                delta_badge(ui, "A-SEL", d.a_sel_db, "dB");
+                                delta_badge(ui, "Breech impulse", d.breech_impulse_pa_s, "Pa.s");
+                                delta_badge(ui, "Peak breech", d.peak_breech_pa, "Pa");
+                                delta_badge(ui, "Exit jet", d.exit_jet_peak_mps, "m/s");
+                                if let Some(badge) = mismatch_badge(&self.compare_mismatches()) {
+                                    ui.add_space(4.0);
+                                    status_pill(ui, &badge, STATUS_WARN);
+                                }
                             }
-                        }
-                    } else if self.result_a.is_some() {
-                        cols[1].label(
-                            RichText::new(
-                                "Keep Baseline and Run STL B, or Open 2nd Sim, to compare.",
-                            )
-                            .size(12.0)
-                            .color(TEXT_SECONDARY),
-                        );
+                        });
                     }
                 });
+                    });
             });
 
         egui::CentralPanel::default()
@@ -3107,7 +3129,7 @@ impl eframe::App for CanSimApp {
                     .inner_margin(Margin::same(6.0))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if accent_button(ui, if self.play { "Pause" } else { "Play" })
                                 .hover_tip("Play or pause the saved blast frames after a run.")
                                 .clicked()
@@ -3211,6 +3233,41 @@ impl eframe::App for CanSimApp {
                                     .hover_tip("Scrub through the saved blast frames.");
                             }
                         });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Zoom")
+                                    .size(12.0)
+                                    .color(TEXT_SECONDARY)
+                                    .strong(),
+                            )
+                            .hover_tip("Fit shows the whole cutaway. Zoom in to inspect baffles, then scroll or drag to pan. Ctrl+mouse wheel also zooms.");
+                            if ghost_button(ui, "Fit")
+                                .hover_tip("Fit the cutaway, or both Compare cans, in the viewport.")
+                                .clicked()
+                            {
+                                self.view_zoom = 1.0;
+                            }
+                            if ghost_button(ui, "-")
+                                .hover_tip("Zoom out.")
+                                .clicked()
+                            {
+                                self.view_zoom = cansim::layout::step_view_zoom(self.view_zoom, false);
+                            }
+                            ui.label(
+                                RichText::new(format!("{}%", cansim::layout::zoom_percent(self.view_zoom)))
+                                    .size(12.0)
+                                    .color(TEXT_PRIMARY)
+                                    .monospace(),
+                            )
+                            .hover_tip("Zoom relative to Fit. 100% is Fit.");
+                            if ghost_button(ui, "+")
+                                .hover_tip("Zoom in.")
+                                .clicked()
+                            {
+                                self.view_zoom = cansim::layout::step_view_zoom(self.view_zoom, true);
+                            }
+                        });
                         if let Some(badge) = mismatch_badge(&self.compare_mismatches()) {
                             ui.add_space(4.0);
                             status_pill(ui, &badge, STATUS_WARN);
@@ -3297,7 +3354,7 @@ impl eframe::App for CanSimApp {
                     });
                 ui.add_space(8.0);
 
-                Frame::none()
+                let viz = Frame::none()
                     .fill(BG_INPUT)
                     .stroke(Stroke::new(1.0_f32, BORDER))
                     .rounding(Rounding::same(8.0))
@@ -3306,8 +3363,19 @@ impl eframe::App for CanSimApp {
                         ui.set_min_width(ui.available_width());
                         ui.set_min_height(ui.available_height());
                         let pane_w = ui.available_width();
-                        egui::ScrollArea::vertical()
+                        let pane_h = ui.available_height();
+                        let view_w = pane_w;
+                        let view_h = pane_h;
+                        let zoomed = self.view_zoom > 1.001;
+                        let scroll = if zoomed {
+                            egui::ScrollArea::both()
+                        } else {
+                            egui::ScrollArea::vertical()
+                        };
+                        scroll
+                            .id_salt("viz-scroll")
                             .auto_shrink([false, false])
+                            .drag_to_scroll(zoomed)
                             .show(ui, |ui| {
                         ui.set_min_width(pane_w);
                         if self.compare && self.running && self.result_b.is_none() {
@@ -3388,7 +3456,15 @@ impl eframe::App for CanSimApp {
                             // and readable while it is queued behind Can A.
                             if self.view_tex.is_some() && self.view_b_tex.is_some() {
                                 let scale = match (&self.view_tex, &self.view_b_tex) {
-                                    (Some(a), Some(b)) => pair_fit_scale(ui, a, b, 108.0),
+                                    (Some(a), Some(b)) => pair_fit_scale(
+                                        a,
+                                        b,
+                                        pane_w,
+                                        pane_h,
+                                        CompareLayout::Stacked,
+                                        108.0,
+                                        self.view_zoom,
+                                    ),
                                     _ => 1.0,
                                 };
                                 ui.label(
@@ -3438,16 +3514,25 @@ impl eframe::App for CanSimApp {
                                     );
                                 }
                             } else if let Some(tex) = &self.preview_tex {
-                                if let Some(mm) = show_fitted_preview(ui, tex, self.wall_a.as_deref())
-                                {
+                                if let Some(mm) = show_fitted_preview(
+                                    ui,
+                                    tex,
+                                    self.wall_a.as_deref(),
+                                    pane_h,
+                                    self.view_zoom,
+                                ) {
                                     self.thread_mm_a = mm;
                                     self.thread_auto_a = false;
                                     self.preview_key_a = None;
                                 }
                                 if let Some(tex_b) = &self.preview_b_tex {
-                                    if let Some(mm) =
-                                        show_fitted_preview(ui, tex_b, self.wall_b.as_deref())
-                                    {
+                                    if let Some(mm) = show_fitted_preview(
+                                        ui,
+                                        tex_b,
+                                        self.wall_b.as_deref(),
+                                        pane_h,
+                                        self.view_zoom,
+                                    ) {
                                         self.thread_mm_b = mm;
                                         self.thread_auto_b = false;
                                         self.preview_key_b = None;
@@ -3469,7 +3554,15 @@ impl eframe::App for CanSimApp {
                             }
                             if self.compare {
                                 if let (Some(a), Some(b)) = (&self.preview_tex, &self.preview_b_tex) {
-                                    let scale = pair_fit_scale(ui, a, b, 28.0);
+                                    let scale = pair_fit_scale(
+                                        a,
+                                        b,
+                                        pane_w,
+                                        pane_h,
+                                        CompareLayout::Stacked,
+                                        28.0,
+                                        self.view_zoom,
+                                    );
                                     if let Some(mm) =
                                         show_scaled_preview(ui, a, scale, self.wall_a.as_deref())
                                     {
@@ -3486,17 +3579,26 @@ impl eframe::App for CanSimApp {
                                         self.preview_key_b = None;
                                     }
                                 } else if let Some(tex) = &self.preview_tex {
-                                    if let Some(mm) =
-                                        show_fitted_preview(ui, tex, self.wall_a.as_deref())
-                                    {
+                                    if let Some(mm) = show_fitted_preview(
+                                        ui,
+                                        tex,
+                                        self.wall_a.as_deref(),
+                                        pane_h,
+                                        self.view_zoom,
+                                    ) {
                                         self.thread_mm_a = mm;
                                         self.thread_auto_a = false;
                                         self.preview_key_a = None;
                                     }
                                 }
                             } else if let Some(tex) = &self.preview_tex {
-                                if let Some(mm) = show_fitted_preview(ui, tex, self.wall_a.as_deref())
-                                {
+                                if let Some(mm) = show_fitted_preview(
+                                    ui,
+                                    tex,
+                                    self.wall_a.as_deref(),
+                                    pane_h,
+                                    self.view_zoom,
+                                ) {
                                     self.thread_mm_a = mm;
                                     self.thread_auto_a = false;
                                     self.preview_key_a = None;
@@ -3514,11 +3616,14 @@ impl eframe::App for CanSimApp {
                                 .and_then(|r| r.wall.as_ref())
                                 .is_some()
                                 || self.wall_a.is_some();
-                            let pane_w = ui.available_width();
+                            // Fit against the viewport captured before the scroll
+                            // area. Inside the scroll area, available height can
+                            // grow with the content and would scale by width only.
+                            let pane_w = view_w;
                             let pane_h = if self.result_a.is_some() && self.result_b.is_none() {
-                                (ui.available_height() - 78.0).max(90.0)
+                                (view_h - 78.0).max(90.0)
                             } else {
-                                ui.available_height()
+                                view_h
                             };
                             let mode_key = self.view_mode_key();
                             let mut stamp = view_cache_stamp(
@@ -3660,7 +3765,19 @@ impl eframe::App for CanSimApp {
                             };
                             let pair_scale = if compare_pair {
                                 match (&self.view_tex, &self.view_b_tex) {
-                                    (Some(a), Some(b)) => pair_fit_scale(ui, a, b, 108.0),
+                                    (Some(a), Some(b)) => pair_fit_scale(
+                                        a,
+                                        b,
+                                        pane_w,
+                                        pane_h,
+                                        self.compare_layout,
+                                        if self.compare_layout == CompareLayout::SideBySide {
+                                            64.0
+                                        } else {
+                                            108.0
+                                        },
+                                        self.view_zoom,
+                                    ),
                                     _ => 1.0,
                                 }
                             } else {
@@ -3679,49 +3796,56 @@ impl eframe::App for CanSimApp {
                                 let title_b = self.compare_slot_title('B');
                                 let tex_a = self.view_tex.clone();
                                 let tex_b = self.view_b_tex.clone();
-                                ui.columns(2, |cols| {
-                                    cols[0].add(
-                                        egui::Label::new(
-                                            RichText::new(title_a)
-                                                .size(13.0)
-                                                .color(TEXT_PRIMARY)
-                                                .strong(),
-                                        )
-                                        .wrap(),
-                                    );
-                                    if let Some(tex) = &tex_a {
-                                        let width = cols[0].available_width();
-                                        show_width_image(&mut cols[0], tex, width);
-                                    }
-                                    if let Some(res) = &self.result_a {
-                                        draw_panel_footer(
-                                            &mut cols[0],
-                                            res,
-                                            footer_index(res, self.current_play_t()),
-                                            self.cmap,
-                                        );
-                                    }
-                                    cols[1].add(
-                                        egui::Label::new(
-                                            RichText::new(title_b)
-                                                .size(13.0)
-                                                .color(TEXT_PRIMARY)
-                                                .strong(),
-                                        )
-                                        .wrap(),
-                                    );
-                                    if let Some(tex) = &tex_b {
-                                        let width = cols[1].available_width();
-                                        show_width_image(&mut cols[1], tex, width);
-                                    }
-                                    if let Some(res) = &self.result_b {
-                                        draw_panel_footer(
-                                            &mut cols[1],
-                                            res,
-                                            footer_index(res, self.current_play_t()),
-                                            self.cmap,
-                                        );
-                                    }
+                                let gap = 8.0;
+                                let col_w = ((pane_w - gap) * 0.5).max(80.0);
+                                let side_scale = match (&tex_a, &tex_b) {
+                                    (Some(a), Some(b)) => pair_fit_scale(
+                                        a,
+                                        b,
+                                        pane_w,
+                                        pane_h,
+                                        CompareLayout::SideBySide,
+                                        64.0,
+                                        self.view_zoom,
+                                    ),
+                                    _ => pair_scale,
+                                };
+                                ui.horizontal_top(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    ui.vertical(|ui| {
+                                        ui.set_min_width(col_w);
+                                        ui.set_max_width(col_w);
+                                        // Keep both titles the same height so a
+                                        // wrapped caption does not drop one can.
+                                        side_by_side_title(ui, &title_a);
+                                        if let Some(tex) = &tex_a {
+                                            show_scaled_image(ui, tex, side_scale);
+                                        }
+                                        if let Some(res) = &self.result_a {
+                                            draw_panel_footer(
+                                                ui,
+                                                res,
+                                                footer_index(res, self.current_play_t()),
+                                                self.cmap,
+                                            );
+                                        }
+                                    });
+                                    ui.vertical(|ui| {
+                                        ui.set_min_width(col_w);
+                                        ui.set_max_width(col_w);
+                                        side_by_side_title(ui, &title_b);
+                                        if let Some(tex) = &tex_b {
+                                            show_scaled_image(ui, tex, side_scale);
+                                        }
+                                        if let Some(res) = &self.result_b {
+                                            draw_panel_footer(
+                                                ui,
+                                                res,
+                                                footer_index(res, self.current_play_t()),
+                                                self.cmap,
+                                            );
+                                        }
+                                    });
                                 });
                             } else if let Some(tex) = &self.view_tex {
                                 if compare_pair {
@@ -3735,7 +3859,7 @@ impl eframe::App for CanSimApp {
                                         );
                                     }
                                 } else {
-                                    show_fitted_image_in(ui, tex, panel_h);
+                                    show_fitted_image_in(ui, tex, panel_h.min(pane_h), self.view_zoom);
                                     if single_done {
                                         if let Some(res) = &self.result_a {
                                         ui.add_space(4.0);
@@ -3786,6 +3910,12 @@ impl eframe::App for CanSimApp {
                         }
                             });
                     });
+                if viz.response.contains_pointer() {
+                    let factor = ui.input(|i| i.zoom_delta());
+                    if (factor - 1.0).abs() > 0.001 {
+                        self.view_zoom = cansim::layout::apply_zoom_factor(self.view_zoom, factor);
+                    }
+                }
             });
 
         if self.help_open {
@@ -3902,7 +4032,7 @@ fn help_guide(ui: &mut egui::Ui) {
     );
     help_body(
         ui,
-        "4. After the solve, play the frames, switch views, and export an MP4, PNG, or CSV. Load STL B and enable Compare A vs B to screen two designs together.",
+        "4. After the solve, play the frames, switch views, and export an MP4, PNG, or CSV. Load STL B and enable Compare A vs B to screen two designs together. Compare Fit keeps both cans on screen. Use Fit, -, +, or Ctrl+mouse wheel to zoom, then scroll or drag to pan.",
     );
     help_body(
         ui,
@@ -4046,13 +4176,23 @@ fn draw_panel_footer(ui: &mut egui::Ui, res: &SimResult, frame_idx: usize, cmap:
     });
 }
 
-fn pair_fit_scale(ui: &egui::Ui, a: &TextureHandle, b: &TextureHandle, _chrome_h: f32) -> f32 {
-    // Fill the pane width, matching the idle cutaway preview. The compare card
-    // scrolls if the acoustics strip leaves too little height for both panels.
-    let avail_w = ui.available_width().max(1.0);
-    let w = a.size_vec2().x.max(b.size_vec2().x).max(1.0);
-    let _ = b;
-    (avail_w / w).clamp(0.05, 8.0)
+fn pair_fit_scale(
+    a: &TextureHandle,
+    b: &TextureHandle,
+    pane_w: f32,
+    pane_h: f32,
+    layout: CompareLayout,
+    chrome_h: f32,
+    zoom: f32,
+) -> f32 {
+    let img_w = a.size_vec2().x.max(b.size_vec2().x).max(1.0);
+    let img_h = a.size_vec2().y.max(b.size_vec2().y).max(1.0);
+    let layout = match layout {
+        CompareLayout::Stacked => cansim::layout::PairLayout::Stacked,
+        CompareLayout::SideBySide => cansim::layout::PairLayout::SideBySide,
+    };
+    let fit = cansim::layout::pair_fit(pane_w, pane_h, img_w, img_h, layout, chrome_h);
+    fit.scale * cansim::layout::clamp_view_zoom(zoom)
 }
 
 fn insert_mm_from_preview_click(
@@ -4083,12 +4223,15 @@ fn show_fitted_preview(
     ui: &mut egui::Ui,
     tex: &TextureHandle,
     wall: Option<&WallOverlay>,
+    max_height: f32,
+    zoom: f32,
 ) -> Option<f32> {
     let avail = ui.available_size();
     let size = tex.size_vec2();
     let scale = (avail.x / size.x.max(1.0))
-        .min(ui.available_height().max(1.0) / size.y.max(1.0))
-        .clamp(0.05, 4.0);
+        .min(max_height.max(1.0) / size.y.max(1.0))
+        .clamp(0.05, 4.0)
+        * cansim::layout::clamp_view_zoom(zoom);
     let drawn = size * scale;
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(avail.x.max(drawn.x), drawn.y),
@@ -4139,12 +4282,13 @@ fn show_scaled_preview(
     None
 }
 
-fn show_fitted_image_in(ui: &mut egui::Ui, tex: &TextureHandle, max_height: f32) {
+fn show_fitted_image_in(ui: &mut egui::Ui, tex: &TextureHandle, max_height: f32, zoom: f32) {
     let avail = ui.available_size();
     let size = tex.size_vec2();
     let scale = (avail.x / size.x.max(1.0))
         .min(max_height.max(1.0) / size.y.max(1.0))
-        .clamp(0.05, 4.0);
+        .clamp(0.05, 4.0)
+        * cansim::layout::clamp_view_zoom(zoom);
     let drawn = size * scale;
     let (rect, _) = ui.allocate_exact_size(
         egui::vec2(avail.x.max(drawn.x), drawn.y),
@@ -4160,14 +4304,22 @@ fn show_fitted_image_in(ui: &mut egui::Ui, tex: &TextureHandle, max_height: f32)
     );
 }
 
-fn show_width_image(ui: &mut egui::Ui, tex: &TextureHandle, max_width: f32) {
-    let size = tex.size_vec2();
-    let scale = (max_width / size.x.max(1.0)).clamp(0.05, 8.0);
+fn side_by_side_title(ui: &mut egui::Ui, title: &str) {
+    let top = ui.cursor().top();
     ui.add(
-        egui::Image::new(tex)
-            .fit_to_exact_size(size * scale)
-            .maintain_aspect_ratio(true),
+        egui::Label::new(
+            RichText::new(title)
+                .size(13.0)
+                .color(TEXT_PRIMARY)
+                .strong(),
+        )
+        .wrap(),
     );
+    let used = ui.cursor().top() - top;
+    let want = 36.0;
+    if used < want {
+        ui.add_space(want - used);
+    }
 }
 
 fn show_scaled_image(ui: &mut egui::Ui, tex: &TextureHandle, scale: f32) {
