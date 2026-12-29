@@ -2,7 +2,7 @@
 
 use crate::ammo::AmmoPreset;
 use crate::axi::axi_blast_conservation;
-use crate::export::{save_csv, save_mp4_with_trace, save_png, save_png_sequence};
+use crate::export::{save_csv_with_farfield, save_mp4_with_trace, save_png, save_png_sequence};
 use crate::mesh::{LoadedCan, SliceMode};
 use crate::mp4::self_test_mp4;
 use crate::sim::{
@@ -131,7 +131,7 @@ fn print_help() {
          \n\
          GUI:  CanSim\n\
          CLI:  CanSim --headless --stl can.stl [--mode 2d|3d] [--quality fast|standard|high|ultra|max]\n\
-                      [--ammo 22lr-sv] [--barrel 16] [--mic-dist 35] [--mic-angle 90] [--no-bullet] [--t-end 3.2] [--out outdir]\n\
+                      [--ammo 22lr-sv] [--barrel 16] [--mic-dist 35] [--mic-angle 90] [--no-bullet] [--bare|--no-bare] [--t-end 3.2] [--out outdir]\n\
                CanSim --e2e --out /opt/cursor/artifacts\n\
                CanSim --self-test\n\
                CanSim --compare-3d-preview --out /opt/cursor/artifacts/compare_3d_fix_preview.png\n\
@@ -221,10 +221,16 @@ fn headless(args: &[String]) -> Result<(), String> {
     }
     if let Some(te) = arg_val(args, "--t-end") {
         let ms: f64 = te.parse().map_err(|_| "bad --t-end")?;
-        cfg.t_end_override = Some((ms / 1000.0).clamp(0.0002, 0.006));
+        cfg.t_end_override = Some((ms / 1000.0).clamp(0.0002, 0.012));
     }
     if args.iter().any(|a| a == "--no-bullet") {
         cfg.simulate_bullet = false;
+    }
+    if args.iter().any(|a| a == "--no-bare") {
+        cfg.include_bare_baseline = false;
+    }
+    if args.iter().any(|a| a == "--bare") {
+        cfg.include_bare_baseline = true;
     }
     if let Some(s) = arg_val(args, "--slice") {
         cfg.slice = match s {
@@ -271,7 +277,8 @@ fn headless(args: &[String]) -> Result<(), String> {
 }
 
 fn dump_result(result: &crate::sim::SimResult, out: &Path) -> Result<(), String> {
-    save_csv(&result.trace, &out.join("waveform.csv")).map_err(|e| e.to_string())?;
+    save_csv_with_farfield(&result.trace, Some(result), &out.join("waveform.csv"))
+        .map_err(|e| e.to_string())?;
     if let Some(last) = result.frames.last() {
         let overlay = scene_overlay(result, &result.name);
         let img = render_scene(last, ColorMap::OpenFoamPro, true, &overlay);
@@ -330,11 +337,45 @@ fn print_metrics(result: &crate::sim::SimResult) {
         m.peak_swing_pa, m.peak_swing_db
     );
     println!("A-weighted SEL     {:.1} dB", m.a_sel_db);
+    println!("A-weighted peak    {:.1} dB(A)", m.peak_a_db);
     println!("exit jet peak      {:.1} m/s", m.exit_jet_peak_mps);
     println!(
         "breech impulse     {:.3} Pa·s   peak {:.0} Pa",
         m.breech_impulse_pa_s, m.peak_breech_pa
     );
+    let f = &result.farfield;
+    println!(
+        "1 m  90°           {:.1} dB SPL   {:.1} dB(A) peak   SEL {:.1} dB",
+        f.mic_1m.peak_spl_db, f.mic_1m.peak_a_db, f.mic_1m.a_sel_db
+    );
+    println!(
+        "shooter's ear      {:.1} dB SPL   {:.1} dB(A) peak   SEL {:.1} dB",
+        f.mic_ear.peak_spl_db, f.mic_ear.peak_a_db, f.mic_ear.a_sel_db
+    );
+    println!(
+        "ear station        {:.0} mm behind exit, {:.0} mm off bore",
+        f.ear_behind_exit_m * 1000.0,
+        f.ear_lateral_m * 1000.0
+    );
+    if f.too_short {
+        println!("WARNING: {}", f.warning);
+    }
+    if let (Some(bare), Some(d)) = (&result.bare, &result.bare_delta) {
+        println!(
+            "bare 1 m           {:.1} dB SPL   {:.1} dB(A){}",
+            bare.farfield.mic_1m.peak_spl_db,
+            bare.farfield.mic_1m.peak_a_db,
+            if bare.from_cache { "   (cached)" } else { "" }
+        );
+        println!(
+            "bare ear           {:.1} dB SPL   {:.1} dB(A)",
+            bare.farfield.mic_ear.peak_spl_db, bare.farfield.mic_ear.peak_a_db
+        );
+        println!(
+            "quieter than bare  1 m {:+.1} dB / {:+.1} dB(A)    ear {:+.1} dB / {:+.1} dB(A)",
+            d.m1_spl_db, d.m1_a_db, d.ear_spl_db, d.ear_a_db
+        );
+    }
 }
 
 pub fn e2e(out: &Path) -> Result<(), String> {
@@ -420,8 +461,10 @@ pub fn e2e(out: &Path) -> Result<(), String> {
         |_, _| {},
     )
     .map_err(|e| e.to_string())?;
-    save_csv(&cmp.a.trace, &out.join("v21_waveform.csv")).map_err(|e| e.to_string())?;
-    save_csv(&cmp.b.trace, &out.join("v22_waveform.csv")).map_err(|e| e.to_string())?;
+    save_csv_with_farfield(&cmp.a.trace, Some(&cmp.a), &out.join("v21_waveform.csv"))
+        .map_err(|e| e.to_string())?;
+    save_csv_with_farfield(&cmp.b.trace, Some(&cmp.b), &out.join("v22_waveform.csv"))
+        .map_err(|e| e.to_string())?;
 
     // 3D draft on both cans, shorter window, just to prove the 3D path.
     cfg.mode = SimMode::Full3D;

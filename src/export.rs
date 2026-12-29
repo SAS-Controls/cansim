@@ -245,25 +245,120 @@ fn blit(dst: &mut RgbImage, src: &RgbImage, x0: u32, y0: u32) {
 }
 
 pub fn save_csv(trace: &Trace, path: &Path) -> io::Result<()> {
+    save_csv_with_farfield(trace, None, path)
+}
+
+pub fn save_csv_with_farfield(
+    trace: &Trace,
+    result: Option<&crate::sim::SimResult>,
+    path: &Path,
+) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
             fs::create_dir_all(dir)?;
         }
     }
     let mut f = File::create(path)?;
-    writeln!(f, "t_s,p_mic_Pa,dp_mic_Pa,p_breech_Pa,v_exit_m_s")?;
+    writeln!(
+        f,
+        "t_s,p_mic_Pa,dp_mic_Pa,p_breech_Pa,v_exit_m_s,p_1m_Pa,p_ear_Pa"
+    )?;
+    let far = result.map(|r| &r.farfield);
     for i in 0..trace.t.len() {
+        let t = trace.t[i];
+        let p1 = far
+            .map(|ff| interp_far(&ff.mic_1m.t, &ff.mic_1m.p, t))
+            .unwrap_or(crate::gas::P_AMB);
+        let pe = far
+            .map(|ff| interp_far(&ff.mic_ear.t, &ff.mic_ear.p, t))
+            .unwrap_or(crate::gas::P_AMB);
         writeln!(
             f,
-            "{:.8e},{:.6},{:.6},{:.6},{:.4}",
-            trace.t[i],
+            "{:.8e},{:.6},{:.6},{:.6},{:.4},{:.6},{:.6}",
+            t,
             trace.p_mic[i],
             trace.p_mic[i] - crate::gas::P_AMB,
             trace.p_breech[i],
-            trace.v_exit[i]
+            trace.v_exit[i],
+            p1,
+            pe
         )?;
     }
+    if let Some(result) = result {
+        writeln!(f)?;
+        writeln!(f, "metric,near,far_1m,shooter_ear")?;
+        writeln!(
+            f,
+            "peak_spl_db,{:.3},{:.3},{:.3}",
+            result.metrics.peak_spl_db,
+            result.farfield.mic_1m.peak_spl_db,
+            result.farfield.mic_ear.peak_spl_db
+        )?;
+        writeln!(
+            f,
+            "peak_a_db,{:.3},{:.3},{:.3}",
+            result.metrics.peak_a_db,
+            result.farfield.mic_1m.peak_a_db,
+            result.farfield.mic_ear.peak_a_db
+        )?;
+        writeln!(
+            f,
+            "a_sel_db,{:.3},{:.3},{:.3}",
+            result.metrics.a_sel_db,
+            result.farfield.mic_1m.a_sel_db,
+            result.farfield.mic_ear.a_sel_db
+        )?;
+        if let (Some(bare), Some(d)) = (&result.bare, &result.bare_delta) {
+            writeln!(f)?;
+            writeln!(f, "bare_baseline,near,far_1m,shooter_ear")?;
+            writeln!(
+                f,
+                "bare_peak_spl_db,{:.3},{:.3},{:.3}",
+                bare.metrics.peak_spl_db,
+                bare.farfield.mic_1m.peak_spl_db,
+                bare.farfield.mic_ear.peak_spl_db
+            )?;
+            writeln!(
+                f,
+                "bare_peak_a_db,{:.3},{:.3},{:.3}",
+                bare.metrics.peak_a_db,
+                bare.farfield.mic_1m.peak_a_db,
+                bare.farfield.mic_ear.peak_a_db
+            )?;
+            writeln!(
+                f,
+                "quieter_than_bare_spl_db,{:.3},{:.3},{:.3}",
+                d.near_spl_db, d.m1_spl_db, d.ear_spl_db
+            )?;
+            writeln!(
+                f,
+                "quieter_than_bare_a_db,{:.3},{:.3},{:.3}",
+                d.near_a_db, d.m1_a_db, d.ear_a_db
+            )?;
+        }
+        if result.farfield.too_short {
+            writeln!(f, "warning,{}", result.farfield.warning.replace(',', ";"))?;
+        }
+    }
     Ok(())
+}
+
+fn interp_far(t: &[f64], p: &[f64], ti: f64) -> f64 {
+    if t.is_empty() || p.is_empty() {
+        return crate::gas::P_AMB;
+    }
+    if ti <= t[0] {
+        return p[0];
+    }
+    if ti >= *t.last().unwrap() {
+        return *p.last().unwrap();
+    }
+    let mut j = 0usize;
+    while j + 1 < t.len() && t[j + 1] < ti {
+        j += 1;
+    }
+    let u = ((ti - t[j]) / (t[j + 1] - t[j]).max(1e-12)).clamp(0.0, 1.0);
+    p[j] * (1.0 - u) + p[j + 1] * u
 }
 
 #[cfg(test)]

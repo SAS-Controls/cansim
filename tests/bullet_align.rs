@@ -263,6 +263,9 @@ fn result_with(frames: Vec<CutawayFrame>, volumes: Vec<VolumeSnap>) -> SimResult
         blast_z0: f32::NAN,
         body_shell_r: 0.0,
         backend: "CPU".into(),
+        farfield: cansim::farfield::FarFieldReport::default(),
+        bare: None,
+        bare_delta: None,
     }
 }
 

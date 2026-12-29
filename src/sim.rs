@@ -2,6 +2,11 @@
 
 use crate::ammo::{AmmoPreset, BlastDrive};
 use crate::axi::AxiSolver;
+use crate::baseline::{BareBaseline, BareDelta};
+use crate::farfield::{
+    blast_surface, propagate_run, sample_surface_3d, sample_surface_axi, FarFieldReport,
+    SurfaceHistory, SurfacePanel,
+};
 use crate::mesh::{
     extract_cutaway_angled, make_domain, plane_angle_for, voxelize, LoadedCan, OrientOptions,
     SliceMode,
@@ -73,6 +78,8 @@ pub struct SimConfig {
     pub barrel_insert_m: f64,
     /// Can B thread engagement in Compare. Negative means auto-detect.
     pub barrel_insert_b_m: f64,
+    /// Solve or attach a cached bare-muzzle baseline with the same load.
+    pub include_bare_baseline: bool,
 }
 
 impl Default for SimConfig {
@@ -93,6 +100,7 @@ impl Default for SimConfig {
             simulate_bullet: true,
             barrel_insert_m: -1.0,
             barrel_insert_b_m: -1.0,
+            include_bare_baseline: true,
         }
     }
 }
@@ -137,6 +145,12 @@ pub struct SimResult {
     pub body_shell_r: f32,
     /// `GPU: <adapter>` or `CPU`.
     pub backend: String,
+    /// Kirchhoff far-field levels at 1 m and the shooter's ear.
+    pub farfield: FarFieldReport,
+    /// Bare-muzzle baseline for this load, when requested.
+    pub bare: Option<BareBaseline>,
+    /// Quieter-than-bare deltas. Positive means this can is quieter.
+    pub bare_delta: Option<BareDelta>,
 }
 
 impl SimResult {
@@ -350,14 +364,31 @@ pub fn run_simulation(
     path: &Path,
     cfg: &SimConfig,
     stop: Arc<AtomicBool>,
+    on_progress: impl FnMut(Progress),
+) -> Result<SimResult, String> {
+    let can = load_can(path, &cfg.orient)?;
+    let mut result = run_simulation_can(&can, cfg, stop.clone(), on_progress, can.length as f64)?;
+    if cfg.include_bare_baseline {
+        attach_bare_baseline(&mut result, cfg, stop)?;
+    }
+    Ok(result)
+}
+
+/// Solve a can that is already loaded. `exit_ahead_of_bare_muzzle_m` is the
+/// can length for a suppressor and 0 for a bare muzzle, so the ear stays
+/// fixed on the rifle.
+pub fn run_simulation_can(
+    can: &LoadedCan,
+    cfg: &SimConfig,
+    stop: Arc<AtomicBool>,
     mut on_progress: impl FnMut(Progress),
+    exit_ahead_of_bare_muzzle_m: f64,
 ) -> Result<SimResult, String> {
     let t0 = Instant::now();
-    let can = load_can(path, &cfg.orient)?;
     let drive = cfg.drive();
-    let preview = preview_can(&can, cfg);
+    let preview = preview_can(can, cfg);
     let muzzle_z = can.bbox.max[2] as f64;
-    let insert_m = crate::mesh::resolve_barrel_insert_m(&can, cfg.barrel_insert_m);
+    let insert_m = crate::mesh::resolve_barrel_insert_m(can, cfg.barrel_insert_m);
     // Barrel muzzle, blast-chamber inlet, and bullet start sit at the end of the threads.
     let breech_z = crate::mesh::barrel_muzzle_z(&can, insert_m) as f64;
     let (mic_z, mic_r) = mic_zr(cfg, muzzle_z);
@@ -438,7 +469,7 @@ pub fn run_simulation(
         return Err("3D solid mask inverted: domain corner is not fluid".into());
     }
     let path_m = (can.length + stub + exterior) as f64;
-    let t_end = cfg.t_end_override.unwrap_or_else(|| {
+    let mut t_end = cfg.t_end_override.unwrap_or_else(|| {
         let base = drive.t_end(path_m);
         if cfg.simulate_bullet {
             (base + bullet.uncork_time()).min(0.0045)
@@ -446,7 +477,29 @@ pub fn run_simulation(
             base
         }
     });
+    // Keep solving until the blast has crossed the Kirchhoff surface.
+    let c_amb = crate::farfield::c_amb();
+    let r_surf = (r_max as f64 - (3.0 * dx as f64).max(0.004)).max(0.012);
+    let uncork = if cfg.simulate_bullet {
+        bullet.uncork_time()
+    } else {
+        0.0
+    };
+    let surface_need = uncork + (r_surf + 0.040) / c_amb + 2.4 * drive.tau_s;
+    if t_end < surface_need {
+        t_end = surface_need.min(0.008);
+    }
     let snap_every_t = t_end / 100.0;
+    let (surf_panels, surf_r, surf_z0, surf_z1) = blast_surface(
+        muzzle_z,
+        r_max as f64,
+        domain.z0 as f64,
+        domain.z1 as f64,
+        dx as f64,
+        cfg.mode == SimMode::Axisymmetric,
+    );
+    let mut surf_hist = SurfaceHistory::default();
+    let record_dt = 1.0 / 48_000.0;
 
     let mut frames = Vec::new();
     let mut trace = Trace::default();
@@ -475,6 +528,7 @@ pub fn run_simulation(
             {
                 let mut frame = CutawayFrame::from_axi(&solver.field, solver.gamma, solver.t);
                 frame.set_bullet(solver.bullet_pose());
+                record_axi(&solver.field, &surf_panels, solver.t, &mut surf_hist);
                 on_progress(Progress {
                     t: solver.t,
                     t_end,
@@ -500,7 +554,7 @@ pub fn run_simulation(
                 }
                 solver.step(dt)?;
                 steps += 1;
-                if steps > 250_000 {
+                if steps > 400_000 {
                     return Err("axisymmetric step limit exceeded".into());
                 }
                 if steps % 4 == 0 {
@@ -510,6 +564,9 @@ pub fn run_simulation(
                         solver.breech_pressure(),
                         solver.muzzle_speed(),
                     );
+                }
+                if surf_hist.t.last().copied().unwrap_or(-1.0) + record_dt <= solver.t {
+                    record_axi(&solver.field, &surf_panels, solver.t, &mut surf_hist);
                 }
                 if solver.t - last_snap >= snap_every_t || solver.t >= t_end {
                     let mut frame = CutawayFrame::from_axi(&solver.field, solver.gamma, solver.t);
@@ -556,6 +613,7 @@ pub fn run_simulation(
             volume_stride = crate::viz::volume_snap_stride(solver.field().w.len(), 110);
             {
                 solver.sync_host_field();
+                record_3d(solver.field(), &surf_panels, solver.t(), &mut surf_hist);
                 let mut frame = CutawayFrame::from_3d_cut_angle(
                     solver.field(),
                     solver.gamma(),
@@ -593,7 +651,7 @@ pub fn run_simulation(
                 }
                 solver.step(dt)?;
                 steps += 1;
-                if steps > 250_000 {
+                if steps > 400_000 {
                     return Err("3D step limit exceeded".into());
                 }
                 if steps % 2 == 0 {
@@ -603,6 +661,10 @@ pub fn run_simulation(
                         solver.breech_pressure(),
                         solver.muzzle_speed(),
                     );
+                }
+                if surf_hist.t.last().copied().unwrap_or(-1.0) + record_dt <= solver.t() {
+                    solver.sync_host_field();
+                    record_3d(solver.field(), &surf_panels, solver.t(), &mut surf_hist);
                 }
                 if solver.t() - last_snap >= snap_every_t || solver.t() >= t_end {
                     solver.sync_host_field();
@@ -650,6 +712,10 @@ pub fn run_simulation(
         }
     }
 
+    if surf_hist.t.is_empty() {
+        return Err("far-field surface recorded no samples".into());
+    }
+
     if trace.t.is_empty() {
         return Err("simulation produced no samples".into());
     }
@@ -672,7 +738,7 @@ pub fn run_simulation(
         String::new()
     };
     Ok(SimResult {
-        name: can.name,
+        name: can.name.clone(),
         frames,
         preview,
         trace,
@@ -708,7 +774,51 @@ pub fn run_simulation(
             0.0
         },
         backend: backend_used,
+        farfield: {
+            propagate_run(
+                &surf_panels,
+                &surf_hist,
+                muzzle_z,
+                cfg.barrel_in,
+                exit_ahead_of_bare_muzzle_m,
+                surf_r,
+                surf_z0,
+                surf_z1,
+            )
+        },
+        bare: None,
+        bare_delta: None,
     })
+}
+
+fn record_axi(field: &crate::axi::Field2D, panels: &[SurfacePanel], t: f64, hist: &mut SurfaceHistory) {
+    let (p, un) = sample_surface_axi(field, panels);
+    hist.push(t, p, un);
+}
+
+fn record_3d(
+    field: &crate::euler3d::Field3D,
+    panels: &[SurfacePanel],
+    t: f64,
+    hist: &mut SurfaceHistory,
+) {
+    let (p, un) = sample_surface_3d(field, panels);
+    hist.push(t, p, un);
+}
+
+fn attach_bare_baseline(
+    result: &mut SimResult,
+    cfg: &SimConfig,
+    stop: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let bare = crate::baseline::bare_baseline(cfg, stop, |_| {})?;
+    result.bare_delta = Some(BareDelta::from_pair(
+        &result.metrics,
+        &result.farfield,
+        &bare,
+    ));
+    result.bare = Some(bare);
+    Ok(())
 }
 
 pub fn run_compare(
