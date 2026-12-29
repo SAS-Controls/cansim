@@ -12,9 +12,9 @@ It ships as one file, `CanSim.exe`. There is no Docker, no OpenFOAM install, no 
 
 The solver is a compressible Euler blast model with a moving bullet, on by default. A rigid caliber-sized bullet travels down the bore, plugs each baffle hole as it passes, and pushes a precursor wave ahead of the nose. High-pressure gas trails the bullet once its base clears the barrel stub. Uncheck **Simulate bullet** for a gas-only run that matches older CanSim versions.
 
-![v0.2.22 cutaway preview with the barrel seated in the rear threads](docs/screenshots/cansim_v0222_preview.png)
+![v0.2.25 cutaway preview with 2D Axi Fast and Bare-muzzle baseline checked](docs/screenshots/cansim_v0225_preview.png)
 
-*v0.2.22 cutaway preview. The left sidebar shows the full **5/8×24** label and the Quality row **Fast / Standard / High / Ultra / Max**. Thread reads the seated depth, and Slice 90° is selected.*
+*v0.2.25 cutaway preview. Mode is **2D Axi**, Quality is **Fast**, and **Bare-muzzle baseline** is checked under Virtual Mic. Thread reads the seated depth.*
 
 ## Key features
 
@@ -51,9 +51,13 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 
 *Slice angle sits in its own Solver panel. The 45° shortcut rotates the cutaway, and the caption reports the active angle.*
 
-![Finished Compare run with B minus A deltas](docs/screenshots/cansim_v0220_compare_done.png)
+![Finished 2D Axi Fast run with far-field and bare-muzzle metrics](docs/screenshots/cansim_v0225_metrics.png)
 
-*Finished 2D Axi Fast Compare. Each can shows peak overpressure, swing, A-weighted SEL, exit jet, and breech impulse, with **B − A** badges.*
+*Finished 2D Axi Fast run. The acoustics strip shows the near-mic peak, A-weighted peak, 1 m and shooter's-ear levels, and how many dB quieter the can is than the bare muzzle.*
+
+![Virtual Mic card with the bare-muzzle baseline checkbox](docs/screenshots/cansim_v0225_virtualmic.png)
+
+*Virtual Mic keeps the near probe at 35 mm and 90°. **Bare-muzzle baseline** attaches a cached bare run for the same load, barrel, mode, and quality.*
 
 ![3-Panel view stacking Pressure, Velocity, and Schlieren](docs/screenshots/cansim_v0220_threepanel.png)
 
@@ -61,7 +65,7 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 
 ![Built-in Help and Settings Guide](docs/screenshots/help_guide.png)
 
-*The **? Help** guide explains solver modes, mic placement, views, and metrics in plain language. Esc closes it.*
+*The **? Help** guide explains solver modes, the near mic, the 1 m and ear meters, bare-muzzle comparison, views, and metrics. Esc closes it.*
 
 ## Quick Start (Windows)
 

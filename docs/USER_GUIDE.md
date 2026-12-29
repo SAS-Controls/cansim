@@ -19,9 +19,13 @@ CanSim v0.2.25 · Windows 10/11 · Portable desktop app
 
 ## Screenshots
 
-![Cutaway preview with Slice 90 selected](screenshots/cansim_v0222_preview.png)
+![Cutaway preview with 2D Axi Fast and bare-muzzle baseline](screenshots/cansim_v0225_preview.png)
 
-*Cutaway preview in v0.2.22. The Quality row shows Fast, Standard, High, Ultra, and Max. Thread shows the seated barrel depth, and Slice 90° rotates the cut.*
+*Cutaway preview in v0.2.25. Mode is 2D Axi, Quality is Fast, and Bare-muzzle baseline is checked. Thread shows the seated barrel depth.*
+
+![Virtual Mic card with bare-muzzle baseline](screenshots/cansim_v0225_virtualmic.png)
+
+*Virtual Mic keeps Distance and Angle for the near probe. Bare-muzzle baseline is on by default.*
 
 ![Compare preview of Can A and Can B](screenshots/cansim_v0220_compare_preview.png)
 
@@ -31,9 +35,9 @@ CanSim v0.2.25 · Windows 10/11 · Portable desktop app
 
 *Slice angle and its shortcut buttons. After a 3D run, the same control re-cuts the stored volume.*
 
-![Finished Compare metrics](screenshots/cansim_v0220_compare_done.png)
+![Finished run metrics with far-field and bare-muzzle comparison](screenshots/cansim_v0225_metrics.png)
 
-*Finished Compare run with both cans and the B − A deltas.*
+*Finished 2D Axi Fast run. The acoustics strip lists the near-mic peak, A-weighted peak, 1 m and shooter's-ear levels, and the quieter-than-bare deltas.*
 
 ![3-Panel Compare view](screenshots/cansim_v0220_threepanel.png)
 
@@ -41,7 +45,7 @@ CanSim v0.2.25 · Windows 10/11 · Portable desktop app
 
 ![Help and Settings Guide](screenshots/help_guide.png)
 
-*The built-in Help guide. Esc closes it.*
+*The built-in Help guide, including the 1 m meter, the SAAMI ear station, and the bare-muzzle baseline. Esc closes it.*
 
 ## Quick start
 
