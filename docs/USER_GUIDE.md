@@ -1,8 +1,8 @@
-# CanSim v0.2.24 User Guide
+# CanSim v0.2.25 User Guide
 
 How to set up CanSim, what every setting does, and how to choose between 2D and 3D and between the five quality levels.
 
-CanSim v0.2.24 · Windows 10/11 · Portable desktop app
+CanSim v0.2.25 · Windows 10/11 · Portable desktop app
 
 ## Contents
 
@@ -19,9 +19,13 @@ CanSim v0.2.24 · Windows 10/11 · Portable desktop app
 
 ## Screenshots
 
-![Cutaway preview with Slice 90 selected](screenshots/cansim_v0222_preview.png)
+![Cutaway preview with 2D Axi Fast and bare-muzzle baseline](screenshots/cansim_v0225_preview.png)
 
-*Cutaway preview in v0.2.22. The Quality row shows Fast, Standard, High, Ultra, and Max. Thread shows the seated barrel depth, and Slice 90° rotates the cut.*
+*Cutaway preview in v0.2.25. Mode is 2D Axi, Quality is Fast, and Bare-muzzle baseline is checked. Thread shows the seated barrel depth.*
+
+![Virtual Mic card with bare-muzzle baseline](screenshots/cansim_v0225_virtualmic.png)
+
+*Virtual Mic keeps Distance and Angle for the near probe. Bare-muzzle baseline is on by default.*
 
 ![Compare preview of Can A and Can B](screenshots/cansim_v0220_compare_preview.png)
 
@@ -31,9 +35,9 @@ CanSim v0.2.24 · Windows 10/11 · Portable desktop app
 
 *Slice angle and its shortcut buttons. After a 3D run, the same control re-cuts the stored volume.*
 
-![Finished Compare metrics](screenshots/cansim_v0220_compare_done.png)
+![Finished run metrics with far-field and bare-muzzle comparison](screenshots/cansim_v0225_metrics.png)
 
-*Finished Compare run with both cans and the B − A deltas.*
+*Finished 2D Axi Fast run. The acoustics strip lists the near-mic peak, A-weighted peak, 1 m and shooter's-ear levels, and the quieter-than-bare deltas.*
 
 ![3-Panel Compare view](screenshots/cansim_v0220_threepanel.png)
 
@@ -41,7 +45,7 @@ CanSim v0.2.24 · Windows 10/11 · Portable desktop app
 
 ![Help and Settings Guide](screenshots/help_guide.png)
 
-*The built-in Help guide. Esc closes it.*
+*The built-in Help guide, including the 1 m meter, the SAAMI ear station, and the bare-muzzle baseline. Esc closes it.*
 
 ## Quick start
 
@@ -123,6 +127,7 @@ In Custom mode, changing Barrel does not rescale Peak, Gas T, or Decay, but it s
 | Azimuthal avg | Off by default | Builds a 2D wall profile from samples taken all the way around the bore. Unchecking it returns to the previous slice mode. |
 | Virtual Mic: Distance | 30–300 mm; default 35 mm | Distance from the muzzle exit to the virtual microphone. |
 | Virtual Mic: Angle | 0–90°; default 90° | 0° points straight downrange into the jet; 90° is beside the muzzle. This is separate from Slice angle. |
+| Bare-muzzle baseline | On by default | After the can solve, CanSim runs or reuses a bare muzzle with the same load, barrel length, mode, quality, and bullet setting. The acoustics panel then shows how many dB and dB(A) quieter the can is. The bare result is cached for that load, barrel, quality, and mode. |
 | Run | Button | Builds the mesh and starts the solve using the current settings. Starting a new run clears the previous results, so save them first. |
 | Stop | Button | Stops the current solve and keeps the loaded cans and settings. A stopped run covers only part of the shot; rerun before comparing it with completed runs. |
 
@@ -269,12 +274,20 @@ As a real timing reference, one 3D Standard run of a 30 × 180 mm can on a Core 
 
 | Metric | Meaning |
 | --- | --- |
-| Peak +OP | Highest pressure above ambient at the microphone, in Pa and dB SPL. The main measure of the blast peak. |
+| Peak +OP | Highest pressure above ambient at the near microphone, in Pa and dB SPL. The main near-field blast peak. The default probe is 35 mm at 90°. |
 | Max swing \|dp\| | Largest absolute difference from ambient pressure, including the negative phase. |
-| A-weighted SEL | Estimated A-weighted sound exposure calculated from the microphone waveform. |
+| A-weighted SEL | A-weighted sound exposure from the IEC 61672 filtered waveform. |
+| A-weighted peak | Instantaneous peak of the A-weighted waveform, in dB(A) re 20 µPa. CanSim resamples to 48 kHz, applies A-weighting, and takes the largest absolute sample. This is not Fast (125 ms) or Impulse (35 ms) RMS. A meter on Fast or Impulse reads lower on a blast. |
+| 1 m 90° | Far-field level 1 m from the blast exit, beside the muzzle, at bore height. This is the MIL-STD-1474E / SAAMI Z299.6 muzzle position. The CFD mesh cannot reach 1 m, so CanSim records pressure and velocity on a closed surface around the muzzle and propagates with a Kirchhoff surface integral. |
+| Shooter's ear | SAAMI Z299.6 long-gun user's ear: 152 mm from the bore on the ejection-port side, at bore height, and 305 mm behind the breech face. With barrel length L, the ear is L + 305 mm behind the bare muzzle. A can moves the blast exit forward by the can length, and the ear stays fixed on the rifle. |
+| Quieter than bare | Bare-muzzle level minus the can level, in dB SPL and dB(A), at the near mic, at 1 m, and at the ear. A positive number means the can is quieter than the bare muzzle. |
 | Exit jet peak | Highest gas speed leaving the muzzle, in m/s. |
 | Breech impulse | Positive pressure above ambient at the breech, accumulated over time, in Pa·s. Peak breech pressure is shown beside it. A quieter design may have a higher breech impulse. |
-| B − A | Can B minus Can A for peak SPL, A-weighted SEL, breech impulse, and exit jet speed. A negative dB value means Can B is quieter at the microphone. |
+| B − A | Can B minus Can A for peak SPL, A-weighted SEL, breech impulse, and exit jet speed. A negative dB value means Can B is quieter at the microphone. Compare also shows each can's quieter-than-bare dB(A) at 1 m and at the ear. |
+
+If the run ends before the blast finishes crossing the recording surface, or before the far-field peak arrives, the acoustics panel and CLI print a warning. CanSim lengthens the automatic run so the surface pulse can finish. A very short `--t-end` can still be too short; lengthen it and rerun.
+
+The Kirchhoff surface sits in the near field, a few tens of millimetres from the muzzle. The outgoing wave there can still be weakly nonlinear, and CanSim neglects volume sources outside the surface. Treat absolute far-field dB as an engineering estimate. Rank cans, and compare each can with its bare baseline, under the same settings.
 
 Use CanSim to rank designs run under identical conditions. Absolute decibel values are estimates and change with the model, ammunition, barrel, microphone position, and grid.
 
@@ -291,9 +304,9 @@ Use CanSim to rank designs run under identical conditions. Absolute decibel valu
 | Stacked / Side by side | Layout toggle | Stacked places Can A above Can B and Fit splits the available height evenly so both cans stay on screen together. Side by side uses two columns that fit the pane. Both panels share the colormap and the same simulation time. |
 | MP4 / Export MP4 | H.264 .mp4 | Exports the current view as an animation, including Compare and the chosen 3-Panel slots, at the selected playback Speed. |
 | PNG / Export Frame (PNG) | .png | Saves the current frame, including the chosen 3-Panel slots. |
-| CSV / Export CSV | .csv | Saves time in seconds, microphone pressure, microphone overpressure, breech pressure, and exit velocity. |
+| CSV / Export CSV | .csv | Saves the near-mic waveform plus 1 m and ear pressures, then a metrics block with A-weighted peaks, bare-muzzle levels, and quieter-than-bare deltas. |
 
-The CSV columns are `t_s`, `p_mic_Pa`, `dp_mic_Pa`, `p_breech_Pa`, and `v_exit_m_s`. Saved files from v0.2.10 and v0.2.11 reopen as gas-only runs. Sessions saved before thread detection was added reopen with the barrel flush against the rear face.
+The CSV waveform columns are `t_s`, `p_mic_Pa`, `dp_mic_Pa`, `p_breech_Pa`, `v_exit_m_s`, `p_1m_Pa`, and `p_ear_Pa`. After a blank line the file lists peak SPL, A-weighted peak, A-weighted SEL, and the quieter-than-bare deltas. Saved files from v0.2.10 and v0.2.11 reopen as gas-only runs. Sessions saved before thread detection was added reopen with the barrel flush against the rear face. Older `.cansim` files reopen without far-field or bare-baseline numbers.
 
 Saved comparison aligns both cans by physical time `t`, even when the two runs have different frame counts. Play, Pause, step, Loop, Speed, and the timeline stay locked to that shared clock. Each panel caption shows the can name, cartridge, solver mode, quality preset, and timestamp. If cartridge, barrel length, 2D versus 3D, Fast/Standard/High, bullet, or mic placement differ, a **Settings differ** badge appears so the delta is not read as a same-setup ranking. The metrics strip shows both cans and B − A deltas for peak SPL, peak overpressure, A-weighted SEL, breech impulse, peak breech pressure, and exit jet speed. The Acoustics and Backpressure strip stays on screen with the waveforms, metrics, delta badges, and Settings differ badge. If the window is too short for that strip, the strip itself scrolls so nothing is left unreachable.
 
@@ -318,7 +331,9 @@ Start-Process ".\CanSim.exe" -Wait -ArgumentList '--headless --stl "C:\Sims\can.
 | --mic-dist | 10–400 mm; default 35 | Microphone distance. Values outside this range are clamped. |
 | --mic-angle | 0–90°; default 90 | Microphone angle. |
 | --no-bullet | Flag; off by default | Runs a gas-only simulation. |
-| --t-end | 0.2–6 ms; default automatic | Overrides the simulated duration. |
+| --bare | Flag; on by default | Attaches the bare-muzzle baseline and prints quieter-than-bare deltas. |
+| --no-bare | Flag | Skips the bare-muzzle baseline. |
+| --t-end | 0.2–12 ms; default automatic | Overrides the simulated duration. The automatic duration already lengthens so the far-field surface pulse can finish. |
 | --out | Folder; default out | Writes waveform.csv, cutaway.png, a frames folder, and blast.mp4. |
 | --self-test | Separate command | Checks the solver, MP4 writer, playback, cutaways, and saved sessions without opening the window. |
 | --help | Separate command | Prints the main command-line options. The --slice and --slice-angle options work but are not listed in that help text. |
@@ -346,4 +361,4 @@ Command-line runs detect orientation and thread depth automatically. They have n
 
 ---
 
-Based on the CanSim v0.2.24 README and source code.
+Based on the CanSim v0.2.25 README and source code.

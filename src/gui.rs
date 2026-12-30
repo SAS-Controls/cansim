@@ -5,14 +5,14 @@ use cansim::compare::{
     frame_at_time, mismatch_badge, setting_mismatches, slot_caption, timeline_for_results,
     MetricDeltas,
 };
-use cansim::export::{save_compare_mp4, save_csv, save_mp4_with_trace, save_png};
+use cansim::export::{save_compare_mp4, save_csv_with_farfield, save_mp4_with_trace, save_png};
 use cansim::idle::{
     parse_thread_mm, preview_job_is_current, rendered_insert_matches, should_request_repaint,
     thread_mm_to_insert_m, view_cache_needs_rebuild, view_cache_stamp, PreviewCacheKey,
     RepaintActivity,
 };
 use cansim::mesh::{clamp_slice_angle_deg, slice_angle_label, LoadedCan, OrientOptions, SliceMode};
-use cansim::metrics::{CompareDelta, Metrics};
+use cansim::metrics::CompareDelta;
 use cansim::session::{load_session, save_session, SavedCan, SavedSession};
 use cansim::sim::{
     load_can, run_compare, run_simulation, wall_slice_for, Progress, Quality, SimConfig, SimMode,
@@ -129,6 +129,7 @@ pub struct CanSimApp {
     custom_bore_mm: f32,
     mic_mm: f32,
     mic_deg: f32,
+    include_bare_baseline: bool,
     cmap: ColorMap,
     three_panel: ThreePanelModes,
     running: bool,
@@ -216,6 +217,7 @@ impl Default for CanSimApp {
             custom_bore_mm: 5.60,
             mic_mm: 35.0,
             mic_deg: 90.0,
+            include_bare_baseline: true,
             cmap: ColorMap::OpenFoamPro,
             three_panel: ThreePanelModes::default(),
             running: false,
@@ -296,6 +298,7 @@ impl CanSimApp {
         };
         cfg.mic_distance_m = self.mic_mm as f64 / 1000.0;
         cfg.mic_angle_deg = self.mic_deg as f64;
+        cfg.include_bare_baseline = self.include_bare_baseline;
         cfg.orient = self.orient();
         if self.ammo == AmmoPreset::Custom {
             cfg.custom = Some(BlastDrive {
@@ -877,7 +880,7 @@ impl CanSimApp {
             return;
         };
         let Some(result) = &self.result_a else { return };
-        match save_csv(&result.trace, &path) {
+        match save_csv_with_farfield(&result.trace, Some(result), &path) {
             Ok(()) => {
                 self.saved_path = Some(path.display().to_string());
                 self.status = format!("Saved to {}", path.display());
@@ -1086,6 +1089,7 @@ impl CanSimApp {
         self.ammo = cfg.ammo;
         self.barrel_in = cfg.barrel_in as f32;
         self.simulate_bullet = cfg.simulate_bullet;
+        self.include_bare_baseline = cfg.include_bare_baseline;
         self.mic_mm = (cfg.mic_distance_m * 1000.0) as f32;
         self.mic_deg = cfg.mic_angle_deg as f32;
         self.flip = cfg.orient.flip_breech;
@@ -2936,6 +2940,16 @@ impl eframe::App for CanSimApp {
                                             .color(TEXT_MUTED),
                                     )
                                     .hover_tip("Keep the same mic distance and angle for every can you compare.");
+                                    ui.add_space(4.0);
+                                    ui.checkbox(&mut self.include_bare_baseline, "Bare-muzzle baseline")
+                                        .hover_tip("On by default. After the can solve, CanSim runs or reuses a bare muzzle with the same load, barrel, mode, quality, and bullet setting, then reports how many dB quieter the can is at the near mic, at 1 m, and at the shooter's ear. The bare result is cached per load, barrel, quality, and mode.");
+                                    ui.label(
+                                        RichText::new(
+                                            "Also reports 1 m and shooter's-ear levels from a Kirchhoff surface around the muzzle.",
+                                        )
+                                        .size(11.0)
+                                        .color(TEXT_MUTED),
+                                    );
                                 });
                                 ui.add_space(4.0);
                     });
@@ -3062,7 +3076,7 @@ impl eframe::App for CanSimApp {
                             } else {
                                 "Can A"
                             };
-                            metrics_ui(ui, title, &r.metrics);
+                            metrics_ui(ui, title, r);
                             if self.result_b.is_some() {
                                 let play_t = self.current_play_t();
                                 let op: Vec<f64> =
@@ -3075,7 +3089,7 @@ impl eframe::App for CanSimApp {
                         ui.set_min_width(col_w);
                         ui.set_max_width(col_w);
                         if let Some(r) = &self.result_b {
-                            metrics_ui(ui, "Can B", &r.metrics);
+                            metrics_ui(ui, "Can B", r);
                             let play_t = self.current_play_t();
                             let op: Vec<f64> =
                                 r.trace.p_mic.iter().map(|p| *p - 101_325.0).collect();
@@ -3105,6 +3119,15 @@ impl eframe::App for CanSimApp {
                                 delta_badge(ui, "Peak SPL", d.peak_spl_db, "dB");
                                 delta_badge(ui, "Peak +OP", d.peak_overpressure_pa, "Pa");
                                 delta_badge(ui, "A-SEL", d.a_sel_db, "dB");
+                                if let (Some(da), Some(db)) = (
+                                    a.bare_delta.as_ref(),
+                                    b.bare_delta.as_ref(),
+                                ) {
+                                    delta_badge(ui, "1 m vs bare A", da.m1_a_db, "dB(A)");
+                                    delta_badge(ui, "1 m vs bare B", db.m1_a_db, "dB(A)");
+                                    delta_badge(ui, "Ear vs bare A", da.ear_a_db, "dB(A)");
+                                    delta_badge(ui, "Ear vs bare B", db.ear_a_db, "dB(A)");
+                                }
                                 delta_badge(ui, "Breech impulse", d.breech_impulse_pa_s, "Pa.s");
                                 delta_badge(ui, "Peak breech", d.peak_breech_pa, "Pa");
                                 delta_badge(ui, "Exit jet", d.exit_jet_peak_mps, "m/s");
@@ -3331,7 +3354,7 @@ impl eframe::App for CanSimApp {
                                     self.export_png_dialog();
                                 }
                                 if ghost_button(ui, "Export CSV")
-                                    .hover_tip("Save the virtual-mic overpressure waveform as a CSV.")
+                                    .hover_tip("Save the near-mic waveform, 1 m and ear traces, A-weighted peaks, and quieter-than-bare deltas as a CSV.")
                                     .clicked()
                                 {
                                     self.export_csv_dialog();
@@ -4072,6 +4095,10 @@ fn help_guide(ui: &mut egui::Ui) {
         ui,
         "Angle deg: 0 deg is straight downrange in the jet, 90 deg is beside the muzzle and is the default, and angles past 90 deg face back toward the shooter's ear. The control currently runs from 0 to 90 deg, so 90 deg is the side-of-muzzle reading.",
     );
+    help_body(
+        ui,
+        "Bare-muzzle baseline is on by default. It uses the same load, barrel, mode, quality, and bullet setting with no can, and the result is cached. 1 m and the shooter's ear are far-field meters: 1 m beside the blast exit, and the SAAMI ear 152 mm off the bore and 305 mm behind the breech.",
+    );
 
     help_heading(ui, "Reading the Views");
     help_body(
@@ -4091,6 +4118,18 @@ fn help_guide(ui: &mut egui::Ui) {
     help_body(
         ui,
         "Positive Peak Overpressure +OP is the highest pressure above ambient at the mic, reported in pascals and dB SPL.",
+    );
+    help_body(
+        ui,
+        "A-weighted peak is the instantaneous peak of the A-weighted waveform, in dB(A). It is not Fast or Impulse time-weighted RMS. A-weighted SEL is the exposure of that same filtered waveform.",
+    );
+    help_body(
+        ui,
+        "1 m is the MIL-STD-1474E / SAAMI muzzle meter: 1 m from the blast exit, 90 degrees beside the bore, at bore height. The shooter's ear follows SAAMI Z299.6 for a long gun: 152 mm off the bore and 305 mm behind the breech, so the station moves with barrel length. Both far-field traces are carried out from a closed Kirchhoff surface around the muzzle because the CFD mesh cannot reach 1 m.",
+    );
+    help_body(
+        ui,
+        "Bare-muzzle baseline solves the same load, barrel, mode, quality, and bullet setting with no can. Quieter-than-bare is bare minus can, so a positive number means the can is quieter. The bare result is cached for that load, barrel, quality, and mode.",
     );
     help_body(
         ui,
@@ -4331,7 +4370,8 @@ fn show_scaled_image(ui: &mut egui::Ui, tex: &TextureHandle, scale: f32) {
     );
 }
 
-fn metrics_ui(ui: &mut egui::Ui, title: &str, m: &Metrics) {
+fn metrics_ui(ui: &mut egui::Ui, title: &str, result: &cansim::sim::SimResult) {
+    let m = &result.metrics;
     ui.label(RichText::new(title).color(TEXT_PRIMARY).strong());
     ui.label(
         RichText::new(format!(
@@ -4354,6 +4394,63 @@ fn metrics_ui(ui: &mut egui::Ui, title: &str, m: &Metrics) {
             .size(12.0)
             .color(TEXT_SECONDARY),
     );
+    ui.label(
+        RichText::new(format!("A-weighted peak  {:.1} dB(A)", m.peak_a_db))
+            .size(12.0)
+            .color(TEXT_SECONDARY),
+    )
+    .hover_tip("Instantaneous peak of the A-weighted near-mic waveform, not Fast or Impulse RMS.");
+    let f = &result.farfield;
+    ui.label(
+        RichText::new(format!(
+            "1 m 90°  {:.1} dB SPL   {:.1} dB(A)",
+            f.mic_1m.peak_spl_db, f.mic_1m.peak_a_db
+        ))
+        .size(12.0)
+        .color(TEXT_SECONDARY),
+    )
+    .hover_tip("MIL-STD-1474E / SAAMI Z299.6: 1 m from the blast exit, 90° to the bore, at bore height. Propagated from a Kirchhoff surface.");
+    ui.label(
+        RichText::new(format!(
+            "Shooter's ear  {:.1} dB SPL   {:.1} dB(A)",
+            f.mic_ear.peak_spl_db, f.mic_ear.peak_a_db
+        ))
+        .size(12.0)
+        .color(TEXT_SECONDARY),
+    )
+    .hover_tip("SAAMI Z299.6 long-gun ear: 152 mm off the bore, 305 mm behind the breech, at bore height.");
+    if f.too_short {
+        ui.label(
+            RichText::new(&f.warning)
+                .size(11.0)
+                .color(STATUS_WARN),
+        );
+    }
+    if let Some(d) = &result.bare_delta {
+        ui.label(
+            RichText::new(format!(
+                "{:.1} dB quieter than bare at 1 m   {:.1} dB(A)",
+                d.m1_spl_db, d.m1_a_db
+            ))
+            .size(12.0)
+            .color(STATUS_GOOD),
+        );
+        ui.label(
+            RichText::new(format!(
+                "{:.1} dB quieter than bare at the ear   {:.1} dB(A)",
+                d.ear_spl_db, d.ear_a_db
+            ))
+            .size(12.0)
+            .color(STATUS_GOOD),
+        );
+        if result.bare.as_ref().is_some_and(|b| b.from_cache) {
+            ui.label(
+                RichText::new("Bare baseline reused from cache.")
+                    .size(11.0)
+                    .color(TEXT_MUTED),
+            );
+        }
+    }
     ui.label(
         RichText::new(format!("Exit jet peak  {:.0} m/s", m.exit_jet_peak_mps))
             .size(12.0)

@@ -17,7 +17,8 @@ use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"CANSIM01";
 /// Combined format: PR #4 Can B settings plus PR #5 3D blast metadata.
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
+const VERSION_FAR: u32 = 7;
 const VERSION_BLAST: u32 = 6;
 /// v0.2.20 saved-comparison files. Same as v4 plus optional Can B settings.
 const VERSION_COMPARE: u32 = 5;
@@ -138,6 +139,7 @@ pub fn load_session(path: &Path) -> Result<SavedSession, String> {
         .map_err(|_| "This CanSim session is truncated.".to_string())?;
     let version = u32::from_le_bytes(ver);
     if version != VERSION
+        && version != VERSION_BLAST
         && version != VERSION_COMPARE
         && version != VERSION_SLICE
         && version != VERSION_THREAD
@@ -319,6 +321,9 @@ fn synthetic_can(name: &str, spl: f64, wall_r: f32) -> SavedCan {
         blast_z0: f32::NAN,
         body_shell_r: 0.0,
         backend: "CPU".into(),
+        farfield: crate::farfield::FarFieldReport::default(),
+        bare: None,
+        bare_delta: None,
     };
     let _ = wall_r;
     SavedCan {
@@ -565,6 +570,7 @@ fn read_config(cur: &mut Cursor<'_>) -> Result<SimConfig, String> {
         barrel_insert_m: 0.0,
         barrel_insert_b_m: 0.0,
         slice_angle_deg: 0.0,
+        include_bare_baseline: true,
     })
 }
 
@@ -616,6 +622,7 @@ fn write_result(out: &mut Vec<u8>, result: &SimResult) -> Result<(), String> {
     write_f32(out, result.blast_z0);
     write_f32(out, result.body_shell_r);
     write_metrics(out, &result.metrics);
+    write_f64(out, result.metrics.peak_a_db);
     write_trace(out, &result.trace)?;
     write_mask(out, &result.preview)?;
     match &result.wall {
@@ -632,6 +639,9 @@ fn write_result(out: &mut Vec<u8>, result: &SimResult) -> Result<(), String> {
     for frame in &result.frames {
         write_frame(out, frame)?;
     }
+    write_farfield(out, &result.farfield)?;
+    write_bare(out, result.bare.as_ref())?;
+    write_bare_delta(out, result.bare_delta.as_ref());
     Ok(())
 }
 
@@ -653,7 +663,10 @@ fn read_result(cur: &mut Cursor<'_>, version: u32) -> Result<SimResult, String> 
     } else {
         0.0
     };
-    let metrics = read_metrics(cur)?;
+    let mut metrics = read_metrics(cur)?;
+    if version >= VERSION_FAR {
+        metrics.peak_a_db = cur.f64()?;
+    }
     let trace = read_trace(cur)?;
     let preview = read_mask(cur)?;
     let wall = if cur.u8()? != 0 {
@@ -687,6 +700,21 @@ fn read_result(cur: &mut Cursor<'_>, version: u32) -> Result<SimResult, String> 
         blast_z0,
         body_shell_r,
         backend: String::new(),
+        farfield: if version >= VERSION_FAR {
+            read_farfield(cur)?
+        } else {
+            crate::farfield::FarFieldReport::default()
+        },
+        bare: if version >= VERSION_FAR {
+            read_bare(cur)?
+        } else {
+            None
+        },
+        bare_delta: if version >= VERSION_FAR {
+            read_bare_delta(cur)?
+        } else {
+            None
+        },
     })
 }
 
@@ -708,10 +736,148 @@ fn read_metrics(cur: &mut Cursor<'_>) -> Result<Metrics, String> {
         peak_swing_pa: cur.f64()?,
         peak_swing_db: cur.f64()?,
         a_sel_db: cur.f64()?,
+        peak_a_db: 0.0,
         exit_jet_peak_mps: cur.f64()?,
         breech_impulse_pa_s: cur.f64()?,
         peak_breech_pa: cur.f64()?,
     })
+}
+
+fn write_far_mic(out: &mut Vec<u8>, m: &crate::farfield::FarMic) -> Result<(), String> {
+    write_f64(out, m.peak_overpressure_pa);
+    write_f64(out, m.peak_spl_db);
+    write_f64(out, m.peak_a_db);
+    write_f64(out, m.a_sel_db);
+    let n = m.t.len().min(m.p.len());
+    if n > 80_000 {
+        return Err("Far-field waveform is too long to save.".into());
+    }
+    write_u32(out, n as u32);
+    for i in 0..n {
+        write_f64(out, m.t[i]);
+        write_f64(out, m.p[i]);
+    }
+    Ok(())
+}
+
+fn read_far_mic(cur: &mut Cursor<'_>) -> Result<crate::farfield::FarMic, String> {
+    let peak_overpressure_pa = cur.f64()?;
+    let peak_spl_db = cur.f64()?;
+    let peak_a_db = cur.f64()?;
+    let a_sel_db = cur.f64()?;
+    let n = cur.u32()? as usize;
+    if n > 80_000 {
+        return Err("This CanSim session has an invalid far-field waveform.".into());
+    }
+    let mut t = Vec::with_capacity(n);
+    let mut p = Vec::with_capacity(n);
+    for _ in 0..n {
+        t.push(cur.f64()?);
+        p.push(cur.f64()?);
+    }
+    Ok(crate::farfield::FarMic {
+        peak_overpressure_pa,
+        peak_spl_db,
+        peak_a_db,
+        a_sel_db,
+        t,
+        p,
+    })
+}
+
+fn write_farfield(out: &mut Vec<u8>, f: &crate::farfield::FarFieldReport) -> Result<(), String> {
+    write_far_mic(out, &f.mic_1m)?;
+    write_far_mic(out, &f.mic_ear)?;
+    write_f64(out, f.ear_behind_exit_m);
+    write_f64(out, f.ear_lateral_m);
+    write_f64(out, f.surface_radius_m);
+    write_f64(out, f.surface_z0);
+    write_f64(out, f.surface_z1);
+    write_u8(out, f.too_short as u8);
+    write_string(out, &f.warning)?;
+    Ok(())
+}
+
+fn read_farfield(cur: &mut Cursor<'_>) -> Result<crate::farfield::FarFieldReport, String> {
+    Ok(crate::farfield::FarFieldReport {
+        mic_1m: read_far_mic(cur)?,
+        mic_ear: read_far_mic(cur)?,
+        ear_behind_exit_m: cur.f64()?,
+        ear_lateral_m: cur.f64()?,
+        surface_radius_m: cur.f64()?,
+        surface_z0: cur.f64()?,
+        surface_z1: cur.f64()?,
+        too_short: cur.u8()? != 0,
+        warning: cur.string()?,
+    })
+}
+
+fn write_metrics_full(out: &mut Vec<u8>, m: &Metrics) {
+    write_metrics(out, m);
+    write_f64(out, m.peak_a_db);
+}
+
+fn read_metrics_full(cur: &mut Cursor<'_>) -> Result<Metrics, String> {
+    let mut m = read_metrics(cur)?;
+    m.peak_a_db = cur.f64()?;
+    Ok(m)
+}
+
+fn write_bare(out: &mut Vec<u8>, bare: Option<&crate::baseline::BareBaseline>) -> Result<(), String> {
+    match bare {
+        Some(b) => {
+            write_u8(out, 1);
+            write_metrics_full(out, &b.metrics);
+            write_farfield(out, &b.farfield)?;
+            write_f64(out, b.wall_s);
+            write_string(out, &b.notes)?;
+            write_u8(out, b.from_cache as u8);
+        }
+        None => write_u8(out, 0),
+    }
+    Ok(())
+}
+
+fn read_bare(cur: &mut Cursor<'_>) -> Result<Option<crate::baseline::BareBaseline>, String> {
+    if cur.u8()? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(crate::baseline::BareBaseline {
+        metrics: read_metrics_full(cur)?,
+        farfield: read_farfield(cur)?,
+        wall_s: cur.f64()?,
+        notes: cur.string()?,
+        from_cache: cur.u8()? != 0,
+    }))
+}
+
+fn write_bare_delta(out: &mut Vec<u8>, d: Option<&crate::baseline::BareDelta>) {
+    match d {
+        Some(d) => {
+            write_u8(out, 1);
+            write_f64(out, d.near_spl_db);
+            write_f64(out, d.near_a_db);
+            write_f64(out, d.m1_spl_db);
+            write_f64(out, d.m1_a_db);
+            write_f64(out, d.ear_spl_db);
+            write_f64(out, d.ear_a_db);
+        }
+        None => write_u8(out, 0),
+    }
+}
+
+fn read_bare_delta(cur: &mut Cursor<'_>) -> Result<Option<crate::baseline::BareDelta>, String> {
+    if cur.u8()? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(crate::baseline::BareDelta {
+        near_spl_db: cur.f64()?,
+        near_a_db: cur.f64()?,
+        m1_spl_db: cur.f64()?,
+        m1_a_db: cur.f64()?,
+        ear_spl_db: cur.f64()?,
+        ear_a_db: cur.f64()?,
+    }))
 }
 
 fn write_trace(out: &mut Vec<u8>, trace: &Trace) -> Result<(), String> {

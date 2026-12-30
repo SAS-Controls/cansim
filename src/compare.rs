@@ -378,6 +378,9 @@ mod tests {
             blast_z0: f32::NAN,
             body_shell_r: 0.0,
             backend: "CPU".into(),
+            farfield: crate::farfield::FarFieldReport::default(),
+            bare: None,
+            bare_delta: None,
         }
     }
 

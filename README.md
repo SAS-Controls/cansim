@@ -12,9 +12,9 @@ It ships as one file, `CanSim.exe`. There is no Docker, no OpenFOAM install, no 
 
 The solver is a compressible Euler blast model with a moving bullet, on by default. A rigid caliber-sized bullet travels down the bore, plugs each baffle hole as it passes, and pushes a precursor wave ahead of the nose. High-pressure gas trails the bullet once its base clears the barrel stub. Uncheck **Simulate bullet** for a gas-only run that matches older CanSim versions.
 
-![v0.2.22 cutaway preview with the barrel seated in the rear threads](docs/screenshots/cansim_v0222_preview.png)
+![v0.2.25 cutaway preview with 2D Axi Fast and Bare-muzzle baseline checked](docs/screenshots/cansim_v0225_preview.png)
 
-*v0.2.22 cutaway preview. The left sidebar shows the full **5/8×24** label and the Quality row **Fast / Standard / High / Ultra / Max**. Thread reads the seated depth, and Slice 90° is selected.*
+*v0.2.25 cutaway preview. Mode is **2D Axi**, Quality is **Fast**, and **Bare-muzzle baseline** is checked under Virtual Mic. Thread reads the seated depth.*
 
 ## Key features
 
@@ -28,6 +28,9 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 - Single-can cutaway fills a widescreen window without stretching millimetres. The mic waveform spans the full viewport under the image
 - Smooth masked bilinear rendering with a razor-sharp STL wall overlay, so baffle cones and threads stay crisp on top of the coarse solver grid
 - **Compare A vs B** with both cans on the same ammo, barrel, mic distance, and mic angle. Stacked and Side by side Fit both cutaways in the viewport
+- **Bare-muzzle baseline** with the same load, barrel, mode, quality, and bullet setting. Results report how many dB and dB(A) quieter the can is. The bare solve is cached per load, barrel, quality, and mode
+- **Far-field meters** at 1 m beside the muzzle and at the SAAMI Z299.6 shooter's ear, carried out from a Kirchhoff surface because the CFD mesh cannot reach 1 m
+- **A-weighted peak** dB(A) at the near mic, at 1 m, and at the ear, beside the existing dB SPL and A-weighted SEL
 - **Zoom** with Fit, `-`, `+`, a percent readout, and Ctrl+mouse wheel. Past Fit, the viewport scrolls and drags so baffles stay inspectable
 - **Saved comparison**: keep a finished can as a baseline, simulate a new STL against it, or open two `.cansim` files and play them side by side on one shared timestamp
 - **3-Panel** view that stacks three field modes at once. The slots start as Pressure, Velocity, and Schlieren, and each slot can be switched to any field mode
@@ -48,9 +51,13 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 
 *Slice angle sits in its own Solver panel. The 45° shortcut rotates the cutaway, and the caption reports the active angle.*
 
-![Finished Compare run with B minus A deltas](docs/screenshots/cansim_v0220_compare_done.png)
+![Finished 2D Axi Fast run with far-field and bare-muzzle metrics](docs/screenshots/cansim_v0225_metrics.png)
 
-*Finished 2D Axi Fast Compare. Each can shows peak overpressure, swing, A-weighted SEL, exit jet, and breech impulse, with **B − A** badges.*
+*Finished 2D Axi Fast run. The acoustics strip shows the near-mic peak, A-weighted peak, 1 m and shooter's-ear levels, and how many dB quieter the can is than the bare muzzle.*
+
+![Virtual Mic card with the bare-muzzle baseline checkbox](docs/screenshots/cansim_v0225_virtualmic.png)
+
+*Virtual Mic keeps the near probe at 35 mm and 90°. **Bare-muzzle baseline** attaches a cached bare run for the same load, barrel, mode, and quality.*
 
 ![3-Panel view stacking Pressure, Velocity, and Schlieren](docs/screenshots/cansim_v0220_threepanel.png)
 
@@ -58,7 +65,7 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 
 ![Built-in Help and Settings Guide](docs/screenshots/help_guide.png)
 
-*The **? Help** guide explains solver modes, mic placement, views, and metrics in plain language. Esc closes it.*
+*The **? Help** guide explains solver modes, the near mic, the 1 m and ear meters, bare-muzzle comparison, views, and metrics. Esc closes it.*
 
 ## Quick Start (Windows)
 
@@ -100,6 +107,7 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 | **Azimuthal avg** | 360° circumferential average of the solid wall. |
 | **Distance** | Range from the muzzle exit to the virtual mic. Default 35 mm. Keep it identical between cans. |
 | **Angle** | 0° is straight downrange in the jet. 90° is beside the muzzle and is the default. |
+| **Bare-muzzle baseline** | On by default. Runs or reuses a bare muzzle with the same load, barrel, mode, quality, and bullet setting, then shows dB quieter than bare. |
 | **Run / Stop** | Pinned at the bottom of the left sidebar with the progress bar and elapsed / ETA, so they stay visible when the settings scroll. |
 | **Play / Pause, step, Loop, Speed, Timeline** | Review the saved frames after a run. Speed runs from 0.02× to 4.00× on a log slider, and Export MP4 follows that speed. |
 | **View menu** | OpenFOAM Pro, Velocity, Mach, Pressure, Temperature, Schlieren, Overpressure, and 3-Panel. |
@@ -111,9 +119,13 @@ The solver is a compressible Euler blast model with a moving bullet, on by defau
 
 | Metric | Meaning |
 | --- | --- |
-| **Peak +OP** | Highest pressure above ambient at the mic, in pascals and dB SPL. This is the primary blast peak. |
+| **Peak +OP** | Highest pressure above ambient at the near mic, in pascals and dB SPL. This is the primary near-field blast peak. |
 | **Max swing \|dp\|** | Largest absolute change from ambient, including the negative phase. |
-| **A-weighted SEL** | A-weighted sound exposure estimate from the mic waveform. |
+| **A-weighted SEL** | A-weighted sound exposure from the IEC 61672 filtered waveform. |
+| **A-weighted peak** | Instantaneous peak of the A-weighted waveform, in dB(A). This is not Fast or Impulse time-weighted RMS. |
+| **1 m 90°** | MIL-STD-1474E / SAAMI Z299.6 muzzle meter: 1 m from the blast exit, beside the bore, at bore height. Propagated from the near-field surface. |
+| **Shooter's ear** | SAAMI Z299.6 long-gun ear: 152 mm off the bore and 305 mm behind the breech, at bore height. The station follows the configured barrel length. |
+| **Quieter than bare** | Bare-muzzle level minus can level. A positive number means the can is quieter. Reported in dB SPL and dB(A) at the near mic, at 1 m, and at the ear. |
 | **Exit jet peak** | Peak gas speed leaving the muzzle, in m/s. |
 | **Breech impulse** | Pressure-time load at the breech, in Pa·s, with peak breech pressure beside it. A quieter mic peak with a higher breech impulse is the usual suppressor tradeoff. |
 | **Compare delta (B − A)** | Can B minus Can A for peak SPL, A-SEL, breech impulse, and exit jet. Negative dB means Can B is quieter at the mic. |
@@ -161,11 +173,12 @@ Headless CLI:
 ```text
 CanSim --self-test
 CanSim --headless --stl mycan.stl --ammo 22lr-sv --barrel 16 --mode 2d --quality fast --mic-dist 35 --mic-angle 90 --out out
-CanSim --headless --stl mycan.stl --no-bullet --out out
+CanSim --headless --stl mycan.stl --ammo 9mm-sub --barrel 16 --bare --out out
+CanSim --headless --stl mycan.stl --no-bullet --no-bare --out out
 CanSim --help
 ```
 
-`--mic-dist` is the mic distance in millimetres. `--mic-angle` is the mic angle in degrees. `--no-bullet` turns off the moving bullet for a gas-only solve. `--self-test` checks the shock tube, axisymmetric conservation, MP4 writer, playback speed timing, cutaway polarity, the six-hole slice check, the open-seam rotated slice, `.cansim` round-trip, and configurable 3-Panel slot modes without opening the window.
+`--mic-dist` is the mic distance in millimetres. `--mic-angle` is the mic angle in degrees. `--no-bullet` turns off the moving bullet for a gas-only solve. `--bare` is the default and attaches the cached bare-muzzle baseline. `--no-bare` skips that baseline. `--self-test` checks the shock tube, axisymmetric conservation, MP4 writer, playback speed timing, cutaway polarity, the six-hole slice check, the open-seam rotated slice, `.cansim` round-trip, and configurable 3-Panel slot modes without opening the window.
 
 ## Test STLs
 
@@ -178,6 +191,7 @@ Both files are stored threads-up (`Z = 180` breech, `Z = 0` muzzle). CanSim flip
 
 ## Changelog
 
+- **v0.2.25** — Results now include a bare-muzzle baseline, far-field levels at 1 m and the shooter's ear, and A-weighted peak dB(A). The near-mic probe stays at the chosen distance and angle. A closed Kirchhoff surface around the muzzle carries the blast out to those meter positions, and the run lengthens automatically so the surface pulse can finish. **Bare-muzzle baseline** is on by default in the GUI and CLI, cached per load, barrel, quality, and mode. Compare, the acoustics panel, `.cansim` files, and CSV export show dB and dB(A) quieter than bare. A short run that misses the far-field peak prints a warning.
 - **v0.2.24** — Fine STL cuts keep short wall chords, so rotated slices no longer drop a crossing and paint vertical streaks through the chamber or outside the tube. Multi-body STLs fill each closed shell and union the solids, so overlapping baffle or clip bodies no longer cancel into criss-cross walls. The white cutaway outline follows that gray solid boundary, and the seated barrel still shows the STL thread teeth. Compare Stacked Fit splits the viewport evenly so both cans stay on screen at 1920×1080 and on shorter laptop windows. Side by side fits both columns. The view bar adds Fit, zoom out, a percent readout, zoom in, and Ctrl+mouse wheel, and a zoomed viewport scrolls and pans. The Acoustics and Backpressure strip keeps waveforms, metrics, deltas, and the Settings differ badge reachable, and it scrolls when the window is too short.
 - **v0.2.23** — After a 3D run, rotating Slice angle keeps the copper bullet on the solver's solid body. Re-slice snapshots now store the bullet nose from the same instant as the fluid, so the overlay no longer sits one step ahead of a trailing blue ghost.
 - **v0.2.22** — 3D GPU High, Ultra, and Max now target about 0.50 mm / 4.0M cells, 0.40 mm / 10.0M cells, and 0.32 mm / 18.0M cells. Fast and Standard stay on the quicker grids. CanSim reads the GPU storage-buffer limits and coarsens `dx` when a laptop or integrated adapter cannot hold the chosen grid. Large 3D submits are split and polled so a Windows DX12 run stays under the TDR timeout. Playback upsamples the 3D fluid slice and draws the crisp STL wall at the current Slice angle, including live re-slice after a run.
@@ -201,7 +215,7 @@ Both files are stored threads-up (`Z = 180` breech, `Z = 0` muzzle). CanSim flip
 
 ## Physics notes
 
-This is an engineering blast model for ranking cans. Peak pressures are interior-ballistics muzzle uncorking states scaled by barrel length. With **Simulate bullet** on, a rigid ogive-and-cylinder bullet of the selected caliber moves along the bore at muzzle velocity. Cells inside the bullet are a translating wall, so the bullet blocks axial flow through each baffle bore and drives gas into the chamber. Newly uncovered cells behind the tail are filled from neighboring fluid and clamped so density and pressure stay positive. Blowdown starts when the bullet base clears the barrel stub. Uncheck **Simulate bullet** for the older gas-only pulse. The virtual microphone sits beside the muzzle by default, 35 mm at 90°. Reported peak SPL uses positive overpressure; max \|Δp\| swing is listed separately.
+This is an engineering blast model for ranking cans. Peak pressures are interior-ballistics muzzle uncorking states scaled by barrel length. With **Simulate bullet** on, a rigid ogive-and-cylinder bullet of the selected caliber moves along the bore at muzzle velocity. Cells inside the bullet are a translating wall, so the bullet blocks axial flow through each baffle bore and drives gas into the chamber. Newly uncovered cells behind the tail are filled from neighboring fluid and clamped so density and pressure stay positive. Blowdown starts when the bullet base clears the barrel stub. Uncheck **Simulate bullet** for the older gas-only pulse. The virtual microphone sits beside the muzzle by default, 35 mm at 90°. Reported peak SPL uses positive overpressure; max \|Δp\| swing is listed separately. Far-field 1 m and ear levels come from a stationary-surface Kirchhoff integral of pressure and normal velocity recorded on a closed surface around the muzzle. The shooter's ear follows SAAMI Z299.6: 152 mm off the bore and 305 mm behind the breech face, at bore height. Absolute far-field dB is an engineering estimate; the quieter-than-bare delta under the same settings is the comparison to use.
 
 ## License
 

@@ -125,6 +125,9 @@ fn tiny_session(name: &str, t: f64, spl: f64, op: f64, breech: f64) -> SavedSess
         blast_z0: f32::NAN,
         body_shell_r: 0.0,
         backend: "CPU".into(),
+        farfield: cansim::farfield::FarFieldReport::default(),
+        bare: None,
+        bare_delta: None,
     };
     SavedSession {
         config: SimConfig::default(),
