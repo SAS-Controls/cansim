@@ -16,9 +16,8 @@
 //!   on the ejection-port side, at bore height, 0.305 m behind the breech
 //!   face. The breech is one barrel length behind the bare muzzle, so the
 //!   ear sits `barrel_length + 0.305 m` behind the bare muzzle. A suppressor
-//!   moves the blast exit forward by the can length minus the barrel insertion
-//!   depth, because the barrel already occupies the rear threads. The ear stays
-//!   fixed relative to the rifle.
+//!   moves the blast exit forward by the can length; the ear stays fixed
+//!   relative to the rifle.
 
 use crate::axi::Field2D;
 use crate::euler3d::Field3D;
@@ -95,19 +94,8 @@ pub fn observer_1m(muzzle_z: f64) -> Observer {
 
 /// SAAMI Z299.6 long-gun user's-ear microphone.
 ///
-/// How far the blast exit sits ahead of the bare muzzle, metres.
-///
-/// A flush rear face uses the full can length. Thread insertion seats the
-/// barrel inside the can, so the exit is only `can_length - insert` past the
-/// bare muzzle. Using the full length puts the ear about one thread-depth
-/// too far back.
-pub fn exit_ahead_of_bare_muzzle_m(can_length_m: f64, barrel_insert_m: f64) -> f64 {
-    (can_length_m - barrel_insert_m.max(0.0)).max(0.0)
-}
-
 /// `exit_ahead_of_bare_muzzle_m` is 0 for a bare barrel and the can length
-/// minus barrel insertion when a suppressor is fitted, so the ear stays put
-/// on the rifle.
+/// when a suppressor is fitted, so the ear stays put on the rifle.
 pub fn observer_ear(muzzle_z: f64, barrel_in: f64, exit_ahead_of_bare_muzzle_m: f64) -> Observer {
     let barrel_m = barrel_in.clamp(3.0, 20.0) * INCH_M;
     let behind_exit = barrel_m + EAR_BEHIND_BREECH_M + exit_ahead_of_bare_muzzle_m.max(0.0);
@@ -719,33 +707,5 @@ mod tests {
         assert!((o16.x - EAR_LATERAL_M).abs() < 1e-12);
         let o_can = observer_ear(0.18, 16.0, 0.18);
         assert!((0.18 - o_can.z - (expect + 0.18)).abs() < 1e-9);
-    }
-
-    #[test]
-    fn ear_station_subtracts_barrel_insertion_from_can_length() {
-        // 180 mm can, 15 mm thread engagement: the blast exit is 165 mm
-        // ahead of the bare muzzle, not the full 180 mm. The old station
-        // sat 15 mm too far back.
-        let insert = 0.015;
-        let length = 0.180;
-        let ahead = exit_ahead_of_bare_muzzle_m(length, insert);
-        assert!((ahead - 0.165).abs() < 1e-12);
-        let muzzle_z = length;
-        let seated = observer_ear(muzzle_z, 16.0, ahead);
-        let uncorrected = observer_ear(muzzle_z, 16.0, length);
-        assert!(
-            (uncorrected.z - seated.z + insert).abs() < 1e-12,
-            "uncorrected ear z {}, seated {}",
-            uncorrected.z,
-            seated.z
-        );
-        let bare = observer_ear(0.0, 16.0, 0.0);
-        // Seated can: ear stays on the rifle, 15 mm closer to the can face
-        // than a flush mount of the same overall length.
-        let flush = observer_ear(muzzle_z, 16.0, length);
-        assert!((flush.z - seated.z + insert).abs() < 1e-12);
-        assert!((bare.z - (-(16.0 * INCH_M + EAR_BEHIND_BREECH_M))).abs() < 1e-12);
-        assert_eq!(exit_ahead_of_bare_muzzle_m(0.0, 0.0), 0.0);
-        assert_eq!(exit_ahead_of_bare_muzzle_m(0.10, 0.20), 0.0);
     }
 }

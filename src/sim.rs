@@ -364,12 +364,10 @@ pub fn run_simulation(
     path: &Path,
     cfg: &SimConfig,
     stop: Arc<AtomicBool>,
-    mut on_progress: impl FnMut(Progress),
+    on_progress: impl FnMut(Progress),
 ) -> Result<SimResult, String> {
     let can = load_can(path, &cfg.orient)?;
-    let insert_m = crate::mesh::resolve_barrel_insert_m(&can, cfg.barrel_insert_m) as f64;
-    let ahead = crate::farfield::exit_ahead_of_bare_muzzle_m(can.length as f64, insert_m);
-    let mut result = run_simulation_can(&can, cfg, stop.clone(), &mut on_progress, ahead)?;
+    let mut result = run_simulation_can(&can, cfg, stop.clone(), on_progress, can.length as f64)?;
     if cfg.include_bare_baseline {
         if stop.load(Ordering::Relaxed) {
             if let Some(bare) = crate::baseline::cached_baseline(cfg) {
@@ -380,7 +378,7 @@ pub fn run_simulation(
                 ));
                 result.bare = Some(bare);
             }
-        } else if let Err(e) = attach_bare_baseline(&mut result, cfg, stop.clone(), &mut on_progress) {
+        } else if let Err(e) = attach_bare_baseline(&mut result, cfg, stop.clone()) {
             if e != crate::baseline::BARE_STOPPED {
                 return Err(e);
             }
@@ -390,8 +388,8 @@ pub fn run_simulation(
 }
 
 /// Solve a can that is already loaded. `exit_ahead_of_bare_muzzle_m` is the
-/// can length minus barrel insertion for a suppressor and 0 for a bare
-/// muzzle, so the ear stays fixed on the rifle.
+/// can length for a suppressor and 0 for a bare muzzle, so the ear stays
+/// fixed on the rifle.
 pub fn run_simulation_can(
     can: &LoadedCan,
     cfg: &SimConfig,
@@ -825,9 +823,8 @@ fn attach_bare_baseline(
     result: &mut SimResult,
     cfg: &SimConfig,
     stop: Arc<AtomicBool>,
-    on_progress: impl FnMut(Progress),
 ) -> Result<(), String> {
-    let bare = crate::baseline::bare_baseline(cfg, stop, on_progress)?;
+    let bare = crate::baseline::bare_baseline(cfg, stop, |_| {})?;
     result.bare_delta = Some(BareDelta::from_pair(
         &result.metrics,
         &result.farfield,
