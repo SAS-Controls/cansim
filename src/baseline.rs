@@ -172,6 +172,9 @@ pub fn cached_baseline(cfg: &SimConfig) -> Option<BareBaseline> {
     None
 }
 
+/// Error returned when a bare-muzzle baseline is stopped before completion.
+pub(crate) const BARE_STOPPED: &str = "bare-muzzle baseline stopped";
+
 /// Run or reuse the bare-muzzle baseline for `cfg`.
 pub fn bare_baseline(
     cfg: &SimConfig,
@@ -186,7 +189,11 @@ pub fn bare_baseline(
     bare_cfg.barrel_insert_b_m = 0.0;
     bare_cfg.include_bare_baseline = false;
     let can = bare_muzzle_can(bare_cfg.drive().bore_diameter_m);
-    let result = run_simulation_can(&can, &bare_cfg, stop, &mut on_progress, 0.0)?;
+    let result = run_simulation_can(&can, &bare_cfg, stop.clone(), &mut on_progress, 0.0);
+    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(BARE_STOPPED.into());
+    }
+    let result = result?;
     let stored = BareBaseline {
         metrics: result.metrics,
         farfield: result.farfield,

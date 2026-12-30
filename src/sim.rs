@@ -369,7 +369,20 @@ pub fn run_simulation(
     let can = load_can(path, &cfg.orient)?;
     let mut result = run_simulation_can(&can, cfg, stop.clone(), on_progress, can.length as f64)?;
     if cfg.include_bare_baseline {
-        attach_bare_baseline(&mut result, cfg, stop)?;
+        if stop.load(Ordering::Relaxed) {
+            if let Some(bare) = crate::baseline::cached_baseline(cfg) {
+                result.bare_delta = Some(BareDelta::from_pair(
+                    &result.metrics,
+                    &result.farfield,
+                    &bare,
+                ));
+                result.bare = Some(bare);
+            }
+        } else if let Err(e) = attach_bare_baseline(&mut result, cfg, stop.clone()) {
+            if e != crate::baseline::BARE_STOPPED {
+                return Err(e);
+            }
+        }
     }
     Ok(result)
 }
