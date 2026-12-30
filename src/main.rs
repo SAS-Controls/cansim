@@ -4,13 +4,18 @@ mod gui;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() > 1 {
+    if args.len() > 1 && args.get(1).map(|s| s.as_str()) != Some("--open") {
         #[cfg(windows)]
         attach_parent_console();
         let code = cansim::cli::run_cli(&args);
         std::process::exit(code);
     }
-    if let Err(e) = gui::run_gui() {
+    let open = if args.get(1).map(|s| s.as_str()) == Some("--open") {
+        args.get(2).map(std::path::PathBuf::from)
+    } else {
+        None
+    };
+    if let Err(e) = gui::run_gui_with(open) {
         eprintln!("GUI failed: {e}");
         std::process::exit(1);
     }
