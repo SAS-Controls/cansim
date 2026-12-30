@@ -34,9 +34,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 
-const BG_DARK: Color32 = Color32::from_rgb(0x1E, 0x1E, 0x1E);
-const BG_MEDIUM: Color32 = Color32::from_rgb(0x2B, 0x2B, 0x2B);
-const BG_CARD: Color32 = Color32::from_rgb(0x33, 0x33, 0x33);
+const BG_DARK: Color32 = Color32::from_rgb(0x0C, 0x0C, 0x0E);
+const BG_MEDIUM: Color32 = Color32::from_rgb(0x14, 0x14, 0x16);
+const BG_CARD: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x1F);
 const BG_CARD_HOVER: Color32 = Color32::from_rgb(0x3E, 0x3E, 0x3E);
 const BG_INPUT: Color32 = Color32::from_rgb(0x14, 0x14, 0x14);
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xEA, 0xEA, 0xEA);
@@ -179,6 +179,83 @@ pub struct CanSimApp {
     help_open: bool,
     /// Multiplier on the Fit scale. 1.0 shows the whole cutaway.
     view_zoom: f32,
+    tab: BenchTab,
+    camera: cansim::view3d::OrbitCamera,
+    mesh_preview: Option<cansim::view3d::MeshPreview>,
+    mesh_key: String,
+    view3d_tex: Option<TextureHandle>,
+    view3d_stamp: String,
+    xray: bool,
+    half_section: bool,
+    host_gun: HostGun,
+    baffles: Vec<cansim::baffles::BaffleStation>,
+    profile: cansim::baffles::BoreProfile,
+    clearance: cansim::baffles::ClearanceReport,
+    result_view: ResultView,
+    tracers: Vec<cansim::flowviz::Tracer>,
+    tracer_frame: usize,
+    /// Timeline position 0 is ambient air filling the can, before frame 0.
+    show_ambient: bool,
+    settings: cansim::settings::AppSettings,
+    settings_open: bool,
+    material: String,
+    suppressor_thread: String,
+    adapter: String,
+    barrel_thread: String,
+    remote_status: String,
+    gcsim_metrics: Option<cansim::gcsim::GcsimMetrics>,
+    gcsim_frames: Vec<CutawayFrame>,
+    section_cut: cansim::baffles::SectionCut,
+    show_3d_results: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BenchTab {
+    Design,
+    Simulate,
+    Results,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostGun {
+    Off,
+    Pistol,
+    Rifle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResultView {
+    Temperature,
+    Speed,
+    Mach,
+    Pressure,
+    Streamlines,
+    Particles,
+    Schlieren,
+    ThreePanel,
+    /// Older CanSim colormaps that the Bench views do not replace.
+    Classic(ColorMap),
+}
+
+impl ResultView {
+    fn colormap(self) -> ColorMap {
+        match self {
+            ResultView::Temperature | ResultView::Particles => ColorMap::Temperature,
+            ResultView::Speed | ResultView::Streamlines => ColorMap::Velocity,
+            ResultView::Mach => ColorMap::Mach,
+            ResultView::Pressure => ColorMap::Pressure,
+            ResultView::Schlieren => ColorMap::Schlieren,
+            ResultView::ThreePanel => ColorMap::ThreePanel,
+            ResultView::Classic(cmap) => cmap,
+        }
+    }
+
+    fn uses_classic_render(self) -> bool {
+        matches!(
+            self,
+            ResultView::Schlieren | ResultView::ThreePanel | ResultView::Classic(_)
+        )
+    }
 }
 
 impl Default for CanSimApp {
@@ -265,6 +342,40 @@ impl Default for CanSimApp {
             theme_ready: false,
             help_open: false,
             view_zoom: 1.0,
+            tab: BenchTab::Design,
+            camera: cansim::view3d::OrbitCamera {
+                yaw: 0.85,
+                pitch: 0.38,
+                distance: 0.28,
+                pan_x: 0.0,
+                pan_y: 0.0,
+                target: [0.0, 0.0, 0.08],
+            },
+            mesh_preview: None,
+            mesh_key: String::new(),
+            view3d_tex: None,
+            view3d_stamp: String::new(),
+            xray: true,
+            half_section: true,
+            host_gun: HostGun::Pistol,
+            baffles: Vec::new(),
+            profile: cansim::baffles::BoreProfile::default(),
+            clearance: cansim::baffles::ClearanceReport::default(),
+            result_view: ResultView::Temperature,
+            tracers: Vec::new(),
+            tracer_frame: usize::MAX,
+            show_ambient: true,
+            settings: cansim::settings::AppSettings::load(),
+            settings_open: false,
+            material: "PA6-CF, printed".into(),
+            suppressor_thread: "1/2x28".into(),
+            adapter: "Direct thread".into(),
+            barrel_thread: "1/2x28".into(),
+            remote_status: String::new(),
+            gcsim_metrics: None,
+            gcsim_frames: Vec::new(),
+            section_cut: cansim::baffles::SectionCut::default(),
+            show_3d_results: false,
         }
     }
 }
@@ -401,6 +512,10 @@ impl CanSimApp {
     }
 
     fn refresh_preview(&mut self) {
+        // The Bench shell draws the STL from the triangle mesh. Skip the old
+        // CPU slice preview so loading a can stays a mesh upload.
+        return;
+        #[allow(unreachable_code)]
         let key_a = self.slot_key(&self.path_a, self.thread_mm_a, self.thread_auto_a);
         let key_b = if self.compare {
             self.slot_key(&self.path_b, self.thread_mm_b, self.thread_auto_b)
@@ -751,6 +866,7 @@ impl CanSimApp {
         let Some(result) = self.result_a.clone() else {
             return;
         };
+        self.cmap = self.result_view.colormap();
         let result_b = self.result_b.clone();
         let cmap = self.cmap;
         let three_panel = self.three_panel.sanitize();
@@ -825,6 +941,7 @@ impl CanSimApp {
         let Some(frame) = self.frame_a_now().or_else(|| self.current_frame().cloned()) else {
             return;
         };
+        self.cmap = self.result_view.colormap();
         let mut overlay = self.overlay_for(if self.result_b.is_some() {
             "Can A"
         } else {
@@ -1103,6 +1220,7 @@ impl CanSimApp {
     }
 
     fn apply_session(&mut self, session: SavedSession) {
+        let restore = self.stl_path_for_session(&session.a.stl_name);
         self.reset_all();
         self.apply_config(&session.config);
         self.compare = session.compare;
@@ -1135,6 +1253,9 @@ impl CanSimApp {
         self.timeline_idx = 0;
         self.play_t = 0.0;
         self.play = false;
+        self.show_ambient = true;
+        self.tracers.clear();
+        self.tracer_frame = usize::MAX;
         self.progress = 1.0;
         self.view_stamp.clear();
         self.view_b_stamp.clear();
@@ -1148,6 +1269,38 @@ impl CanSimApp {
         } else {
             format!("DONE  Opened {name}. Keep Baseline or Open 2nd Sim to compare.")
         };
+        if let Some(path) = restore {
+            self.path_a = Some(path);
+            self.mesh_key.clear();
+            self.ensure_design_loaded();
+        }
+    }
+
+    /// Saved runs keep the fluid result. The 3D viewer still needs the STL
+    /// triangles, so reopen the matching file when it is still on disk.
+    fn stl_path_for_session(&self, stl_name: &str) -> Option<std::path::PathBuf> {
+        let stem = std::path::Path::new(stl_name)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| stl_name.to_string());
+        let matches = |path: &std::path::Path| {
+            path.file_stem()
+                .map(|s| s.to_string_lossy() == stem)
+                .unwrap_or(false)
+                && path.is_file()
+        };
+        if let Some(path) = self.path_a.as_ref() {
+            if matches(path) {
+                return Some(path.clone());
+            }
+        }
+        for run in &self.settings.recent {
+            let path = std::path::PathBuf::from(&run.path);
+            if matches(&path) {
+                return Some(path);
+            }
+        }
+        None
     }
 
     fn save_sim_dialog(&mut self) {
@@ -1637,6 +1790,11 @@ impl CanSimApp {
                 let done_status = self.status.clone();
                 self.apply_slice_to_results();
                 self.status = done_status;
+                self.frame_idx = 0;
+                self.play = false;
+                self.show_ambient = true;
+                self.tracers.clear();
+                self.tracer_frame = usize::MAX;
             }
             self.running = false;
             self.rx = None;
@@ -2305,44 +2463,64 @@ impl eframe::App for CanSimApp {
             self.play_speed = cansim::playback::clamp_play_speed(self.play_speed);
             let dt = self.last_tick.elapsed().as_secs_f32();
             if dt > cansim::playback::live_frame_interval_s(self.play_speed) {
-                if self.comparing_results() {
-                    let timeline = self.shared_timeline();
-                    if !timeline.is_empty() {
-                        self.timeline_idx += 1;
-                        if self.timeline_idx >= timeline.len() {
-                            if self.loop_play {
-                                self.timeline_idx = 0;
-                            } else {
-                                self.timeline_idx = timeline.len() - 1;
-                                self.play = false;
+                if self.show_ambient {
+                    self.show_ambient = false;
+                    self.frame_idx = 0;
+                    self.last_tick = Instant::now();
+                } else {
+                    if self.comparing_results() {
+                        let timeline = self.shared_timeline();
+                        if !timeline.is_empty() {
+                            self.timeline_idx += 1;
+                            if self.timeline_idx >= timeline.len() {
+                                if self.loop_play {
+                                    self.timeline_idx = 0;
+                                } else {
+                                    self.timeline_idx = timeline.len() - 1;
+                                    self.play = false;
+                                }
+                            }
+                            self.play_t = timeline[self.timeline_idx];
+                            if let Some(r) = &self.result_a {
+                                self.frame_idx = cansim::compare::frame_index_at_time(
+                                    &cansim::compare::frame_times(r),
+                                    self.play_t,
+                                );
                             }
                         }
-                        self.play_t = timeline[self.timeline_idx];
-                        if let Some(r) = &self.result_a {
-                            self.frame_idx = cansim::compare::frame_index_at_time(
-                                &cansim::compare::frame_times(r),
-                                self.play_t,
-                            );
-                        }
-                    }
-                } else if let Some(r) = &self.result_a {
-                    if !r.frames.is_empty() {
-                        self.frame_idx += 1;
-                        if self.frame_idx >= r.frames.len() {
-                            if self.loop_play {
-                                self.frame_idx = 0;
-                            } else {
-                                self.frame_idx = r.frames.len() - 1;
-                                self.play = false;
+                    } else if let Some(r) = &self.result_a {
+                        if !r.frames.is_empty() {
+                            self.frame_idx += 1;
+                            if self.frame_idx >= r.frames.len() {
+                                if self.loop_play {
+                                    self.frame_idx = 0;
+                                    self.show_ambient = true;
+                                } else {
+                                    self.frame_idx = r.frames.len() - 1;
+                                    self.play = false;
+                                }
+                            }
+                            if !self.show_ambient {
+                                self.play_t = r.frames[self.frame_idx].t;
                             }
                         }
-                        self.play_t = r.frames[self.frame_idx].t;
                     }
+                    self.last_tick = Instant::now();
                 }
-                self.last_tick = Instant::now();
             }
         }
 
+        self.ensure_design_loaded();
+        self.draw_bench_shell(ctx);
+        if self.help_open {
+            self.draw_help_window(ctx);
+        }
+        if self.running || self.play || self.exporting {
+            ctx.request_repaint();
+        }
+        return;
+
+        #[allow(unreachable_code)]
         egui::TopBottomPanel::top("header")
             .exact_height(52.0)
             .frame(Frame::none().fill(BG_MEDIUM).inner_margin(Margin {
@@ -4043,19 +4221,19 @@ fn help_guide(ui: &mut egui::Ui) {
     help_heading(ui, "Quick Start");
     help_body(
         ui,
-        "1. In 1. Geometry, load a suppressor STL with Browse A. Confirm the breech is on the left and the muzzle is on the right. Use Flip Breech / Muzzle or Axis if the cutaway is reversed.",
+        "1. Click Load STL and choose a suppressor. Confirm the breech is on the left and the muzzle is on the right. Use Settings for Flip Breech / Muzzle or Axis if the can is reversed.",
     );
     help_body(
         ui,
-        "2. In 2. Ballistics, pick Load / Caliber and barrel length. Those set the muzzle uncorking pressure, gas temperature, and blowdown. Thread depth seats a cylindrical barrel inside the rear threads so the blast chamber starts at the barrel muzzle. Drag the slider, type millimetres, pick 1/2×28 or 5/8×24, or click the cutaway. The preview updates before Run. Simulate bullet is on by default: the bullet plugs each baffle bore and pushes a precursor wave. Turn it off for a gas-only run that matches older versions.",
+        "2. On the right, pick Load / Caliber and barrel length. Those set the muzzle uncorking pressure, gas temperature, and blowdown. Thread depth seats a cylindrical barrel inside the rear threads so the blast chamber starts at the barrel muzzle. Drag the slider, type millimetres, or pick 1/2×28 or 5/8×24. Simulate bullet is on by default: the bullet plugs each baffle bore and pushes a precursor wave. Turn it off for a gas-only run that matches older versions.",
     );
     help_body(
         ui,
-        "3. Leave the virtual mic at the same distance and angle for every can you want to compare, then click Run at the bottom of the left sidebar. After the run, Speed plays the saved frames from 0.02× slow motion up to 4.00×.",
+        "3. Leave the virtual mic at the same distance and angle for every can you want to compare, then click Run on the right. After the run, Speed plays the saved frames from 0.02× slow motion up to 4.00×. Timeline position 0 is ambient air filling the can.",
     );
     help_body(
         ui,
-        "4. After the solve, play the frames, switch views, and export an MP4, PNG, or CSV. Load STL B and enable Compare A vs B to screen two designs together. Compare Fit keeps both cans on screen. Use Fit, -, +, or Ctrl+mouse wheel to zoom, then scroll or drag to pan.",
+        "4. After the solve, play the frames, switch Temperature, Speed, Mach, Pressure, Streamlines, Particles, Schlieren, or 3-Panel, and export an MP4, GIF, PNG, or CSV. Classic keeps OpenFOAM Pro, Velocity, Log overpressure, and Overpressure. Turn on Compare A vs B and Browse B to screen two designs together. The Results tab shows both cutaways, stacked or side by side.",
     );
     help_body(
         ui,
@@ -4485,7 +4663,7 @@ fn waveform_ui(ui: &mut egui::Ui, t: &[f64], p: &[f64], play_t: f64, color: Colo
         return;
     }
     let (rect, _) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 62.0), egui::Sense::hover());
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 48.0), egui::Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 4.0, BG_INPUT);
     painter.rect_stroke(rect, 4.0, Stroke::new(1.0_f32, BORDER));
@@ -4540,7 +4718,13 @@ fn app_icon() -> egui::IconData {
     }
 }
 
+include!("bench_shell.rs");
+
 pub fn run_gui() -> eframe::Result<()> {
+    run_gui_with(None)
+}
+
+pub fn run_gui_with(open: Option<std::path::PathBuf>) -> eframe::Result<()> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 920.0])
@@ -4552,9 +4736,24 @@ pub fn run_gui() -> eframe::Result<()> {
     eframe::run_native(
         &title,
         opts,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             apply_theme(&cc.egui_ctx);
-            Ok(Box::new(CanSimApp::default()))
+            let mut app = CanSimApp::default();
+            if let Some(path) = open.clone() {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("");
+                if ext.eq_ignore_ascii_case("cansim") {
+                    app.open_sim_path(&path);
+                } else if ext.eq_ignore_ascii_case("gcsim") {
+                    app.open_gcsim(&path);
+                } else {
+                    app.path_a = Some(path);
+                    app.thread_auto_a = true;
+                }
+            }
+            Ok(Box::new(app))
         }),
     )
 }

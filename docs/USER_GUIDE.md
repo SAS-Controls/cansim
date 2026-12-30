@@ -1,8 +1,8 @@
-# CanSim v0.2.25 User Guide
+# CanSim v0.2.26 User Guide
 
 How to set up CanSim, what every setting does, and how to choose between 2D and 3D and between the five quality levels.
 
-CanSim v0.2.25 · Windows 10/11 · Portable desktop app
+CanSim v0.2.26 · Windows 10/11 · Portable desktop app
 
 ## Contents
 
@@ -19,33 +19,29 @@ CanSim v0.2.25 · Windows 10/11 · Portable desktop app
 
 ## Screenshots
 
-![Cutaway preview with 2D Axi Fast and bare-muzzle baseline](screenshots/cansim_v0225_preview.png)
+![Design view with the 3D can and half-section](screenshots/cansim_v0226_design.png)
 
-*Cutaway preview in v0.2.25. Mode is 2D Axi, Quality is Fast, and Bare-muzzle baseline is checked. Thread shows the seated barrel depth.*
+*Design view in v0.2.26. The 3D can is translucent, baffle throats are ringed and labelled, and the lower panel is the half-section with the bullet in the bore.*
 
-![Virtual Mic card with bare-muzzle baseline](screenshots/cansim_v0225_virtualmic.png)
+![Live temperature view on the Simulate tab](screenshots/cansim_v0226_temperature.png)
 
-*Virtual Mic keeps Distance and Angle for the near probe. Bare-muzzle baseline is on by default.*
+*Simulate tab. Temperature stays dark in ambient air and turns bright where the gas is hot. Speed, Mach, Pressure, Streamlines, Particles, Schlieren, 3-Panel, and Classic use the same timeline.*
 
-![Compare preview of Can A and Can B](screenshots/cansim_v0220_compare_preview.png)
+![Results dashboard](screenshots/cansim_v0226_results.png)
 
-*Compare preview. Both cans use the same settings, and Auto Thread shows each detected insertion depth.*
+*Results dashboard. The quieter-than-bare figure sits with 1 m and shooter's-ear dB(A) for the can and the bare muzzle, plus the pressure and sound traces.*
 
-![Slice angle set to 45 degrees](screenshots/cansim_v0220_slice_angle.png)
+![Particle tracers](screenshots/cansim_v0226_particles.png)
 
-*Slice angle and its shortcut buttons. After a 3D run, the same control re-cuts the stored volume.*
+*Particles. Orange is propellant gas. Blue is the air that started inside the can. The opening frame is ambient air filling the can.*
 
-![Finished run metrics with far-field and bare-muzzle comparison](screenshots/cansim_v0225_metrics.png)
+## Window layout
 
-*Finished 2D Axi Fast run. The acoustics strip lists the near-mic peak, A-weighted peak, 1 m and shooter's-ear levels, and the quieter-than-bare deltas.*
+The top bar switches **DESIGN**, **SIMULATE**, and **RESULTS**. The left sidebar shows the design name, checks, and recent runs. The centre is the 3D viewer, or the flow view after a run. The lower panel is the half-section, or the results dashboard on the Results tab. The right panel holds Suppressor and Shot settings, plus the solver controls that older CanSim versions kept in the left sidebar.
 
-![3-Panel Compare view](screenshots/cansim_v0220_threepanel.png)
+Drag with the left mouse button to orbit the 3D can. Drag with the right or middle button to pan. The wheel zooms. **Reset view** restores the fitted camera. **X-ray** keeps the tube translucent so the baffles stay visible. **Half section** cuts the near half away. The host menu draws a pistol or rifle silhouette with the can mounted.
 
-*3-Panel stacks Pressure, Velocity, and Schlieren for both cans.*
-
-![Help and Settings Guide](screenshots/help_guide.png)
-
-*The built-in Help guide, including the 1 m meter, the SAAMI ear station, and the bare-muzzle baseline. Esc closes it.*
+**Open .gcsim** reads a suppressor-sim result into the same viewer and dashboard. **Send to my GPU server** is optional. Enter the server address and key in Settings. Those values stay in `cansim-settings.json` beside the executable. The local solver does not need the server.
 
 ## Quick start
 
@@ -53,12 +49,12 @@ CanSim v0.2.25 · Windows 10/11 · Portable desktop app
 
 1. **Open CanSim.** Download [CanSim.exe from the CanSim releases](https://github.com/SAS-Controls/cansim/releases), extract it if it came in a ZIP, copy it to any folder, and double-click it. It is a single 64-bit Windows executable. No installer, OpenFOAM, WSL, Docker, Python, or FFmpeg is needed.
 2. **Export your model as STL.** Export the complete suppressor, including its outer tube and internal baffles, from CAD as a binary or ASCII STL in millimetres. CanSim imports only STL files, so convert STEP or other CAD formats first.
-3. **Load the STL.** In 1. Geometry, click Browse A, or drag the STL into the window. To compare two designs, turn on Compare A vs B and load the second file with Browse B. Check the overall length and outside diameter shown in the status line.
-4. **Check orientation.** Leave Axis on Auto unless the preview is sideways; then choose X, Y, or Z. If the muzzle is on the left, click Flip Breech / Muzzle.
-5. **Set the ballistics.** In 2. Ballistics, choose Load / Caliber and Barrel length. Check that Thread ends where the barrel should end inside the rear socket. Leave Simulate bullet on for a normal shot.
+3. **Load the STL.** Click Load STL, or drag the STL into the window. The 3D viewer and half-section update from the mesh. To compare two designs, turn on Compare A vs B and load the second file with Browse B.
+4. **Check orientation.** Open Settings. Leave Axis on Auto unless the preview is sideways; then choose X, Y, or Z. If the muzzle is on the left, click Flip Breech / Muzzle.
+5. **Set the shot.** On the right, choose Load / Caliber and Barrel length. Check that Thread depth ends where the barrel should end inside the rear socket. Leave Simulate bullet on for a normal shot.
 6. **Choose the solver.** In 3. Solver, 3D is the default. Use 2D Axi for a fast axisymmetric screen. Adjust Slice angle to inspect clips, ports, or helical passages.
 7. **Place the virtual microphone.** In 4. Virtual Mic, keep the default 35 mm and 90°, or choose another position and use it for every design you compare.
-8. **Run and save.** Click Run at the bottom of the left sidebar. When the run is DONE, review the animation and metrics, then click Save Sim to keep a .cansim file. Export MP4, PNG, or CSV as needed.
+8. **Run and save.** Click Run on the right settings panel. When the run finishes, review the animation and metrics, then click Save to keep a .cansim file. Export MP4, PNG, or CSV from the Results tab.
 
 Hover over any control for a short explanation. ? Help opens the built-in guide, and Esc closes it. The repository's testdata folder contains two .22 LR STL files for a first test.
 
@@ -66,10 +62,10 @@ Hover over any control for a short explanation. ? Help opens the built-in guide,
 
 | Control | Options and default | What it does |
 | --- | --- | --- |
-| Browse A | Binary or ASCII .stl; none loaded | Loads the primary suppressor, Can A. |
+| Load STL | Binary or ASCII .stl; none loaded | Loads the primary suppressor, Can A. |
 | Compare A vs B | Off by default | Shows Can B and runs both cans with the same settings. Can A solves first, then Can B. |
 | Browse B | Binary or ASCII .stl | Loads the second suppressor. Shown when Compare A vs B is on. |
-| Drag and drop | .stl or .cansim | A dropped STL replaces Can A, unless Compare is on and Can B is empty, in which case it loads Can B. A dropped .cansim file opens the saved run. |
+| Drag and drop | .stl, .cansim, or .gcsim | A dropped STL replaces Can A, unless Compare is on and Can B is empty, in which case it loads Can B. A dropped .cansim file opens the saved run. A dropped .gcsim file opens a suppressor-sim result. |
 | Axis | Auto (default), X, Y, Z | Selects the STL axis that runs along the bore. Auto picks the longest side of the model's bounding box. |
 | Flip Breech / Muzzle | Automatic direction; click to reverse | Swaps the inlet and outlet ends. CanSim initially treats the end with the wider opening as the threaded breech. |
 | Reset | Button | Stops any run, clears both cans and all results, and restores the default simulation settings. Save first if you want to keep the run. |
@@ -253,22 +249,19 @@ As a real timing reference, one 3D Standard run of a 30 × 180 mm can on a Core 
 
 | Control | Options and default | What it does |
 | --- | --- | --- |
-| Play / Pause | Plays automatically after a run | Starts or pauses the recorded animation. |
-| < and > | Buttons | Moves one frame backward or forward. |
-| Timeline | Slider | Moves directly to any recorded frame. |
-| Loop | On by default | Restarts from the first frame at the end. |
-| Speed | 0.02×–4.00×; default 1.00× | Logarithmic slider; you can also type a value. Changes playback and MP4 export speed only, not the simulation. |
-| Fit / − / + | Fit is 100% | Fit shows the whole cutaway. In Compare, Stacked Fit splits the viewport so Can A and Can B both stay fully visible, including on 1366×768 and 1280×800 windows. Side by side fits both columns in the pane. − and + zoom, and the percent readout is relative to Fit. Ctrl+mouse wheel zooms while the pointer is over the viewport. Past Fit, scroll or drag to pan. |
-| OpenFOAM Pro | Default view | Gas speed in m/s with a Turbo color scale and light Schlieren contrast. |
-| Velocity (m/s) | View | Local gas speed. |
-| Mach number | View | Local gas speed divided by the local speed of sound. |
-| Log overpressure | View | Pressure above ambient on a logarithmic scale, showing both the strong pulse and weaker distant waves. |
-| Pressure (bar) | View | Uses the same logarithmic overpressure display as Log overpressure in this version. |
-| Temperature (K) | View | Gas temperature in kelvin. |
-| Numerical Schlieren | View | Magnitude of density changes, which makes shock waves visible. |
-| Overpressure Δp | View | Signed difference from ambient pressure, in bar, including the negative phase. |
-| 3-Panel (Press / Vel / Schlieren) | View | Stacks three synchronized field images. The slots start as Pressure, Velocity, and Schlieren. |
-| Panel 1 / 2 / 3 | Shown in 3-Panel | Chooses the field mode in each stacked slot. Any field view can go in any slot. Live view, playback, PNG, and MP4 follow the chosen slots. |
+| Play / Pause | Starts paused on the ambient frame | Starts or pauses the recorded animation. |
+| Timeline | Slider | Position 0 is ambient air filling the can. Later positions are the recorded frames. |
+| Loop | On by default | Restarts from the ambient frame at the end. |
+| Temperature | Default view | Dark in ambient air, bright in hot gas, with a colormap legend. |
+| Speed | View | Local gas speed in m/s, with a colormap legend. |
+| Mach | View | Local gas speed divided by the local speed of sound. |
+| Pressure | View | Gas pressure, with a colormap legend. |
+| Streamlines | View | Short flow lines coloured by speed. |
+| Particles | View | Orange is propellant gas. Blue is the air that started inside the can. |
+| Schlieren | View | Numerical density-gradient picture, the same kind of image a shadowgraph records. |
+| 3-Panel | View | Three synced fields stacked together. The slots start as Log overpressure, OpenFOAM Pro, and Schlieren, and each slot can be switched. |
+| Classic | Menu | OpenFOAM Pro, Velocity, Log overpressure, and Overpressure, the colormaps from earlier CanSim versions. |
+| 3D | Toggle | Shows the mesh viewer beside the flow result. |
 
 ### Metrics
 
@@ -279,7 +272,7 @@ As a real timing reference, one 3D Standard run of a 30 × 180 mm can on a Core 
 | A-weighted SEL | A-weighted sound exposure from the IEC 61672 filtered waveform. |
 | A-weighted peak | Instantaneous peak of the A-weighted waveform, in dB(A) re 20 µPa. CanSim resamples to 48 kHz, applies A-weighting, and takes the largest absolute sample. This is not Fast (125 ms) or Impulse (35 ms) RMS. A meter on Fast or Impulse reads lower on a blast. |
 | 1 m 90° | Far-field level 1 m from the blast exit, beside the muzzle, at bore height. This is the MIL-STD-1474E / SAAMI Z299.6 muzzle position. The CFD mesh cannot reach 1 m, so CanSim records pressure and velocity on a closed surface around the muzzle and propagates with a Kirchhoff surface integral. |
-| Shooter's ear | SAAMI Z299.6 long-gun user's ear: 152 mm from the bore on the ejection-port side, at bore height, and 305 mm behind the breech face. With barrel length L, the ear is L + 305 mm behind the bare muzzle. A can moves the blast exit forward by the can length, and the ear stays fixed on the rifle. |
+| Shooter's ear | SAAMI Z299.6 long-gun user's ear: 152 mm from the bore on the ejection-port side, at bore height, and 305 mm behind the breech face. With barrel length L, the ear is L + 305 mm behind the bare muzzle. A can moves the blast exit forward by the can length minus the barrel insertion, and the ear stays fixed on the rifle. |
 | Quieter than bare | Bare-muzzle level minus the can level, in dB SPL and dB(A), at the near mic, at 1 m, and at the ear. A positive number means the can is quieter than the bare muzzle. |
 | Exit jet peak | Highest gas speed leaving the muzzle, in m/s. |
 | Breech impulse | Positive pressure above ambient at the breech, accumulated over time, in Pa·s. Peak breech pressure is shown beside it. A quieter design may have a higher breech impulse. |
@@ -302,8 +295,9 @@ Use CanSim to rank designs run under identical conditions. Absolute decibel valu
 | Open Two Sims | Two .cansim files | Opens two saved simulations and compares them without solving again. |
 | Close Compare | Button | Leaves comparison mode and returns to the single-can view. Can A stays loaded. |
 | Stacked / Side by side | Layout toggle | Stacked places Can A above Can B and Fit splits the available height evenly so both cans stay on screen together. Side by side uses two columns that fit the pane. Both panels share the colormap and the same simulation time. |
-| MP4 / Export MP4 | H.264 .mp4 | Exports the current view as an animation, including Compare and the chosen 3-Panel slots, at the selected playback Speed. |
-| PNG / Export Frame (PNG) | .png | Saves the current frame, including the chosen 3-Panel slots. |
+| MP4 | H.264 .mp4 | Exports the playback animation. MP4 is self-contained H.264. |
+| GIF | .gif | Exports the temperature playback, starting from ambient air in the can. |
+| PNG | .png | Saves the current frame. A 3-Panel view keeps the three chosen slots. |
 | CSV / Export CSV | .csv | Saves the near-mic waveform plus 1 m and ear pressures, then a metrics block with A-weighted peaks, bare-muzzle levels, and quieter-than-bare deltas. |
 
 The CSV waveform columns are `t_s`, `p_mic_Pa`, `dp_mic_Pa`, `p_breech_Pa`, `v_exit_m_s`, `p_1m_Pa`, and `p_ear_Pa`. After a blank line the file lists peak SPL, A-weighted peak, A-weighted SEL, and the quieter-than-bare deltas. Saved files from v0.2.10 and v0.2.11 reopen as gas-only runs. Sessions saved before thread detection was added reopen with the barrel flush against the rear face. Older `.cansim` files reopen without far-field or bare-baseline numbers.
@@ -351,7 +345,7 @@ Command-line runs detect orientation and thread depth automatically. They have n
 | A clip or port is missing from the 2D result | The selected flat cut may miss it, or the opposite side of that cut may be solid. Try another Slice angle, use Open clips, or run in 3D. |
 | Changing Slice angle changed the 2D setup | Moving the slider switches from Open clips or Azimuthal avg to a literal flat cut. Click Open clips to restore the default. |
 | Re-run to solve the fluid on this cut | The displayed 2D flow, or a reopened saved run, cannot be re-sliced. Reload the STL if needed and click Run. |
-| Load a suppressor STL first. | Load Can A with Browse A. A reopened .cansim file can be viewed, but rerunning requires the original STL. |
+| Load a suppressor STL first. | Load Can A with Load STL. A reopened .cansim file can be viewed, but rerunning requires the original STL. |
 | Compare mode needs STL B | Load Can B with Browse B or turn off Compare A vs B. |
 | Narrow gaps look closed, or thin features are missing | The solver grid may be too coarse. Try a higher quality. Remember that the sharp wall overlay is only a display layer. |
 | Solver reports a non-physical state, collapsed time step, or inverted solid mask | The calculation stopped because the mesh or flow became invalid. Check the STL for damaged geometry, verify orientation and thread depth, and review any Custom gas values before rerunning. |
@@ -361,4 +355,4 @@ Command-line runs detect orientation and thread depth automatically. They have n
 
 ---
 
-Based on the CanSim v0.2.25 README and source code.
+Based on the CanSim v0.2.26 README and source code.
