@@ -1,8 +1,8 @@
-# CanSim v0.2.37 User Guide
+# CanSim v0.2.38 User Guide
 
 How to set up CanSim, what every setting does, and how to choose between 2D and 3D and between the five quality levels.
 
-CanSim v0.2.37 · Windows 10/11 · Portable desktop app
+CanSim v0.2.38 · Windows 10/11 · Portable desktop app
 
 ## Contents
 
@@ -10,6 +10,7 @@ CanSim v0.2.37 · Windows 10/11 · Portable desktop app
 - [Geometry and import settings](#geometry-and-import-settings)
 - [Ballistics and gas settings](#ballistics-and-gas-settings)
 - [Solver, microphone, and compute settings](#solver-microphone-and-compute-settings)
+- [Afterburn](#afterburn)
 - [2D Axi versus 3D](#2d-axi-versus-3d)
 - [Rotating the cutaway with Slice angle](#rotating-the-cutaway-with-slice-angle)
 - [Fast, Standard, High, Ultra, and Max](#fast-standard-high-ultra-and-max)
@@ -121,6 +122,7 @@ In Custom mode, changing Barrel does not rescale Peak, Gas T, or Decay, but it s
 | Control | Options and default | What it does |
 | --- | --- | --- |
 | Mode | 3D (default), 2D Axi | Chooses a full three-dimensional flow calculation or an axisymmetric approximation. |
+| Afterburn | Off by default | Optional CO and H2 afterburn on the 2D axisymmetric solver. See [Afterburn](#afterburn). |
 | Quality | Fast, Standard (default), High, Ultra, Max | Sets the solver grid size. Higher quality uses smaller cells and takes longer. |
 | View slice | Open clips (default), Slice 0°, Slice 90° | Chooses how the cutaway is taken. In 2D Axi it also determines the wall shape used by the solver. |
 | Slice angle | 0–359°, in 1° steps; default 0° | Rotates the can to show different view angles. Shortcut buttons: 0°, 30°, 45°, 60°, 90°. After a 3D run, drag it during playback to re-cut the stored volume. The copper bullet stays on the solver body in that re-cut. 2D Axi needs a new Run for a new flow cut. |
@@ -132,6 +134,28 @@ In Custom mode, changing Barrel does not rescale Peak, Gas T, or Decay, but it s
 | Stop | Button | Stops the current solve and keeps the loaded cans and settings. A stopped run covers only part of the shot; rerun before comparing it with completed runs. |
 
 3D runs use a GPU compute solver when a compatible DirectX 12 or Vulkan adapter is present, and fall back to the multi-core CPU solver otherwise. The header shows `GPU: <adapter>` or `CPU`. If the GPU rejects the 3D shader or reports a device error, CanSim continues the run on the CPU instead of closing. High, Ultra, and Max ask for a finer GPU grid; if that adapter cannot bind the buffers, CanSim coarsens the cells instead of failing the allocation. There is no thread-count setting. On a multi-core computer, close other heavy jobs during long 3D runs and run simulations one at a time. The app uses very little CPU while idle.
+
+## Afterburn
+
+**Afterburn** is off by default. Leave it off to keep the v0.2.37 blast result. Turn it on to let hot muzzle gas burn the oxygen already in the can.
+
+The Solver panel checkbox turns the model on. The mode picker then offers **First shot**, **Follow-up**, and **Both**.
+
+![Solver panel with Afterburn off](images/afterburn_off.png)
+
+Afterburn is unchecked in the Solver panel. The mode picker stays hidden, and the run matches v0.2.37.
+
+![Solver panel with Afterburn on and Both selected](images/afterburn_both.png)
+
+Checking Afterburn shows First shot, Follow-up, and Both. Both is selected here.
+
+- **First shot** fills the can with fresh air, 23.2% oxygen by mass.
+- **Follow-up** starts with the can interior oxygen-depleted. Air outside the can stays fresh.
+- **Both** solves those two cases and reports the first-round pop, first shot minus follow-up.
+
+The model carries propellant gas, CO, H2, and O2 with the same mass fluxes as the axisymmetric solver. A cell ignites at 960 K when fuel and oxygen are both present, and burning continues while the cell stays at or above 700 K. CO releases 283 kJ/mol and H2 releases 242 kJ/mol. The burn rate follows the resolved strain, with prefactor 4. `.22 LR` uses a published single-base muzzle-gas table. 9 mm, .300 BLK, and 5.56 use the Carfagno M2 double-base table. The bare-muzzle baseline uses the same afterburn settings.
+
+A 3D run with Afterburn on solves the 2D axisymmetric model, because the scalars are carried by that solver. The command line uses `--afterburn first`, `--afterburn follow`, or `--afterburn both`.
 
 ## 2D Axi versus 3D
 
@@ -333,6 +357,7 @@ Start-Process ".\CanSim.exe" -Wait -ArgumentList '--headless --stl "C:\Sims\can.
 | --no-bullet | Flag; off by default | Runs a gas-only simulation. |
 | --bare | Flag; on by default | Attaches the bare-muzzle baseline and prints quieter-than-bare deltas. |
 | --no-bare | Flag | Skips the bare-muzzle baseline. |
+| --afterburn | `first`, `follow`, or `both` | Turns on the optional afterburn model. `both` reports first-round pop. |
 | --t-end | 0.2–12 ms; default automatic | Overrides the simulated duration. The automatic duration already lengthens so the far-field surface pulse can finish. |
 | --out | Folder; default out | Writes waveform.csv, cutaway.png, a frames folder, and blast.mp4. |
 | --self-test | Separate command | Checks the solver, MP4 writer, playback, cutaways, and saved sessions without opening the window. |
@@ -361,4 +386,4 @@ Command-line runs detect orientation and thread depth automatically. They have n
 
 ---
 
-Based on the CanSim v0.2.37 README and source code.
+Based on the CanSim v0.2.38 README and source code.

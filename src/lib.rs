@@ -3,11 +3,12 @@
 /// Package version from `Cargo.toml`, used by the window title and docs.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Window and header title, for example `CanSim v0.2.37`.
+/// Window and header title, for example `CanSim v0.2.38`.
 pub fn app_title() -> String {
     format!("CanSim v{APP_VERSION}")
 }
 
+pub mod afterburn;
 pub mod ammo;
 pub mod axi;
 pub mod baseline;
@@ -20,6 +21,7 @@ pub mod export;
 pub mod farfield;
 pub mod gas;
 pub mod idle;
+pub mod jet;
 pub mod layout;
 pub mod mesh;
 pub mod metrics;

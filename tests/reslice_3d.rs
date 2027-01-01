@@ -85,6 +85,7 @@ fn result_with_volumes(snap: VolumeSnap) -> SimResult {
         farfield: cansim::farfield::FarFieldReport::default(),
         bare: None,
         bare_delta: None,
+        afterburn: None,
     }
 }
 

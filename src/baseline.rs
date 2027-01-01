@@ -57,6 +57,8 @@ struct CacheKey {
     quality: u8,
     mode: u8,
     bullet: bool,
+    afterburn: bool,
+    afterburn_mode: u8,
     custom: Option<(i32, i32, i32, i32)>,
 }
 
@@ -76,6 +78,8 @@ impl CacheKey {
             quality: quality_id(cfg.quality),
             mode: mode_id(cfg.mode),
             bullet: cfg.simulate_bullet,
+            afterburn: cfg.afterburn,
+            afterburn_mode: cfg.afterburn_mode.to_u8(),
             custom: if cfg.ammo == AmmoPreset::Custom {
                 custom
             } else {
@@ -86,8 +90,15 @@ impl CacheKey {
 
     fn file_stem(&self) -> String {
         format!(
-            "bare_a{}_b{}_q{}_m{}_u{}_{:?}",
-            self.ammo, self.barrel_c, self.quality, self.mode, self.bullet as u8, self.custom
+            "bare_a{}_b{}_q{}_m{}_u{}_ab{}{}_{:?}",
+            self.ammo,
+            self.barrel_c,
+            self.quality,
+            self.mode,
+            self.bullet as u8,
+            self.afterburn as u8,
+            self.afterburn_mode,
+            self.custom
         )
     }
 }

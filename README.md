@@ -175,6 +175,7 @@ CanSim --self-test
 CanSim --headless --stl mycan.stl --ammo 22lr-sv --barrel 16 --mode 2d --quality fast --mic-dist 35 --mic-angle 90 --out out
 CanSim --headless --stl mycan.stl --ammo 9mm-sub --barrel 16 --bare --out out
 CanSim --headless --stl mycan.stl --no-bullet --no-bare --out out
+CanSim --headless --stl mycan.stl --mode 2d --afterburn both --out out
 CanSim --help
 ```
 
@@ -191,6 +192,7 @@ Both files are stored threads-up (`Z = 180` breech, `Z = 0` muzzle). CanSim flip
 
 ## Changelog
 
+- **v0.2.38** — Optional **Afterburn**, off by default. The 2D axisymmetric solver can burn muzzle-gas CO and H2 with the oxygen in the can. First shot, Follow-up, and Both report first-round pop. `--afterburn first|follow|both` does the same from the command line. With Afterburn off, the v0.2.37 blast result is unchanged.
 - **v0.2.37** — The shooter's-ear station subtracts barrel insertion from the can length. A seated barrel already occupies the rear threads, so the blast exit sits `can length − insertion` ahead of the bare muzzle and the ear stays on the rifle. Near-mic and 1 m levels stay the same, and the cutaway and v0.2.25 controls stay the same.
 - **v0.2.25** — Results now include a bare-muzzle baseline, far-field levels at 1 m and the shooter's ear, and A-weighted peak dB(A). The near-mic probe stays at the chosen distance and angle. A closed Kirchhoff surface around the muzzle carries the blast out to those meter positions, and the run lengthens automatically so the surface pulse can finish. **Bare-muzzle baseline** is on by default in the GUI and CLI, cached per load, barrel, quality, and mode. Compare, the acoustics panel, `.cansim` files, and CSV export show dB and dB(A) quieter than bare. A short run that misses the far-field peak prints a warning.
 - **v0.2.24** — Fine STL cuts keep short wall chords, so rotated slices no longer drop a crossing and paint vertical streaks through the chamber or outside the tube. Multi-body STLs fill each closed shell and union the solids, so overlapping baffle or clip bodies no longer cancel into criss-cross walls. The white cutaway outline follows that gray solid boundary, and the seated barrel still shows the STL thread teeth. Compare Stacked Fit splits the viewport evenly so both cans stay on screen at 1920×1080 and on shorter laptop windows. Side by side fits both columns. The view bar adds Fit, zoom out, a percent readout, zoom in, and Ctrl+mouse wheel, and a zoomed viewport scrolls and pans. The Acoustics and Backpressure strip keeps waveforms, metrics, deltas, and the Settings differ badge reachable, and it scrolls when the window is too short.

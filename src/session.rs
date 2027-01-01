@@ -17,7 +17,8 @@ use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"CANSIM01";
 /// Combined format: PR #4 Can B settings plus PR #5 3D blast metadata.
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
+const VERSION_AFTERBURN: u32 = 8;
 const VERSION_FAR: u32 = 7;
 const VERSION_BLAST: u32 = 6;
 /// v0.2.20 saved-comparison files. Same as v4 plus optional Can B settings.
@@ -139,6 +140,7 @@ pub fn load_session(path: &Path) -> Result<SavedSession, String> {
         .map_err(|_| "This CanSim session is truncated.".to_string())?;
     let version = u32::from_le_bytes(ver);
     if version != VERSION
+        && version != VERSION_FAR
         && version != VERSION_BLAST
         && version != VERSION_COMPARE
         && version != VERSION_SLICE
@@ -324,6 +326,7 @@ fn synthetic_can(name: &str, spl: f64, wall_r: f32) -> SavedCan {
         farfield: crate::farfield::FarFieldReport::default(),
         bare: None,
         bare_delta: None,
+        afterburn: None,
     };
     let _ = wall_r;
     SavedCan {
@@ -385,6 +388,11 @@ fn write_session(out: &mut Vec<u8>, session: &SavedSession) -> Result<(), String
             None => write_u8(out, 0),
         }
     }
+    write_u8(out, session.config.afterburn as u8);
+    write_u8(out, session.config.afterburn_mode.to_u8());
+    write_f64(out, session.config.afterburn_t_ignite_k);
+    write_f64(out, session.config.afterburn_t_sustain_k);
+    write_f64(out, session.config.afterburn_strain_a);
     Ok(())
 }
 
@@ -472,6 +480,16 @@ fn read_session(raw: &[u8], version: u32) -> Result<SavedSession, String> {
     a.result.solved_slice_angle_deg = solved;
     if let Some(can_b) = b.as_mut() {
         can_b.result.solved_slice_angle_deg = solved;
+    }
+    if version >= VERSION_AFTERBURN {
+        config.afterburn = cur.u8()? != 0;
+        config.afterburn_mode = crate::afterburn::AfterburnMode::from_u8(cur.u8()?);
+        config.afterburn_t_ignite_k = cur.f64()?;
+        config.afterburn_t_sustain_k = cur.f64()?;
+        config.afterburn_strain_a = cur.f64()?;
+    } else {
+        config.afterburn = false;
+        config.afterburn_mode = crate::afterburn::AfterburnMode::First;
     }
     if cur.pos != raw.len() {
         return Err("This CanSim session has trailing data.".into());
@@ -571,6 +589,11 @@ fn read_config(cur: &mut Cursor<'_>) -> Result<SimConfig, String> {
         barrel_insert_b_m: 0.0,
         slice_angle_deg: 0.0,
         include_bare_baseline: true,
+        afterburn: false,
+        afterburn_mode: crate::afterburn::AfterburnMode::First,
+        afterburn_t_ignite_k: crate::afterburn::T_IGNITE_K,
+        afterburn_t_sustain_k: crate::afterburn::T_SUSTAIN_K,
+        afterburn_strain_a: crate::afterburn::STRAIN_A,
     })
 }
 
@@ -715,6 +738,7 @@ fn read_result(cur: &mut Cursor<'_>, version: u32) -> Result<SimResult, String> 
         } else {
             None
         },
+        afterburn: None,
     })
 }
 
