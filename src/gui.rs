@@ -130,6 +130,8 @@ pub struct CanSimApp {
     mic_mm: f32,
     mic_deg: f32,
     include_bare_baseline: bool,
+    afterburn: bool,
+    afterburn_mode: cansim::afterburn::AfterburnMode,
     cmap: ColorMap,
     three_panel: ThreePanelModes,
     running: bool,
@@ -218,6 +220,8 @@ impl Default for CanSimApp {
             mic_mm: 35.0,
             mic_deg: 90.0,
             include_bare_baseline: true,
+            afterburn: false,
+            afterburn_mode: cansim::afterburn::AfterburnMode::First,
             cmap: ColorMap::OpenFoamPro,
             three_panel: ThreePanelModes::default(),
             running: false,
@@ -299,6 +303,8 @@ impl CanSimApp {
         cfg.mic_distance_m = self.mic_mm as f64 / 1000.0;
         cfg.mic_angle_deg = self.mic_deg as f64;
         cfg.include_bare_baseline = self.include_bare_baseline;
+        cfg.afterburn = self.afterburn;
+        cfg.afterburn_mode = self.afterburn_mode;
         cfg.orient = self.orient();
         if self.ammo == AmmoPreset::Custom {
             cfg.custom = Some(BlastDrive {
@@ -1090,6 +1096,8 @@ impl CanSimApp {
         self.barrel_in = cfg.barrel_in as f32;
         self.simulate_bullet = cfg.simulate_bullet;
         self.include_bare_baseline = cfg.include_bare_baseline;
+        self.afterburn = cfg.afterburn;
+        self.afterburn_mode = cfg.afterburn_mode;
         self.mic_mm = (cfg.mic_distance_m * 1000.0) as f32;
         self.mic_deg = cfg.mic_angle_deg as f32;
         self.flip = cfg.orient.flip_breech;
@@ -2734,6 +2742,27 @@ impl eframe::App for CanSimApp {
                                 });
 
                                 card(ui, "3. Solver", |ui| {
+                                    ui.checkbox(&mut self.afterburn, "Afterburn")
+                                        .hover_tip("Off by default. When on, the 2D axisymmetric solver burns CO and H2 with can oxygen. First shot fills the can with fresh air. Follow-up starts with the can oxygen depleted.");
+                                    if self.afterburn {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.selectable_value(
+                                                &mut self.afterburn_mode,
+                                                cansim::afterburn::AfterburnMode::First,
+                                                "First shot",
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.afterburn_mode,
+                                                cansim::afterburn::AfterburnMode::Follow,
+                                                "Follow-up",
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.afterburn_mode,
+                                                cansim::afterburn::AfterburnMode::Both,
+                                                "Both",
+                                            );
+                                        });
+                                    }
                                     ui.horizontal(|ui| {
                                         ui.add_sized(
                                             Vec2::new(72.0, 22.0),

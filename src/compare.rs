@@ -381,6 +381,7 @@ mod tests {
             farfield: crate::farfield::FarFieldReport::default(),
             bare: None,
             bare_delta: None,
+            afterburn: None,
         }
     }
 

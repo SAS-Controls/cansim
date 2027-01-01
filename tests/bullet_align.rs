@@ -266,6 +266,7 @@ fn result_with(frames: Vec<CutawayFrame>, volumes: Vec<VolumeSnap>) -> SimResult
         farfield: cansim::farfield::FarFieldReport::default(),
         bare: None,
         bare_delta: None,
+        afterburn: None,
     }
 }
 

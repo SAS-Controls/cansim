@@ -71,6 +71,10 @@ pub struct AxiSolver {
     pub bullet: Option<BulletSpec>,
     pub bullet_nose_z: f64,
     pub t_uncork: f64,
+    /// Present only when afterburn is on. The hydro path is unchanged when this is empty.
+    pub species: Option<crate::afterburn::SpeciesField>,
+    /// Jet validation can turn the baffle momentum sink off. Production runs leave this on.
+    pub baffle_drag_enabled: bool,
 }
 
 impl AxiSolver {
@@ -94,6 +98,61 @@ impl AxiSolver {
             bullet: None,
             bullet_nose_z: breech_z,
             t_uncork: 0.0,
+            species: None,
+            baffle_drag_enabled: true,
+        }
+    }
+
+    /// Start passive-scalar transport and afterburn. Does nothing to the hydro state.
+    pub fn enable_afterburn(
+        &mut self,
+        class: crate::afterburn::PropellantClass,
+        follow_up: bool,
+        can_z0: f64,
+        can_z1: f64,
+        can_r: f64,
+        params: crate::afterburn::AfterburnParams,
+    ) {
+        let n = self.field.nz * self.field.nr;
+        let mut species = crate::afterburn::SpeciesField::new(n, class, params);
+        if follow_up {
+            for iz in 0..self.field.nz {
+                let z = self.field.z0 + (iz as f64 + 0.5) * self.field.dz;
+                if z < can_z0 || z > can_z1 {
+                    continue;
+                }
+                for ir in 0..self.field.nr {
+                    let r = (ir as f64 + 0.5) * self.field.dr;
+                    let id = self.field.idx(iz, ir);
+                    if r <= can_r && !self.field.static_solid[id] {
+                        species.y[id] = crate::afterburn::Species::depleted_air();
+                    }
+                }
+            }
+        }
+        self.species = Some(species);
+        self.prime_species_inlet();
+    }
+
+    fn prime_species_inlet(&mut self) {
+        let Some(species) = self.species.as_mut() else {
+            return;
+        };
+        let bore = self.drive.bore_radius();
+        let inlet = species.inlet;
+        let f = &self.field;
+        for iz in 0..f.nz {
+            let z = f.z0 + (iz as f64 + 0.5) * f.dz;
+            if z > self.breech_z + 0.001 {
+                continue;
+            }
+            for ir in 0..f.nr {
+                let r = (ir as f64 + 0.5) * f.dr;
+                let id = f.idx(iz, ir);
+                if !f.solid[id] && r <= bore + 0.55 * f.dr {
+                    species.y[id] = inlet;
+                }
+            }
         }
     }
 
@@ -276,6 +335,10 @@ impl AxiSolver {
         }
         let t_drive = self.drive_time();
         let inlet_open = self.bullet.is_none() || self.t >= self.t_uncork;
+        let rho_before: Option<Vec<f64>> = self.species.as_ref().map(|_| {
+            self.field.w.iter().map(|w| w.rho).collect()
+        });
+        let flux_field = self.species.as_ref().map(|_| self.field.clone());
         let u0 = prim_to_cons(&self.field.w, self.gamma);
         let l0 = residual(&self.field, &self.drive, t_drive, inlet_open, self.gamma);
         let mut f1 = self.field.clone();
@@ -289,13 +352,21 @@ impl AxiSolver {
         let l1 = residual(&f1, &self.drive, t_drive1, inlet_open1, self.gamma);
         heun_update(&mut self.field, &u0, &l0, &l1, dt, self.gamma);
         regularize_axis(&mut self.field);
-        baffle_drag(
-            &mut self.field,
-            self.breech_z,
-            self.muzzle_z,
-            self.gamma,
-            dt,
-        );
+        if let (Some(rho0), Some(flux_field)) = (rho_before, flux_field) {
+            self.transport_species(dt, &flux_field, &rho0, t_drive, inlet_open);
+            if let Some(species) = self.species.as_mut() {
+                crate::afterburn::apply_heat(&mut self.field, species, dt, self.gamma);
+            }
+        }
+        if self.baffle_drag_enabled {
+            baffle_drag(
+                &mut self.field,
+                self.breech_z,
+                self.muzzle_z,
+                self.gamma,
+                dt,
+            );
+        }
         damp_exterior_noise(&mut self.field, self.muzzle_z, self.gamma);
         apply_sponge(&mut self.field, dt);
         self.sync_bullet();
@@ -304,6 +375,64 @@ impl AxiSolver {
             return Err("axisymmetric solver produced a non-physical state".into());
         }
         Ok(())
+    }
+
+    fn transport_species(
+        &mut self,
+        dt: f64,
+        flux_field: &Field2D,
+        rho0: &[f64],
+        t_drive: f64,
+        inlet_open: bool,
+    ) {
+        let Some(species) = self.species.as_ref() else {
+            return;
+        };
+        let (fz, fr) = mass_fluxes(flux_field, &self.drive, t_drive, inlet_open, self.gamma);
+        let rho1: Vec<f64> = self.field.w.iter().map(|w| w.rho).collect();
+        let inlet = species.inlet;
+        let air = crate::afterburn::Species::air();
+        let mut next = species.clone();
+        let nz = self.field.nz;
+        let nr = self.field.nr;
+        let dz = self.field.dz;
+        let dr = self.field.dr;
+        let solid = self.field.solid.clone();
+        let channels_in = [inlet.prop, inlet.co, inlet.h2, inlet.o2];
+        let channels_air = [air.prop, air.co, air.h2, air.o2];
+        let current = [
+            species.y.iter().map(|s| s.prop).collect::<Vec<_>>(),
+            species.y.iter().map(|s| s.co).collect::<Vec<_>>(),
+            species.y.iter().map(|s| s.h2).collect::<Vec<_>>(),
+            species.y.iter().map(|s| s.o2).collect::<Vec<_>>(),
+        ];
+        let mut updated = current.clone();
+        for k in 0..4 {
+            updated[k] = crate::afterburn::advect_mass_fraction(
+                &rho0,
+                &current[k],
+                &rho1,
+                &solid,
+                nz,
+                nr,
+                dz,
+                dr,
+                &fz,
+                &fr,
+                dt,
+                channels_in[k],
+                channels_air[k],
+            );
+        }
+        for id in 0..next.y.len() {
+            next.y[id] = crate::afterburn::Species {
+                prop: updated[0][id],
+                co: updated[1][id],
+                h2: updated[2][id],
+                o2: updated[3][id],
+            };
+        }
+        self.species = Some(next);
     }
 
     pub fn mic_pressure(&self) -> f64 {
@@ -551,6 +680,135 @@ fn residual(
         }
     });
     l
+}
+
+/// Face mass fluxes from the same HLLC states as [`residual`].
+fn mass_fluxes(
+    field: &Field2D,
+    drive: &BlastDrive,
+    t: f64,
+    inlet_open: bool,
+    gamma: f64,
+) -> (Vec<f64>, Vec<f64>) {
+    let nz = field.nz;
+    let nr = field.nr;
+    let dr = field.dr;
+    let gz = nz + 4;
+    let gr = nr + 4;
+    let mut g = vec![Prim::ambient(); gz * gr];
+    let mut gs = vec![false; gz * gr];
+    let mut gb = vec![false; gz * gr];
+    let gidx = |iz: usize, ir: usize| iz * gr + ir;
+    for iz in 0..nz {
+        for ir in 0..nr {
+            let id = field.idx(iz, ir);
+            g[gidx(iz + 2, ir + 2)] = field.w[id];
+            gs[gidx(iz + 2, ir + 2)] = field.solid[id];
+            gb[gidx(iz + 2, ir + 2)] = field.bullet[id];
+        }
+    }
+    fill_ghosts(
+        &mut g,
+        &gs,
+        &gb,
+        gz,
+        gr,
+        dr,
+        drive,
+        t,
+        inlet_open,
+        field.bullet_speed,
+        gamma,
+    );
+    let mut sz = vec![Prim::default(); gz * gr];
+    let mut sr = vec![Prim::default(); gz * gr];
+    for iz in 1..gz - 1 {
+        for ir in 1..gr - 1 {
+            let c = g[gidx(iz, ir)];
+            if gs[gidx(iz, ir)] {
+                continue;
+            }
+            let speed = field.bullet_speed;
+            let wm_z = wall_sample(&g, &gs, &gb, gidx, iz - 1, ir, c, 0, speed);
+            let wp_z = wall_sample(&g, &gs, &gb, gidx, iz + 1, ir, c, 0, speed);
+            let wm_r = wall_sample(&g, &gs, &gb, gidx, iz, ir - 1, c, 1, 0.0);
+            let wp_r = wall_sample(&g, &gs, &gb, gidx, iz, ir + 1, c, 1, 0.0);
+            sz[gidx(iz, ir)] = slope(wm_z, c, wp_z, Limiter::VanLeer);
+            sr[gidx(iz, ir)] = slope(wm_r, c, wp_r, Limiter::VanLeer);
+        }
+    }
+    let mut fz = vec![0.0; (nz + 1) * nr];
+    for iface in 0..=nz {
+        let iz_l = iface + 1;
+        let iz_r = iface + 2;
+        for ir in 0..nr {
+            let jr = ir + 2;
+            let solid_l = gs[gidx(iz_l, jr)];
+            let solid_r = gs[gidx(iz_r, jr)];
+            let mut wl = add_half(g[gidx(iz_l, jr)], sz[gidx(iz_l, jr)], 1.0);
+            let mut wr = add_half(g[gidx(iz_r, jr)], sz[gidx(iz_r, jr)], -1.0);
+            if solid_l && !solid_r {
+                let vw = if gb[gidx(iz_l, jr)] {
+                    field.bullet_speed
+                } else {
+                    0.0
+                };
+                wl = reflect_moving_wall(wr, 0, vw);
+            } else if solid_r && !solid_l {
+                let vw = if gb[gidx(iz_r, jr)] {
+                    field.bullet_speed
+                } else {
+                    0.0
+                };
+                wr = reflect_moving_wall(wl, 0, vw);
+            } else if solid_l && solid_r {
+                continue;
+            }
+            fz[iface * nr + ir] = hllc_flux(wl, wr, gamma, 0).rho;
+        }
+    }
+    let mut fr = vec![0.0; nz * (nr + 1)];
+    for iz in 0..nz {
+        let jz = iz + 2;
+        for iface in 0..=nr {
+            if iface == 0 {
+                continue;
+            }
+            let ir_l = iface + 1;
+            let ir_r = iface + 2;
+            let solid_l = if iface == nr {
+                false
+            } else {
+                gs[gidx(jz, ir_l)]
+            };
+            let solid_r = if iface == nr {
+                false
+            } else {
+                gs[gidx(jz, ir_r.min(gr - 1))]
+            };
+            let mut wl = if iface == nr {
+                g[gidx(jz, nr + 1)]
+            } else {
+                add_half(g[gidx(jz, ir_l)], sr[gidx(jz, ir_l)], 1.0)
+            };
+            let mut wr = if iface == nr {
+                g[gidx(jz, nr + 2)]
+            } else {
+                add_half(g[gidx(jz, ir_r)], sr[gidx(jz, ir_r)], -1.0)
+            };
+            if iface < nr {
+                if solid_l && !solid_r {
+                    wl = reflect_wall(wr, 1);
+                } else if solid_r && !solid_l {
+                    wr = reflect_wall(wl, 1);
+                } else if solid_l && solid_r {
+                    continue;
+                }
+            }
+            fr[iz * (nr + 1) + iface] = hllc_flux(wl, wr, gamma, 1).rho;
+        }
+    }
+    (fz, fr)
 }
 
 fn wall_sample(

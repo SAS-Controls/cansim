@@ -80,6 +80,13 @@ pub struct SimConfig {
     pub barrel_insert_b_m: f64,
     /// Solve or attach a cached bare-muzzle baseline with the same load.
     pub include_bare_baseline: bool,
+    /// Afterburn and first-round pop. Off by default so older runs stay unchanged.
+    pub afterburn: bool,
+    /// First shot, follow-up, or both. Used only when `afterburn` is true.
+    pub afterburn_mode: crate::afterburn::AfterburnMode,
+    pub afterburn_t_ignite_k: f64,
+    pub afterburn_t_sustain_k: f64,
+    pub afterburn_strain_a: f64,
 }
 
 impl Default for SimConfig {
@@ -101,6 +108,11 @@ impl Default for SimConfig {
             barrel_insert_m: -1.0,
             barrel_insert_b_m: -1.0,
             include_bare_baseline: true,
+            afterburn: false,
+            afterburn_mode: crate::afterburn::AfterburnMode::First,
+            afterburn_t_ignite_k: crate::afterburn::T_IGNITE_K,
+            afterburn_t_sustain_k: crate::afterburn::T_SUSTAIN_K,
+            afterburn_strain_a: crate::afterburn::STRAIN_A,
         }
     }
 }
@@ -151,6 +163,8 @@ pub struct SimResult {
     pub bare: Option<BareBaseline>,
     /// Quieter-than-bare deltas. Positive means this can is quieter.
     pub bare_delta: Option<BareDelta>,
+    /// First-round pop report when afterburn mode is Both.
+    pub afterburn: Option<crate::afterburn::AfterburnReport>,
 }
 
 impl SimResult {
@@ -364,12 +378,55 @@ pub fn run_simulation(
     path: &Path,
     cfg: &SimConfig,
     stop: Arc<AtomicBool>,
-    on_progress: impl FnMut(Progress),
+    mut on_progress: impl FnMut(Progress),
 ) -> Result<SimResult, String> {
     let can = load_can(path, &cfg.orient)?;
+    let mut cfg_run = cfg.clone();
+    if cfg_run.afterburn {
+        // The afterburn scalars are transported by the axisymmetric solver.
+        cfg_run.mode = SimMode::Axisymmetric;
+    }
+    let cfg = &cfg_run;
     let insert_m = crate::mesh::resolve_barrel_insert_m(&can, cfg.barrel_insert_m) as f64;
     let ahead = crate::farfield::exit_ahead_of_bare_muzzle_m(can.length as f64, insert_m);
-    let mut result = run_simulation_can(&can, cfg, stop.clone(), on_progress, ahead)?;
+    let mut result = if cfg.afterburn && cfg.afterburn_mode == crate::afterburn::AfterburnMode::Both {
+        let mut first_cfg = cfg.clone();
+        first_cfg.afterburn_mode = crate::afterburn::AfterburnMode::First;
+        let mut follow_cfg = cfg.clone();
+        follow_cfg.afterburn_mode = crate::afterburn::AfterburnMode::Follow;
+        follow_cfg.include_bare_baseline = false;
+        let first = run_simulation_can(&can, &first_cfg, stop.clone(), &mut on_progress, ahead)?;
+        let follow = run_simulation_can(&can, &follow_cfg, stop.clone(), |_| {}, ahead)?;
+        let mut result = first;
+        result.afterburn = Some(crate::afterburn::AfterburnReport {
+            mode: crate::afterburn::AfterburnMode::Both.to_u8(),
+            first_near_spl_db: result.metrics.peak_spl_db,
+            first_near_a_db: result.metrics.peak_a_db,
+            follow_near_spl_db: follow.metrics.peak_spl_db,
+            follow_near_a_db: follow.metrics.peak_a_db,
+            pop_near_spl_db: result.metrics.peak_spl_db - follow.metrics.peak_spl_db,
+            pop_near_a_db: result.metrics.peak_a_db - follow.metrics.peak_a_db,
+            first_m1_a_db: result.farfield.mic_1m.peak_a_db,
+            follow_m1_a_db: follow.farfield.mic_1m.peak_a_db,
+            pop_m1_a_db: result.farfield.mic_1m.peak_a_db - follow.farfield.mic_1m.peak_a_db,
+        });
+        result.notes.push_str(&format!(
+            " | afterburn both | first {:.1} dB(A) | follow {:.1} dB(A) | pop {:+.1} dB(A)",
+            result.metrics.peak_a_db,
+            follow.metrics.peak_a_db,
+            result.metrics.peak_a_db - follow.metrics.peak_a_db
+        ));
+        result
+    } else {
+        let mut result = run_simulation_can(&can, cfg, stop.clone(), on_progress, ahead)?;
+        if cfg.afterburn {
+            result.notes.push_str(&format!(
+                " | afterburn {}",
+                cfg.afterburn_mode.cli_name()
+            ));
+        }
+        result
+    };
     if cfg.include_bare_baseline {
         if stop.load(Ordering::Relaxed) {
             if let Some(bare) = crate::baseline::cached_baseline(cfg) {
@@ -540,6 +597,21 @@ pub fn run_simulation_can(
                 solver.enable_bullet(bullet);
             }
             solver.prime_inlet();
+            if cfg.afterburn {
+                let follow = matches!(cfg.afterburn_mode, crate::afterburn::AfterburnMode::Follow);
+                solver.enable_afterburn(
+                    crate::afterburn::PropellantClass::for_ammo(cfg.ammo),
+                    follow,
+                    can.bbox.min[2] as f64,
+                    can.bbox.max[2] as f64,
+                    (can.od * 0.5) as f64,
+                    crate::afterburn::AfterburnParams {
+                        t_ignite_k: cfg.afterburn_t_ignite_k,
+                        t_sustain_k: cfg.afterburn_t_sustain_k,
+                        strain_a: cfg.afterburn_strain_a,
+                    },
+                );
+            }
             {
                 let mut frame = CutawayFrame::from_axi(&solver.field, solver.gamma, solver.t);
                 frame.set_bullet(solver.bullet_pose());
@@ -803,6 +875,7 @@ pub fn run_simulation_can(
         },
         bare: None,
         bare_delta: None,
+        afterburn: None,
     })
 }
 

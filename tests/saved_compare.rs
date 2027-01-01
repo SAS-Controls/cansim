@@ -128,6 +128,7 @@ fn tiny_session(name: &str, t: f64, spl: f64, op: f64, breech: f64) -> SavedSess
         farfield: cansim::farfield::FarFieldReport::default(),
         bare: None,
         bare_delta: None,
+        afterburn: None,
     };
     SavedSession {
         config: SimConfig::default(),

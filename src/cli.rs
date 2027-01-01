@@ -131,7 +131,7 @@ fn print_help() {
          \n\
          GUI:  CanSim\n\
          CLI:  CanSim --headless --stl can.stl [--mode 2d|3d] [--quality fast|standard|high|ultra|max]\n\
-                      [--ammo 22lr-sv] [--barrel 16] [--mic-dist 35] [--mic-angle 90] [--no-bullet] [--bare|--no-bare] [--t-end 3.2] [--out outdir]\n\
+                      [--ammo 22lr-sv] [--barrel 16] [--mic-dist 35] [--mic-angle 90] [--no-bullet] [--bare|--no-bare] [--afterburn first|follow|both] [--t-end 3.2] [--out outdir]\n\
                CanSim --e2e --out /opt/cursor/artifacts\n\
                CanSim --self-test\n\
                CanSim --compare-3d-preview --out /opt/cursor/artifacts/compare_3d_fix_preview.png\n\
@@ -231,6 +231,12 @@ fn headless(args: &[String]) -> Result<(), String> {
     }
     if args.iter().any(|a| a == "--bare") {
         cfg.include_bare_baseline = true;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--afterburn") {
+        cfg.afterburn = true;
+        if let Some(mode) = args.get(i + 1).and_then(|s| crate::afterburn::AfterburnMode::from_cli(s)) {
+            cfg.afterburn_mode = mode;
+        }
     }
     if let Some(s) = arg_val(args, "--slice") {
         cfg.slice = match s {
