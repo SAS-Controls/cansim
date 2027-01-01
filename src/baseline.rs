@@ -202,7 +202,14 @@ pub fn bare_baseline(
     bare_cfg.barrel_insert_b_m = 0.0;
     bare_cfg.include_bare_baseline = false;
     let can = bare_muzzle_can(bare_cfg.drive().bore_diameter_m);
-    let result = run_simulation_can(&can, &bare_cfg, stop.clone(), &mut on_progress, 0.0);
+    let result = run_simulation_can(
+        &can,
+        &bare_cfg,
+        stop.clone(),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        &mut on_progress,
+        0.0,
+    );
     if stop.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(BARE_STOPPED.into());
     }

@@ -378,6 +378,24 @@ pub fn run_simulation(
     path: &Path,
     cfg: &SimConfig,
     stop: Arc<AtomicBool>,
+    on_progress: impl FnMut(Progress),
+) -> Result<SimResult, String> {
+    run_simulation_paused(
+        path,
+        cfg,
+        stop,
+        Arc::new(AtomicBool::new(false)),
+        on_progress,
+    )
+}
+
+/// Same solve as [`run_simulation`], but `pause` holds the step loop until it is cleared.
+/// `stop` still ends the run and keeps the frames collected so far.
+pub fn run_simulation_paused(
+    path: &Path,
+    cfg: &SimConfig,
+    stop: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
     mut on_progress: impl FnMut(Progress),
 ) -> Result<SimResult, String> {
     let can = load_can(path, &cfg.orient)?;
@@ -395,8 +413,15 @@ pub fn run_simulation(
         let mut follow_cfg = cfg.clone();
         follow_cfg.afterburn_mode = crate::afterburn::AfterburnMode::Follow;
         follow_cfg.include_bare_baseline = false;
-        let first = run_simulation_can(&can, &first_cfg, stop.clone(), &mut on_progress, ahead)?;
-        let follow = run_simulation_can(&can, &follow_cfg, stop.clone(), |_| {}, ahead)?;
+        let first = run_simulation_can(
+            &can,
+            &first_cfg,
+            stop.clone(),
+            pause.clone(),
+            &mut on_progress,
+            ahead,
+        )?;
+        let follow = run_simulation_can(&can, &follow_cfg, stop.clone(), pause.clone(), |_| {}, ahead)?;
         let mut result = first;
         result.afterburn = Some(crate::afterburn::AfterburnReport {
             mode: crate::afterburn::AfterburnMode::Both.to_u8(),
@@ -418,7 +443,7 @@ pub fn run_simulation(
         ));
         result
     } else {
-        let mut result = run_simulation_can(&can, cfg, stop.clone(), on_progress, ahead)?;
+        let mut result = run_simulation_can(&can, cfg, stop.clone(), pause.clone(), on_progress, ahead)?;
         if cfg.afterburn {
             result.notes.push_str(&format!(
                 " | afterburn {}",
@@ -449,10 +474,17 @@ pub fn run_simulation(
 /// Solve a can that is already loaded. `exit_ahead_of_bare_muzzle_m` is the
 /// can length minus barrel insertion for a suppressor and 0 for a bare
 /// muzzle, so the ear stays fixed on the rifle.
+fn wait_while_paused(pause: &AtomicBool, stop: &AtomicBool) {
+    while pause.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+}
+
 pub fn run_simulation_can(
     can: &LoadedCan,
     cfg: &SimConfig,
     stop: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
     mut on_progress: impl FnMut(Progress),
     exit_ahead_of_bare_muzzle_m: f64,
 ) -> Result<SimResult, String> {
@@ -629,6 +661,7 @@ pub fn run_simulation_can(
                 frames.push(frame);
             }
             while solver.t < t_end {
+                wait_while_paused(&pause, &stop);
                 if stop.load(Ordering::Relaxed) {
                     stopped_early = true;
                     break;
@@ -735,6 +768,7 @@ pub fn run_simulation_can(
                 frames.push(frame);
             }
             while solver.t() < t_end {
+                wait_while_paused(&pause, &stop);
                 if stop.load(Ordering::Relaxed) {
                     stopped_early = true;
                     break;

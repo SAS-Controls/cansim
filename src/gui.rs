@@ -15,7 +15,7 @@ use cansim::mesh::{clamp_slice_angle_deg, slice_angle_label, LoadedCan, OrientOp
 use cansim::metrics::CompareDelta;
 use cansim::session::{load_session, save_session, SavedCan, SavedSession};
 use cansim::sim::{
-    load_can, run_compare, run_simulation, wall_slice_for, Progress, Quality, SimConfig, SimMode,
+    load_can, run_compare, wall_slice_for, Progress, Quality, SimConfig, SimMode,
     SimResult,
 };
 use cansim::viz::{
@@ -139,6 +139,7 @@ pub struct CanSimApp {
     three_panel: ThreePanelModes,
     running: bool,
     stop: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
     rx: Option<Receiver<WorkerMsg>>,
     started: Option<Instant>,
     progress: f32,
@@ -234,6 +235,7 @@ impl Default for CanSimApp {
             three_panel: ThreePanelModes::default(),
             running: false,
             stop: Arc::new(AtomicBool::new(false)),
+            pause: Arc::new(AtomicBool::new(false)),
             rx: None,
             started: None,
             progress: 0.0,
@@ -1022,6 +1024,7 @@ impl CanSimApp {
 
     fn reset_all(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.pause.store(false, Ordering::Relaxed);
         self.running = false;
         self.rx = None;
         self.started = None;
@@ -1476,6 +1479,7 @@ impl CanSimApp {
             };
             self.running = true;
             self.stop = Arc::new(AtomicBool::new(false));
+            self.pause = Arc::new(AtomicBool::new(false));
             self.started = Some(Instant::now());
             self.progress = 0.0;
             self.result_b = None;
@@ -1497,9 +1501,10 @@ impl CanSimApp {
             let mut cfg = self.config();
             cfg.barrel_insert_m = cfg.barrel_insert_b_m;
             let stop = self.stop.clone();
+            let pause = self.pause.clone();
             thread::spawn(move || {
                 let tx2 = tx.clone();
-                let res = run_simulation(&path_b, &cfg, stop, |p| {
+                let res = cansim::sim::run_simulation_paused(&path_b, &cfg, stop, pause, |p| {
                     let _ = tx2.send(WorkerMsg::Progress { slot: 'B', p });
                 });
                 let _ = tx.send(WorkerMsg::DoneB(res));
@@ -1512,6 +1517,7 @@ impl CanSimApp {
         };
         self.running = true;
         self.stop = Arc::new(AtomicBool::new(false));
+        self.pause = Arc::new(AtomicBool::new(false));
         self.started = Some(Instant::now());
         self.progress = 0.0;
         self.result_a = None;
@@ -1541,6 +1547,7 @@ impl CanSimApp {
         self.rx = Some(rx);
         let cfg = self.config();
         let stop = self.stop.clone();
+        let pause = self.pause.clone();
         let compare = self.compare;
         let path_b = self.path_b.clone();
         thread::spawn(move || {
@@ -1557,7 +1564,7 @@ impl CanSimApp {
                 }
             } else {
                 let tx2 = tx.clone();
-                let res = run_simulation(&path_a, &cfg, stop, |p| {
+                let res = cansim::sim::run_simulation_paused(&path_a, &cfg, stop, pause, |p| {
                     let _ = tx2.send(WorkerMsg::Progress { slot: 'A', p });
                 });
                 let _ = tx.send(WorkerMsg::DoneA(res));
@@ -3075,17 +3082,48 @@ impl eframe::App for CanSimApp {
                     {
                         self.start_run();
                     }
-                } else if full_width_button(
-                    ui,
-                    egui::Button::new(RichText::new("Stop").color(Color32::WHITE).strong())
-                        .fill(STATUS_ERROR)
-                        .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(6.0)),
-                )
-                .hover_tip("Stop the current solve. Loaded cans and settings stay in place.")
-                .clicked()
-                {
-                    self.stop.store(true, Ordering::Relaxed);
+                } else {
+                    let paused = self.pause.load(Ordering::Relaxed);
+                    ui.horizontal(|ui| {
+                        let half = ((ui.available_width() - 8.0) * 0.5).max(80.0);
+                        let pause_label = if paused { "Continue" } else { "Pause" };
+                        if ui
+                            .add_sized(
+                                Vec2::new(half, 30.0),
+                                egui::Button::new(RichText::new(pause_label).color(Color32::WHITE).strong())
+                                    .fill(ACCENT)
+                                    .stroke(Stroke::NONE)
+                                    .rounding(Rounding::same(6.0)),
+                            )
+                            .hover_tip(if paused {
+                                "Resume the paused solve from the current step."
+                            } else {
+                                "Hold the solve at the current step. Continue resumes it."
+                            })
+                            .clicked()
+                        {
+                            self.pause.store(!paused, Ordering::Relaxed);
+                            self.status = if paused {
+                                "Continuing the solve...".into()
+                            } else {
+                                "Paused. Continue resumes this run, or End keeps the frames so far.".into()
+                            };
+                        }
+                        if ui
+                            .add_sized(
+                                Vec2::new(half, 30.0),
+                                egui::Button::new(RichText::new("End").color(Color32::WHITE).strong())
+                                    .fill(STATUS_ERROR)
+                                    .stroke(Stroke::NONE)
+                                    .rounding(Rounding::same(6.0)),
+                            )
+                            .hover_tip("End the solve now and keep the frames collected so far.")
+                            .clicked()
+                        {
+                            self.pause.store(false, Ordering::Relaxed);
+                            self.stop.store(true, Ordering::Relaxed);
+                        }
+                    });
                 }
                 ui.add_space(6.0);
                 ui.add(
