@@ -367,7 +367,9 @@ pub fn run_simulation(
     on_progress: impl FnMut(Progress),
 ) -> Result<SimResult, String> {
     let can = load_can(path, &cfg.orient)?;
-    let mut result = run_simulation_can(&can, cfg, stop.clone(), on_progress, can.length as f64)?;
+    let insert_m = crate::mesh::resolve_barrel_insert_m(&can, cfg.barrel_insert_m) as f64;
+    let ahead = crate::farfield::exit_ahead_of_bare_muzzle_m(can.length as f64, insert_m);
+    let mut result = run_simulation_can(&can, cfg, stop.clone(), on_progress, ahead)?;
     if cfg.include_bare_baseline {
         if stop.load(Ordering::Relaxed) {
             if let Some(bare) = crate::baseline::cached_baseline(cfg) {
@@ -388,8 +390,8 @@ pub fn run_simulation(
 }
 
 /// Solve a can that is already loaded. `exit_ahead_of_bare_muzzle_m` is the
-/// can length for a suppressor and 0 for a bare muzzle, so the ear stays
-/// fixed on the rifle.
+/// can length minus barrel insertion for a suppressor and 0 for a bare
+/// muzzle, so the ear stays fixed on the rifle.
 pub fn run_simulation_can(
     can: &LoadedCan,
     cfg: &SimConfig,
@@ -890,6 +892,25 @@ mod tests {
             y1: 0.049,
             z1: 0.216,
         }
+    }
+
+    #[test]
+    fn seated_v21_ear_station_uses_can_length_minus_insert() {
+        let path = default_testdata().0;
+        if !path.exists() {
+            return;
+        }
+        let can = load_can(&path, &OrientOptions::default()).expect("V21");
+        let insert = crate::mesh::detect_barrel_insert_m(&can) as f64;
+        assert!(insert > 0.010, "V21 should auto-detect a threaded insert, got {insert}");
+        let ahead = crate::farfield::exit_ahead_of_bare_muzzle_m(can.length as f64, insert);
+        assert!((ahead - (can.length as f64 - insert)).abs() < 1e-9);
+        let seated = crate::farfield::observer_ear(can.length as f64, 16.0, ahead);
+        let uncorrected = crate::farfield::observer_ear(can.length as f64, 16.0, can.length as f64);
+        assert!(
+            (uncorrected.z - seated.z + insert).abs() < 1e-9,
+            "seated ear should sit one insert closer to the can face"
+        );
     }
 
     #[test]

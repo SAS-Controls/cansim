@@ -4125,7 +4125,7 @@ fn help_guide(ui: &mut egui::Ui) {
     );
     help_body(
         ui,
-        "1 m is the MIL-STD-1474E / SAAMI muzzle meter: 1 m from the blast exit, 90 degrees beside the bore, at bore height. The shooter's ear follows SAAMI Z299.6 for a long gun: 152 mm off the bore and 305 mm behind the breech, so the station moves with barrel length. Both far-field traces are carried out from a closed Kirchhoff surface around the muzzle because the CFD mesh cannot reach 1 m.",
+        "1 m is the MIL-STD-1474E / SAAMI muzzle meter: 1 m from the blast exit, 90 degrees beside the bore, at bore height. The shooter's ear follows SAAMI Z299.6 for a long gun: 152 mm off the bore and 305 mm behind the breech, so the station moves with barrel length. A seated can moves the blast exit forward by the can length minus the thread depth. Both far-field traces are carried out from a closed Kirchhoff surface around the muzzle because the CFD mesh cannot reach 1 m.",
     );
     help_body(
         ui,
