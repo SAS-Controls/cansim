@@ -176,6 +176,8 @@ CanSim --headless --stl mycan.stl --ammo 22lr-sv --barrel 16 --mode 2d --quality
 CanSim --headless --stl mycan.stl --ammo 9mm-sub --barrel 16 --bare --out out
 CanSim --headless --stl mycan.stl --no-bullet --no-bare --out out
 CanSim --headless --stl mycan.stl --mode 2d --afterburn both --out out
+
+Drag the left edge of the settings panel to change its width. The width is remembered the next time CanSim opens.
 CanSim --help
 ```
 
@@ -192,6 +194,7 @@ Both files are stored threads-up (`Z = 180` breech, `Z = 0` muzzle). CanSim flip
 
 ## Changelog
 
+- **v0.2.39** — Auto bore-axis centering for offset cans, with Outer center and manual X/Y overrides. Afterburn heat uses temperature-dependent mixture cv, follow-up keeps the can interior oxygen-depleted, and baffle drag stays off when a free jet has no solid walls. The status line reports the time actually solved, plus the frame count and frame time span. A run that stops early says so instead of printing the planned end time.
 - **v0.2.38** — Optional **Afterburn**, off by default. The 2D axisymmetric solver can burn muzzle-gas CO and H2 with the oxygen in the can. First shot, Follow-up, and Both report first-round pop. `--afterburn first|follow|both` does the same from the command line. With Afterburn off, the v0.2.37 blast result is unchanged.
 - **v0.2.37** — The shooter's-ear station subtracts barrel insertion from the can length. A seated barrel already occupies the rear threads, so the blast exit sits `can length − insertion` ahead of the bare muzzle and the ear stays on the rifle. Near-mic and 1 m levels stay the same, and the cutaway and v0.2.25 controls stay the same.
 - **v0.2.25** — Results now include a bare-muzzle baseline, far-field levels at 1 m and the shooter's ear, and A-weighted peak dB(A). The near-mic probe stays at the chosen distance and angle. A closed Kirchhoff surface around the muzzle carries the blast out to those meter positions, and the run lengthens automatically so the surface pulse can finish. **Bare-muzzle baseline** is on by default in the GUI and CLI, cached per load, barrel, quality, and mode. Compare, the acoustics panel, `.cansim` files, and CSV export show dB and dB(A) quieter than bare. A short run that misses the far-field peak prints a warning.

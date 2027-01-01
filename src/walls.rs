@@ -210,7 +210,7 @@ pub fn build_wall_cutaway(
 ) -> WallOverlay {
     let z0 = can.bbox.min[2] - STUB;
     let z1 = can.bbox.max[2] + 0.004;
-    let r_max = can.od * 0.5 + 0.003;
+    let r_max = can.outer_radius_m() + 0.003;
     let dz = PITCH;
     let dr = PITCH;
     let nz = (((z1 - z0) / dz).ceil() as usize).max(8);
@@ -412,8 +412,8 @@ fn paint_stub(
     } else {
         breech
     };
-    let collar_r = (barrel_od + 0.0015).min(can.od * 0.5);
-    let rear_seal_r = can.od * 0.5;
+    let collar_r = (barrel_od + 0.0015).min(can.outer_radius_m());
+    let rear_seal_r = can.outer_radius_m();
     for iz in 0..nz {
         let z = z0 + (iz as f32 + 0.5) * dz;
         if z >= z_muzzle && insert > 0.0 {
@@ -986,7 +986,7 @@ fn repair_slice_polarity(
     nr: usize,
     solid: &mut [bool],
 ) {
-    let r_out = can.od * 0.5;
+    let r_out = can.outer_radius_m();
     for iz in 0..nz {
         let z = z0 + (iz as f32 + 0.5) * dz;
         if z < can.bbox.min[2] + 0.001 || z > can.bbox.max[2] - 0.001 {
@@ -1061,7 +1061,7 @@ fn fill_azimuth_rule(
         }
         for ir in 0..nr {
             let r = (ir as f32 + 0.5) * dr;
-            if r > can.od * 0.5 + 0.002 {
+            if r > can.outer_radius_m() + 0.002 {
                 continue;
             }
             let mut n_solid = 0usize;
@@ -1276,6 +1276,8 @@ pub(crate) fn synthetic_suppressor() -> LoadedCan {
         breech_at_input_max: false,
         thread_cache: std::sync::OnceLock::new(),
             flipped_by_user: false,
+            bore_offset_x_m: 0.0,
+            bore_offset_y_m: 0.0,
     }
 }
 
@@ -1422,6 +1424,8 @@ pub fn synthetic_six_hole_baffle() -> LoadedCan {
         breech_at_input_max: false,
         thread_cache: std::sync::OnceLock::new(),
             flipped_by_user: false,
+            bore_offset_x_m: 0.0,
+            bore_offset_y_m: 0.0,
     }
 }
 
@@ -1619,6 +1623,8 @@ pub fn synthetic_open_seam_suppressor() -> LoadedCan {
         breech_at_input_max: false,
         thread_cache: std::sync::OnceLock::new(),
             flipped_by_user: false,
+            bore_offset_x_m: 0.0,
+            bore_offset_y_m: 0.0,
     }
 }
 
@@ -1963,6 +1969,8 @@ mod tests {
             breech_at_input_max: false,
             thread_cache: std::sync::OnceLock::new(),
             flipped_by_user: false,
+            bore_offset_x_m: 0.0,
+            bore_offset_y_m: 0.0,
         }
     }
 
@@ -2188,6 +2196,8 @@ mod tests {
             axis_index: 2,
             breech_at_input_max: false,
             flipped_by_user: false,
+            bore_offset_x_m: 0.0,
+            bore_offset_y_m: 0.0,
             thread_cache: std::sync::OnceLock::new(),
         }
     }

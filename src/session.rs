@@ -17,7 +17,8 @@ use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"CANSIM01";
 /// Combined format: PR #4 Can B settings plus PR #5 3D blast metadata.
-const VERSION: u32 = 8;
+const VERSION: u32 = 9;
+const VERSION_BORE: u32 = 9;
 const VERSION_AFTERBURN: u32 = 8;
 const VERSION_FAR: u32 = 7;
 const VERSION_BLAST: u32 = 6;
@@ -105,6 +106,8 @@ impl SavedCan {
             breech_at_input_max: self.breech_at_input_max,
             thread_cache: std::sync::OnceLock::new(),
             flipped_by_user: self.flipped_by_user,
+            bore_offset_x_m: 0.0,
+            bore_offset_y_m: 0.0,
         }
     }
 }
@@ -140,6 +143,7 @@ pub fn load_session(path: &Path) -> Result<SavedSession, String> {
         .map_err(|_| "This CanSim session is truncated.".to_string())?;
     let version = u32::from_le_bytes(ver);
     if version != VERSION
+        && version != VERSION_AFTERBURN
         && version != VERSION_FAR
         && version != VERSION_BLAST
         && version != VERSION_COMPARE
@@ -393,6 +397,20 @@ fn write_session(out: &mut Vec<u8>, session: &SavedSession) -> Result<(), String
     write_f64(out, session.config.afterburn_t_ignite_k);
     write_f64(out, session.config.afterburn_t_sustain_k);
     write_f64(out, session.config.afterburn_strain_a);
+    write_u8(
+        out,
+        match session.config.orient.bore_axis {
+            crate::mesh::BoreAxisMode::Auto => 0,
+            crate::mesh::BoreAxisMode::OuterCenter => 1,
+            crate::mesh::BoreAxisMode::Manual { .. } => 2,
+        },
+    );
+    let (bx, by) = match session.config.orient.bore_axis {
+        crate::mesh::BoreAxisMode::Manual { x_m, y_m } => (x_m, y_m),
+        _ => (0.0, 0.0),
+    };
+    write_f32(out, bx);
+    write_f32(out, by);
     Ok(())
 }
 
@@ -491,6 +509,22 @@ fn read_session(raw: &[u8], version: u32) -> Result<SavedSession, String> {
         config.afterburn = false;
         config.afterburn_mode = crate::afterburn::AfterburnMode::First;
     }
+    if version >= VERSION_BORE {
+        config.orient.bore_axis = match cur.u8()? {
+            1 => crate::mesh::BoreAxisMode::OuterCenter,
+            2 => crate::mesh::BoreAxisMode::Manual {
+                x_m: cur.f32()?,
+                y_m: cur.f32()?,
+            },
+            _ => {
+                let _ = cur.f32()?;
+                let _ = cur.f32()?;
+                crate::mesh::BoreAxisMode::Auto
+            }
+        };
+    } else {
+        config.orient.bore_axis = crate::mesh::BoreAxisMode::Auto;
+    }
     if cur.pos != raw.len() {
         return Err("This CanSim session has trailing data.".into());
     }
@@ -581,6 +615,7 @@ fn read_config(cur: &mut Cursor<'_>) -> Result<SimConfig, String> {
         orient: OrientOptions {
             flip_breech,
             axis_override,
+            bore_axis: crate::mesh::BoreAxisMode::Auto,
         },
         t_end_override: None,
         max_steps: None,

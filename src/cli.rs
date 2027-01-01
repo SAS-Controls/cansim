@@ -232,6 +232,23 @@ fn headless(args: &[String]) -> Result<(), String> {
     if args.iter().any(|a| a == "--bare") {
         cfg.include_bare_baseline = true;
     }
+    if let Some(mode) = arg_val(args, "--bore-axis") {
+        cfg.orient.bore_axis = match mode {
+            "auto" => crate::mesh::BoreAxisMode::Auto,
+            "outer" | "outer-center" => crate::mesh::BoreAxisMode::OuterCenter,
+            "manual" => crate::mesh::BoreAxisMode::Manual {
+                x_m: arg_val(args, "--bore-x")
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(0.0)
+                    / 1000.0,
+                y_m: arg_val(args, "--bore-y")
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(0.0)
+                    / 1000.0,
+            },
+            _ => return Err("bad --bore-axis".into()),
+        };
+    }
     if let Some(i) = args.iter().position(|a| a == "--afterburn") {
         cfg.afterburn = true;
         if let Some(mode) = args.get(i + 1).and_then(|s| crate::afterburn::AfterburnMode::from_cli(s)) {

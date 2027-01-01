@@ -1,8 +1,8 @@
-# CanSim v0.2.38 User Guide
+# CanSim v0.2.39 User Guide
 
 How to set up CanSim, what every setting does, and how to choose between 2D and 3D and between the five quality levels.
 
-CanSim v0.2.38 · Windows 10/11 · Portable desktop app
+CanSim v0.2.39 · Windows 10/11 · Portable desktop app
 
 ## Contents
 
@@ -116,6 +116,14 @@ Each preset defines its gas state at the reference barrel length and scales it t
 | Bore | 4–12 mm | 5.60 mm | Diameter of the simulated barrel bore. It also sets the custom bullet diameter. |
 
 In Custom mode, changing Barrel does not rescale Peak, Gas T, or Decay, but it still changes the simulated bullet speed. Ambient air is fixed at 101,325 Pa and 288.15 K. The simulation duration is chosen automatically, from 2.5 to 3.5 ms plus the time for the bullet to clear the barrel, up to 4.5 ms. Only the command line can override the duration.
+
+## Settings panel width
+
+Drag the right edge of the left settings panel to make it narrower or wider. The pointer changes to a resize cursor, and a short handle marks the edge. The panel stays between 280 and 680 points. Settings controls stretch to the panel width, and the cutaway and results use the remaining window. CanSim remembers the width the next time it opens.
+
+## Bore axis
+
+**Bore** in Geometry chooses how the can is centered. **Auto** fits the baffle-hole axis and shows the offset from the outer bounding-box center, for example `Bore offset 5.63 mm`. **Outer center** keeps the v0.2.38 bounding-box center. **Manual** shifts by X and Y millimetres from that outer center. Concentric cans such as V21 and V22 stay on the outer center. The command line uses `--bore-axis auto|outer|manual` and, for manual, `--bore-x` and `--bore-y` in millimetres.
 
 ## Solver, microphone, and compute settings
 
@@ -279,7 +287,7 @@ As a real timing reference, one 3D Standard run of a 30 × 180 mm can on a Core 
 | --- | --- | --- |
 | Play / Pause | Plays automatically after a run | Starts or pauses the recorded animation. |
 | < and > | Buttons | Moves one frame backward or forward. |
-| Timeline | Slider | Moves directly to any recorded frame. |
+| Timeline | Slider | Moves directly to any recorded frame. The label beside it shows the frame count and the time span those frames cover. The status line after a run reports the time actually solved. If the run stops early, the status says Stopped and names the planned end time. |
 | Loop | On by default | Restarts from the first frame at the end. |
 | Speed | 0.02×–4.00×; default 1.00× | Logarithmic slider; you can also type a value. Changes playback and MP4 export speed only, not the simulation. |
 | Fit / − / + | Fit is 100% | Fit shows the whole cutaway. In Compare, Stacked Fit splits the viewport so Can A and Can B both stay fully visible, including on 1366×768 and 1280×800 windows. Side by side fits both columns in the pane. − and + zoom, and the percent readout is relative to Fit. Ctrl+mouse wheel zooms while the pointer is over the viewport. Past Fit, scroll or drag to pan. |
@@ -386,4 +394,4 @@ Command-line runs detect orientation and thread depth automatically. They have n
 
 ---
 
-Based on the CanSim v0.2.38 README and source code.
+Based on the CanSim v0.2.39 README and source code.

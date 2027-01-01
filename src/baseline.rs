@@ -158,6 +158,8 @@ pub fn bare_muzzle_can(bore_diameter_m: f64) -> LoadedCan {
         axis_index: 2,
         breech_at_input_max: false,
         flipped_by_user: false,
+            bore_offset_x_m: 0.0,
+            bore_offset_y_m: 0.0,
         thread_cache: std::sync::OnceLock::new(),
     }
 }
