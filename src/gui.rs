@@ -15,7 +15,7 @@ use cansim::mesh::{clamp_slice_angle_deg, slice_angle_label, LoadedCan, OrientOp
 use cansim::metrics::CompareDelta;
 use cansim::session::{load_session, save_session, SavedCan, SavedSession};
 use cansim::sim::{
-    load_can, run_compare, run_simulation, wall_slice_for, Progress, Quality, SimConfig, SimMode,
+    load_can, run_compare, wall_slice_for, Progress, Quality, SimConfig, SimMode,
     SimResult,
 };
 use cansim::viz::{
@@ -51,7 +51,7 @@ const STATUS_GOOD: Color32 = Color32::from_rgb(0x22, 0xC5, 0x5E);
 const STATUS_WARN: Color32 = Color32::from_rgb(0xF5, 0x9E, 0x0B);
 const STATUS_ERROR: Color32 = Color32::from_rgb(0xEF, 0x44, 0x44);
 /// Left settings column, wide enough for Thread presets and Quality through Max.
-const SIDEBAR_WIDTH: f32 = 404.0;
+const SIDEBAR_WIDTH: f32 = cansim::layout::SIDEBAR_DEFAULT;
 
 enum WorkerMsg {
     Progress {
@@ -111,6 +111,9 @@ pub struct CanSimApp {
     timeline_idx: usize,
     flip: bool,
     axis_override: Option<usize>,
+    bore_axis: cansim::mesh::BoreAxisMode,
+    bore_manual_x_mm: f32,
+    bore_manual_y_mm: f32,
     mode: SimMode,
     quality: Quality,
     slice: SliceMode,
@@ -136,6 +139,7 @@ pub struct CanSimApp {
     three_panel: ThreePanelModes,
     running: bool,
     stop: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
     rx: Option<Receiver<WorkerMsg>>,
     started: Option<Instant>,
     progress: f32,
@@ -181,6 +185,8 @@ pub struct CanSimApp {
     help_open: bool,
     /// Multiplier on the Fit scale. 1.0 shows the whole cutaway.
     view_zoom: f32,
+    /// Left settings column width in points. Remembered across restarts.
+    sidebar_width: f32,
 }
 
 impl Default for CanSimApp {
@@ -201,6 +207,9 @@ impl Default for CanSimApp {
             timeline_idx: 0,
             flip: false,
             axis_override: None,
+            bore_axis: cansim::mesh::BoreAxisMode::Auto,
+            bore_manual_x_mm: 0.0,
+            bore_manual_y_mm: 0.0,
             mode: SimMode::Full3D,
             quality: Quality::Standard,
             slice: SliceMode::OpenClip,
@@ -226,6 +235,7 @@ impl Default for CanSimApp {
             three_panel: ThreePanelModes::default(),
             running: false,
             stop: Arc::new(AtomicBool::new(false)),
+            pause: Arc::new(AtomicBool::new(false)),
             rx: None,
             started: None,
             progress: 0.0,
@@ -269,6 +279,7 @@ impl Default for CanSimApp {
             theme_ready: false,
             help_open: false,
             view_zoom: 1.0,
+            sidebar_width: load_sidebar_width(),
         }
     }
 }
@@ -278,6 +289,7 @@ impl CanSimApp {
         OrientOptions {
             flip_breech: self.flip,
             axis_override: self.axis_override,
+            bore_axis: self.bore_axis,
         }
     }
 
@@ -323,12 +335,13 @@ impl CanSimApp {
 
     fn cutaway_cache_key(&self, path: &Option<PathBuf>) -> String {
         format!(
-            "{}|{}|{:?}|{}|{:.0}|{:.0}|{}",
+            "{}|{}|{:?}|{:?}|{}|{:.0}|{:.0}|{}",
             path.as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
             self.flip,
             self.axis_override,
+            self.bore_axis,
             self.slice.label(),
             clamp_slice_angle_deg(self.slice_angle_deg),
             self.config().drive().bore_radius() * 1.0e6,
@@ -1011,6 +1024,7 @@ impl CanSimApp {
 
     fn reset_all(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.pause.store(false, Ordering::Relaxed);
         self.running = false;
         self.rx = None;
         self.started = None;
@@ -1102,6 +1116,11 @@ impl CanSimApp {
         self.mic_deg = cfg.mic_angle_deg as f32;
         self.flip = cfg.orient.flip_breech;
         self.axis_override = cfg.orient.axis_override;
+        self.bore_axis = cfg.orient.bore_axis;
+        if let cansim::mesh::BoreAxisMode::Manual { x_m, y_m } = cfg.orient.bore_axis {
+            self.bore_manual_x_mm = x_m * 1000.0;
+            self.bore_manual_y_mm = y_m * 1000.0;
+        }
         if let Some(c) = &cfg.custom {
             self.custom_p_bar = (c.peak_pressure_pa / 1.0e5) as f32;
             self.custom_t = c.gas_temp_k as f32;
@@ -1460,6 +1479,7 @@ impl CanSimApp {
             };
             self.running = true;
             self.stop = Arc::new(AtomicBool::new(false));
+            self.pause = Arc::new(AtomicBool::new(false));
             self.started = Some(Instant::now());
             self.progress = 0.0;
             self.result_b = None;
@@ -1481,9 +1501,10 @@ impl CanSimApp {
             let mut cfg = self.config();
             cfg.barrel_insert_m = cfg.barrel_insert_b_m;
             let stop = self.stop.clone();
+            let pause = self.pause.clone();
             thread::spawn(move || {
                 let tx2 = tx.clone();
-                let res = run_simulation(&path_b, &cfg, stop, |p| {
+                let res = cansim::sim::run_simulation_paused(&path_b, &cfg, stop, pause, |p| {
                     let _ = tx2.send(WorkerMsg::Progress { slot: 'B', p });
                 });
                 let _ = tx.send(WorkerMsg::DoneB(res));
@@ -1496,6 +1517,7 @@ impl CanSimApp {
         };
         self.running = true;
         self.stop = Arc::new(AtomicBool::new(false));
+        self.pause = Arc::new(AtomicBool::new(false));
         self.started = Some(Instant::now());
         self.progress = 0.0;
         self.result_a = None;
@@ -1525,6 +1547,7 @@ impl CanSimApp {
         self.rx = Some(rx);
         let cfg = self.config();
         let stop = self.stop.clone();
+        let pause = self.pause.clone();
         let compare = self.compare;
         let path_b = self.path_b.clone();
         thread::spawn(move || {
@@ -1541,7 +1564,7 @@ impl CanSimApp {
                 }
             } else {
                 let tx2 = tx.clone();
-                let res = run_simulation(&path_a, &cfg, stop, |p| {
+                let res = cansim::sim::run_simulation_paused(&path_a, &cfg, stop, pause, |p| {
                     let _ = tx2.send(WorkerMsg::Progress { slot: 'A', p });
                 });
                 let _ = tx.send(WorkerMsg::DoneA(res));
@@ -1584,7 +1607,12 @@ impl CanSimApp {
                 WorkerMsg::DoneA(res) => {
                     match res {
                         Ok(r) => {
-                            self.status = format!("Done in {:.1} s. {}", r.wall_s, r.notes);
+                            let verb = if r.notes.contains("stopped before") {
+                                "Stopped"
+                            } else {
+                                "Done"
+                            };
+                            self.status = format!("{verb} in {:.1} s. {}", r.wall_s, r.notes);
                             self.frame_idx = r.frames.len().saturating_sub(1);
                             self.play_t = r.frames.last().map(|f| f.t).unwrap_or(0.0);
                             self.result_a = Some(r);
@@ -2409,9 +2437,14 @@ impl eframe::App for CanSimApp {
                 });
             });
 
-        egui::SidePanel::left("controls")
-            .resizable(false)
-            .exact_width(SIDEBAR_WIDTH)
+        let sidebar = egui::SidePanel::left("controls")
+            .resizable(true)
+            .default_width(self.sidebar_width)
+            .min_width(cansim::layout::SIDEBAR_MIN)
+            .max_width(
+                cansim::layout::SIDEBAR_MAX
+                    .min((ctx.screen_rect().width() - 320.0).max(cansim::layout::SIDEBAR_MIN)),
+            )
             .frame(Frame::none().fill(BG_MEDIUM).inner_margin(Margin::same(10.0)))
             .show(ctx, |ui| {
                 ui.set_max_width(ui.available_width());
@@ -2648,6 +2681,57 @@ impl eframe::App for CanSimApp {
                                             self.thread_auto_b = true;
                                             self.invalidate_preview();
                                         }
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(RichText::new("Bore").color(TEXT_SECONDARY).size(12.0))
+                                            .hover_tip("Auto fits the baffle-hole axis. Outer center keeps the bounding-box center. Manual shifts by X and Y from that outer center.");
+                                        if ui.selectable_label(matches!(self.bore_axis, cansim::mesh::BoreAxisMode::Auto), "Auto").clicked() {
+                                            self.bore_axis = cansim::mesh::BoreAxisMode::Auto;
+                                            self.invalidate_preview();
+                                        }
+                                        if ui.selectable_label(matches!(self.bore_axis, cansim::mesh::BoreAxisMode::OuterCenter), "Outer center").clicked() {
+                                            self.bore_axis = cansim::mesh::BoreAxisMode::OuterCenter;
+                                            self.invalidate_preview();
+                                        }
+                                        if ui.selectable_label(matches!(self.bore_axis, cansim::mesh::BoreAxisMode::Manual { .. }), "Manual").clicked() {
+                                            self.bore_axis = cansim::mesh::BoreAxisMode::Manual {
+                                                x_m: self.bore_manual_x_mm / 1000.0,
+                                                y_m: self.bore_manual_y_mm / 1000.0,
+                                            };
+                                            self.invalidate_preview();
+                                        }
+                                    });
+                                    if matches!(self.bore_axis, cansim::mesh::BoreAxisMode::Manual { .. }) {
+                                        ui.horizontal(|ui| {
+                                            ui.label("X mm");
+                                            if ui.add(egui::DragValue::new(&mut self.bore_manual_x_mm).speed(0.05).range(-20.0..=20.0)).changed() {
+                                                self.bore_axis = cansim::mesh::BoreAxisMode::Manual {
+                                                    x_m: self.bore_manual_x_mm / 1000.0,
+                                                    y_m: self.bore_manual_y_mm / 1000.0,
+                                                };
+                                                self.invalidate_preview();
+                                            }
+                                            ui.label("Y mm");
+                                            if ui.add(egui::DragValue::new(&mut self.bore_manual_y_mm).speed(0.05).range(-20.0..=20.0)).changed() {
+                                                self.bore_axis = cansim::mesh::BoreAxisMode::Manual {
+                                                    x_m: self.bore_manual_x_mm / 1000.0,
+                                                    y_m: self.bore_manual_y_mm / 1000.0,
+                                                };
+                                                self.invalidate_preview();
+                                            }
+                                        });
+                                    }
+                                    if let Some(can) = self.can_a.as_ref() {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Bore offset {:.2} mm",
+                                                can.bore_offset_mm()
+                                            ))
+                                            .size(12.0)
+                                            .color(TEXT_SECONDARY),
+                                        )
+                                        .hover_tip("Distance from the outer bounding-box center to the bore axis used for the slice, threads, and bullet.");
+                                    }
                                     });
                                 ui.add_space(8.0);
 
@@ -2998,17 +3082,48 @@ impl eframe::App for CanSimApp {
                     {
                         self.start_run();
                     }
-                } else if full_width_button(
-                    ui,
-                    egui::Button::new(RichText::new("Stop").color(Color32::WHITE).strong())
-                        .fill(STATUS_ERROR)
-                        .stroke(Stroke::NONE)
-                        .rounding(Rounding::same(6.0)),
-                )
-                .hover_tip("Stop the current solve. Loaded cans and settings stay in place.")
-                .clicked()
-                {
-                    self.stop.store(true, Ordering::Relaxed);
+                } else {
+                    let paused = self.pause.load(Ordering::Relaxed);
+                    ui.horizontal(|ui| {
+                        let half = ((ui.available_width() - 8.0) * 0.5).max(80.0);
+                        let pause_label = if paused { "Continue" } else { "Pause" };
+                        if ui
+                            .add_sized(
+                                Vec2::new(half, 30.0),
+                                egui::Button::new(RichText::new(pause_label).color(Color32::WHITE).strong())
+                                    .fill(ACCENT)
+                                    .stroke(Stroke::NONE)
+                                    .rounding(Rounding::same(6.0)),
+                            )
+                            .hover_tip(if paused {
+                                "Resume the paused solve from the current step."
+                            } else {
+                                "Hold the solve at the current step. Continue resumes it."
+                            })
+                            .clicked()
+                        {
+                            self.pause.store(!paused, Ordering::Relaxed);
+                            self.status = if paused {
+                                "Continuing the solve...".into()
+                            } else {
+                                "Paused. Continue resumes this run, or End keeps the frames so far.".into()
+                            };
+                        }
+                        if ui
+                            .add_sized(
+                                Vec2::new(half, 30.0),
+                                egui::Button::new(RichText::new("End").color(Color32::WHITE).strong())
+                                    .fill(STATUS_ERROR)
+                                    .stroke(Stroke::NONE)
+                                    .rounding(Rounding::same(6.0)),
+                            )
+                            .hover_tip("End the solve now and keep the frames collected so far.")
+                            .clicked()
+                        {
+                            self.pause.store(false, Ordering::Relaxed);
+                            self.stop.store(true, Ordering::Relaxed);
+                        }
+                    });
                 }
                 ui.add_space(6.0);
                 ui.add(
@@ -3036,6 +3151,23 @@ impl eframe::App for CanSimApp {
                 ui.label(RichText::new(timing).size(11.0).color(TEXT_SECONDARY))
                     .hover_tip("Elapsed time and estimated time remaining for the current solve.");
             });
+        let dragged = cansim::layout::clamp_sidebar_width(sidebar.response.rect.width());
+        if (dragged - self.sidebar_width).abs() > 0.5 {
+            self.sidebar_width = dragged;
+            save_sidebar_width(dragged);
+        }
+        // Visible drag handle on the sidebar edge. The panel edge itself is the
+        // resize target and shows the horizontal resize cursor.
+        let edge = sidebar.response.rect;
+        let handle = egui::Rect::from_center_size(
+            egui::pos2(edge.right(), edge.center().y),
+            egui::vec2(4.0, 36.0),
+        );
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("sidebar-handle"),
+        ))
+        .rect_filled(handle, 2.0, BORDER);
 
         let dash_h = cansim::layout::dash_panel_height(
             ctx.screen_rect().height(),
@@ -3238,7 +3370,7 @@ impl eframe::App for CanSimApp {
                             self.play_speed = cansim::playback::clamp_play_speed(self.play_speed);
                             egui::ComboBox::from_id_salt("cmap")
                                 .selected_text(self.cmap.label())
-                                .width(280.0)
+                                .width(ui.available_width().min(360.0).max(160.0))
                                 .show_ui(ui, |ui| {
                                     for c in ColorMap::ALL {
                                         ui.selectable_value(&mut self.cmap, c, c.label())
@@ -3283,6 +3415,18 @@ impl eframe::App for CanSimApp {
                                 let max = r.frames.len().saturating_sub(1);
                                 ui.add(egui::Slider::new(&mut self.frame_idx, 0..=max).text("Timeline"))
                                     .hover_tip("Scrub through the saved blast frames.");
+                                let t0 = r.frames.first().map(|f| f.t).unwrap_or(0.0) * 1e3;
+                                let t1 = r.frames.last().map(|f| f.t).unwrap_or(0.0) * 1e3;
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} frames, {:.2}–{:.2} ms",
+                                        r.frames.len(),
+                                        t0,
+                                        t1
+                                    ))
+                                    .size(12.0)
+                                    .color(TEXT_SECONDARY),
+                                );
                             }
                         });
                         ui.add_space(4.0);
@@ -3345,7 +3489,7 @@ impl eframe::App for CanSimApp {
                                     let mut slot = self.three_panel.panels[i];
                                     egui::ComboBox::from_id_salt(("three-panel-slot", i))
                                         .selected_text(slot.label())
-                                        .width(180.0)
+                                        .width(ui.available_width().min(280.0).max(120.0))
                                         .show_ui(ui, |ui| {
                                             for c in ColorMap::FIELD {
                                                 ui.selectable_value(&mut slot, c, c.label())
@@ -4300,9 +4444,12 @@ fn show_fitted_preview(
         .min(max_height.max(1.0) / size.y.max(1.0))
         .clamp(0.05, 4.0)
         * cansim::layout::clamp_view_zoom(zoom);
-    let drawn = size * scale;
+    let mut drawn = size * scale;
+    if drawn.x > avail.x && avail.x > 1.0 {
+        drawn *= avail.x / drawn.x;
+    }
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(avail.x.max(drawn.x), drawn.y),
+        egui::vec2(avail.x.max(1.0), drawn.y),
         egui::Sense::click(),
     );
     let x = rect.left() + ((rect.width() - drawn.x) * 0.5).max(0.0);
@@ -4567,6 +4714,38 @@ fn app_icon() -> egui::IconData {
         width,
         height,
     }
+}
+
+fn settings_path() -> PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return PathBuf::from(appdata).join("CanSim").join("settings.txt");
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".config").join("cansim").join("settings.txt")
+}
+
+fn load_sidebar_width() -> f32 {
+    let Ok(text) = std::fs::read_to_string(settings_path()) else {
+        return SIDEBAR_WIDTH;
+    };
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("sidebar_width=") {
+            if let Ok(width) = value.trim().parse::<f32>() {
+                return cansim::layout::clamp_sidebar_width(width);
+            }
+        }
+    }
+    SIDEBAR_WIDTH
+}
+
+fn save_sidebar_width(width: f32) {
+    let path = settings_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, format!("sidebar_width={:.1}\n", cansim::layout::clamp_sidebar_width(width)));
 }
 
 pub fn run_gui() -> eframe::Result<()> {

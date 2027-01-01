@@ -378,6 +378,24 @@ pub fn run_simulation(
     path: &Path,
     cfg: &SimConfig,
     stop: Arc<AtomicBool>,
+    on_progress: impl FnMut(Progress),
+) -> Result<SimResult, String> {
+    run_simulation_paused(
+        path,
+        cfg,
+        stop,
+        Arc::new(AtomicBool::new(false)),
+        on_progress,
+    )
+}
+
+/// Same solve as [`run_simulation`], but `pause` holds the step loop until it is cleared.
+/// `stop` still ends the run and keeps the frames collected so far.
+pub fn run_simulation_paused(
+    path: &Path,
+    cfg: &SimConfig,
+    stop: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
     mut on_progress: impl FnMut(Progress),
 ) -> Result<SimResult, String> {
     let can = load_can(path, &cfg.orient)?;
@@ -395,8 +413,15 @@ pub fn run_simulation(
         let mut follow_cfg = cfg.clone();
         follow_cfg.afterburn_mode = crate::afterburn::AfterburnMode::Follow;
         follow_cfg.include_bare_baseline = false;
-        let first = run_simulation_can(&can, &first_cfg, stop.clone(), &mut on_progress, ahead)?;
-        let follow = run_simulation_can(&can, &follow_cfg, stop.clone(), |_| {}, ahead)?;
+        let first = run_simulation_can(
+            &can,
+            &first_cfg,
+            stop.clone(),
+            pause.clone(),
+            &mut on_progress,
+            ahead,
+        )?;
+        let follow = run_simulation_can(&can, &follow_cfg, stop.clone(), pause.clone(), |_| {}, ahead)?;
         let mut result = first;
         result.afterburn = Some(crate::afterburn::AfterburnReport {
             mode: crate::afterburn::AfterburnMode::Both.to_u8(),
@@ -418,7 +443,7 @@ pub fn run_simulation(
         ));
         result
     } else {
-        let mut result = run_simulation_can(&can, cfg, stop.clone(), on_progress, ahead)?;
+        let mut result = run_simulation_can(&can, cfg, stop.clone(), pause.clone(), on_progress, ahead)?;
         if cfg.afterburn {
             result.notes.push_str(&format!(
                 " | afterburn {}",
@@ -449,10 +474,17 @@ pub fn run_simulation(
 /// Solve a can that is already loaded. `exit_ahead_of_bare_muzzle_m` is the
 /// can length minus barrel insertion for a suppressor and 0 for a bare
 /// muzzle, so the ear stays fixed on the rifle.
+fn wait_while_paused(pause: &AtomicBool, stop: &AtomicBool) {
+    while pause.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+}
+
 pub fn run_simulation_can(
     can: &LoadedCan,
     cfg: &SimConfig,
     stop: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
     mut on_progress: impl FnMut(Progress),
     exit_ahead_of_bare_muzzle_m: f64,
 ) -> Result<SimResult, String> {
@@ -472,13 +504,13 @@ pub fn run_simulation_can(
     };
     let muzzle_zf = can.bbox.max[2];
     let z_blast = crate::mesh::blast_zone_start_z(muzzle_zf, cfg.mic_distance_m as f32);
-    let shell_r = crate::mesh::body_shell_radius_m(can.od);
+    let shell_r = crate::mesh::body_shell_radius_m(can.outer_radius_m() * 2.0);
     let exterior = match cfg.mode {
         SimMode::Axisymmetric => ((mic_z as f32 - muzzle_zf) + 0.035).max(0.070),
         // Keep only the outflow room past the mic / muzzle, not a 70 mm air box.
         SimMode::Full3D => ((mic_z as f32 - muzzle_zf) + 0.026).max(0.036),
     };
-    let r_can = can.od * 0.5 + 0.008;
+    let r_can = can.outer_radius_m() + 0.008;
     let r_vis = match (cfg.mode, cfg.quality) {
         (SimMode::Axisymmetric, Quality::Fast) => 0.064,
         (SimMode::Axisymmetric, Quality::Standard) => 0.082,
@@ -577,6 +609,8 @@ pub fn run_simulation_can(
     let mut trace = Trace::default();
     let mut steps = 0usize;
     let mut last_snap = 0.0f64;
+    let t_solved;
+    let mut stopped_early = false;
     let mut volumes: Vec<crate::viz::VolumeSnap> = Vec::new();
     let mut volume_stride = 1usize;
     let mut volume_i = 1usize;
@@ -604,7 +638,7 @@ pub fn run_simulation_can(
                     follow,
                     can.bbox.min[2] as f64,
                     can.bbox.max[2] as f64,
-                    (can.od * 0.5) as f64,
+                    can.outer_radius_m() as f64,
                     crate::afterburn::AfterburnParams {
                         t_ignite_k: cfg.afterburn_t_ignite_k,
                         t_sustain_k: cfg.afterburn_t_sustain_k,
@@ -627,11 +661,14 @@ pub fn run_simulation_can(
                 frames.push(frame);
             }
             while solver.t < t_end {
+                wait_while_paused(&pause, &stop);
                 if stop.load(Ordering::Relaxed) {
+                    stopped_early = true;
                     break;
                 }
                 if let Some(max) = cfg.max_steps {
                     if steps >= max {
+                        stopped_early = true;
                         break;
                     }
                 }
@@ -679,6 +716,13 @@ pub fn run_simulation_can(
                     });
                 }
             }
+            t_solved = solver.t;
+            stopped_early |= t_solved + 1.0e-9 < t_end;
+            if frames.last().map(|f| f.t).unwrap_or(-1.0) + 1.0e-12 < t_solved {
+                let mut frame = CutawayFrame::from_axi(&solver.field, solver.gamma, solver.t);
+                frame.set_bullet(solver.bullet_pose());
+                frames.push(frame);
+            }
         }
         SimMode::Full3D => {
             let mic_r = mic_r.min((r_max as f64) - 1.5 * dx as f64);
@@ -695,7 +739,7 @@ pub fn run_simulation_can(
             if cfg.simulate_bullet {
                 solver.enable_bullet(bullet);
             }
-            let backend = solver.backend_label();
+            let _backend = solver.backend_label();
             let slice_angle = cfg.slice_angle();
             volume_stride = crate::viz::volume_snap_stride(solver.field().w.len(), 110);
             {
@@ -724,11 +768,14 @@ pub fn run_simulation_can(
                 frames.push(frame);
             }
             while solver.t() < t_end {
+                wait_while_paused(&pause, &stop);
                 if stop.load(Ordering::Relaxed) {
+                    stopped_early = true;
                     break;
                 }
                 if let Some(max) = cfg.max_steps {
                     if steps >= max {
+                        stopped_early = true;
                         break;
                     }
                 }
@@ -795,18 +842,35 @@ pub fn run_simulation_can(
                     });
                 }
             }
-            backend_used = backend;
+            t_solved = solver.t();
+            stopped_early |= t_solved + 1.0e-9 < t_end;
+            // A stop between snapshot times must still leave a frame at the end of the solve.
+            if frames.last().map(|f| f.t).unwrap_or(-1.0) + 1.0e-12 < t_solved {
+                solver.sync_host_field();
+                let mut frame = CutawayFrame::from_3d_cut_angle(
+                    solver.field(),
+                    solver.gamma(),
+                    solver.t(),
+                    slice_angle,
+                );
+                frame.set_bullet(solver.bullet_pose());
+                frames.push(frame);
+            }
+            backend_used = solver.backend_label();
         }
     }
 
     if surf_hist.t.is_empty() {
-        return Err("far-field surface recorded no samples".into());
+        return Err("Run stopped before far-field samples were collected".into());
     }
 
     if trace.t.is_empty() {
-        return Err("simulation produced no samples".into());
+        return Err("Run stopped before far-field samples were collected".into());
     }
     let metrics = trace.metrics();
+    let frame_t0_ms = frames.first().map(|f| f.t).unwrap_or(0.0) * 1000.0;
+    let frame_t1_ms = frames.last().map(|f| f.t).unwrap_or(0.0) * 1000.0;
+    let frame_count = frames.len();
     // Display mask only. Built after the solve so the CFD grid and step loop stay unchanged.
     // 3D uses the same crisp STL cutaway as 2D; the fluid slice stays on the matching midplane.
     let wall = Some(std::sync::Arc::new(
@@ -833,14 +897,21 @@ pub fn run_simulation_can(
         steps,
         t_end,
         wall_s: t0.elapsed().as_secs_f64(),
-        notes: format!(
-            "{} | {} | dx={:.2} mm | steps={} | t={:.2} ms | {backend_used}{slice_note}{volume_note}",
-            cfg.mode.label(),
-            cfg.quality.label(),
-            dx * 1000.0,
-            steps,
-            t_end * 1000.0
-        ),
+        notes: {
+            let stop_note = if stopped_early {
+                format!(" | stopped before {:.2} ms", t_end * 1000.0)
+            } else {
+                String::new()
+            };
+            format!(
+                "{} | {} | dx={:.2} mm | steps={} | t={:.2} ms | {frame_count} frames {frame_t0_ms:.2}-{frame_t1_ms:.2} ms | {backend_used}{slice_note}{volume_note}{stop_note}",
+                cfg.mode.label(),
+                cfg.quality.label(),
+                dx * 1000.0,
+                steps,
+                t_solved * 1000.0
+            )
+        },
         mic_z,
         mic_r,
         wall,

@@ -3,6 +3,20 @@
 //! Compare mode has to keep both cans on screen at Fit, including stacked
 //! laptop windows. Zoom is a multiplier on that fit scale.
 
+/// Default left settings column width, in points.
+pub const SIDEBAR_DEFAULT: f32 = 404.0;
+/// Narrowest settings column that still fits Thread and Quality controls.
+pub const SIDEBAR_MIN: f32 = 280.0;
+/// Widest settings column, leaving room for the cutaway.
+pub const SIDEBAR_MAX: f32 = 680.0;
+
+pub fn clamp_sidebar_width(width: f32) -> f32 {
+    if !width.is_finite() {
+        return SIDEBAR_DEFAULT;
+    }
+    width.clamp(SIDEBAR_MIN, SIDEBAR_MAX)
+}
+
 /// Smallest zoom relative to Fit.
 pub const VIEW_ZOOM_MIN: f32 = 0.25;
 /// Largest zoom relative to Fit.
@@ -218,6 +232,20 @@ mod tests {
         assert_eq!(zoom_percent(9.0), 400);
         assert!((apply_zoom_factor(1.0, 1.1) - 1.1).abs() < 1e-5);
         assert_eq!(clamp_view_zoom(f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn sidebar_width_clamps_and_leaves_room_for_the_view() {
+        assert_eq!(clamp_sidebar_width(f32::NAN), SIDEBAR_DEFAULT);
+        assert_eq!(clamp_sidebar_width(100.0), SIDEBAR_MIN);
+        assert_eq!(clamp_sidebar_width(900.0), SIDEBAR_MAX);
+        assert_eq!(clamp_sidebar_width(SIDEBAR_DEFAULT), SIDEBAR_DEFAULT);
+        for win_w in [1920.0, 1280.0] {
+            for side in [SIDEBAR_MIN, SIDEBAR_DEFAULT, SIDEBAR_MAX] {
+                let pane = win_w - side - 24.0;
+                assert!(pane > 400.0, "{win_w} with sidebar {side} leaves pane {pane}");
+            }
+        }
     }
 
     #[test]

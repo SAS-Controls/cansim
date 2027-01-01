@@ -63,11 +63,29 @@ pub fn slice_angle_label(mode: SliceMode, angle_deg: f32) -> String {
     }
 }
 
+/// How the bore axis is placed before the mesh is centered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BoreAxisMode {
+    /// Fit the baffle-hole centers. Concentric cans stay on the outer center.
+    Auto,
+    /// Keep the v0.2.38 outer bounding-box center.
+    OuterCenter,
+    /// Shift by a manual offset from the outer center, in metres.
+    Manual { x_m: f32, y_m: f32 },
+}
+
+impl Default for BoreAxisMode {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct OrientOptions {
     pub flip_breech: bool,
     /// None = auto (longest bbox axis). Some(0/1/2) = X/Y/Z.
     pub axis_override: Option<usize>,
+    pub bore_axis: BoreAxisMode,
 }
 
 impl Default for OrientOptions {
@@ -75,6 +93,7 @@ impl Default for OrientOptions {
         Self {
             flip_breech: false,
             axis_override: None,
+            bore_axis: BoreAxisMode::Auto,
         }
     }
 }
@@ -95,7 +114,23 @@ pub struct LoadedCan {
     pub axis_index: usize,
     pub breech_at_input_max: bool,
     pub flipped_by_user: bool,
+    /// Bore-axis offset from the outer bounding-box center, metres, after orientation.
+    pub bore_offset_x_m: f32,
+    pub bore_offset_y_m: f32,
     pub(crate) thread_cache: std::sync::OnceLock<ThreadCache>,
+}
+
+impl LoadedCan {
+    /// Radius from the bore axis that covers the outer wall.
+    pub fn outer_radius_m(&self) -> f32 {
+        let rx = self.bbox.min[0].abs().max(self.bbox.max[0].abs());
+        let ry = self.bbox.min[1].abs().max(self.bbox.max[1].abs());
+        rx.max(ry).max(self.od * 0.5)
+    }
+
+    pub fn bore_offset_mm(&self) -> f32 {
+        (self.bore_offset_x_m.hypot(self.bore_offset_y_m)) * 1000.0
+    }
 }
 
 impl Clone for LoadedCan {
@@ -113,6 +148,8 @@ impl Clone for LoadedCan {
             axis_index: self.axis_index,
             breech_at_input_max: self.breech_at_input_max,
             flipped_by_user: self.flipped_by_user,
+            bore_offset_x_m: self.bore_offset_x_m,
+            bore_offset_y_m: self.bore_offset_y_m,
             thread_cache,
         }
     }
@@ -134,6 +171,7 @@ impl LoadedCan {
         });
         rotate_axis_to_z(&mut tris, axis);
         center_xy_shift_z(&mut tris);
+        let (bore_offset_x_m, bore_offset_y_m) = align_bore_axis(&mut tris, opt.bore_axis);
 
         let mut breech_at_max = detect_breech_at_max(&tris);
         if opt.flip_breech {
@@ -155,6 +193,8 @@ impl LoadedCan {
             axis_index: axis,
             breech_at_input_max: breech_at_max ^ opt.flip_breech,
             flipped_by_user: opt.flip_breech,
+            bore_offset_x_m,
+            bore_offset_y_m,
             thread_cache: std::sync::OnceLock::new(),
         }
     }
@@ -193,6 +233,249 @@ fn rotate_axis_to_z(tris: &mut [Tri], axis: usize) {
             };
         }
     }
+}
+
+/// Move the detected bore axis onto x = y = 0. Returns the offset from the
+/// outer bounding-box center, in metres.
+fn align_bore_axis(tris: &mut [Tri], mode: BoreAxisMode) -> (f32, f32) {
+    let bb = bbox_of(tris);
+    let outer_x = 0.5 * (bb.min[0] + bb.max[0]);
+    let outer_y = 0.5 * (bb.min[1] + bb.max[1]);
+    let (bx, by, tilt_x, tilt_y) = match mode {
+        BoreAxisMode::OuterCenter => (outer_x, outer_y, 0.0, 0.0),
+        BoreAxisMode::Manual { x_m, y_m } => (outer_x + x_m, outer_y + y_m, 0.0, 0.0),
+        BoreAxisMode::Auto => detect_bore_line(tris, &bb).unwrap_or((outer_x, outer_y, 0.0, 0.0)),
+    };
+    // Concentric cans: keep the historical outer-center shift so results stay put.
+    let offset = (bx - outer_x).hypot(by - outer_y);
+    // Concentric cans can pick up a fraction of a millimetre of fit noise.
+    // Keep those on the outer center so V21 and V22 stay unchanged.
+    if matches!(mode, BoreAxisMode::Auto) && offset < 0.00120 {
+        return (0.0, 0.0);
+    }
+    if tilt_x.abs() > 1.0e-5 || tilt_y.abs() > 1.0e-5 {
+        untwist_bore(tris, tilt_x, tilt_y, bb);
+    }
+    let bb2 = bbox_of(tris);
+    let z_mid = 0.5 * (bb2.min[2] + bb2.max[2]);
+    let ax = bx; // after untwist the line is parallel; re-detect the intercept
+    let ay = by;
+    let _ = z_mid;
+    for t in tris.iter_mut() {
+        for p in [&mut t.a, &mut t.b, &mut t.c] {
+            p[0] -= ax;
+            p[1] -= ay;
+        }
+    }
+    (bx - outer_x, by - outer_y)
+}
+
+fn detect_bore_line(tris: &[Tri], bb: &BBox) -> Option<(f32, f32, f32, f32)> {
+    let z0 = bb.min[2];
+    let z1 = bb.max[2];
+    let len = (z1 - z0).max(1.0e-4);
+    let od = (bb.max[0] - bb.min[0]).max(bb.max[1] - bb.min[1]);
+    let mut stations = Vec::new();
+    let n = 18usize;
+    let mut track: Option<(f32, f32)> = None;
+    // Seed from the breech, where the thread socket is a clear bore-sized opening.
+    for i in 1..5 {
+        let z = z0 + (0.004 + 0.003 * i as f32).min(len * 0.2);
+        if let Some((x, y, r)) = opening_center(tris, z, bb, od) {
+            if (0.0030..=0.0075).contains(&r) {
+                track = Some((x, y));
+                stations.push((z, x, y, r));
+                break;
+            }
+        }
+    }
+    for i in 1..n {
+        let z = z0 + len * (i as f32) / (n as f32);
+        let found = if let Some((px, py)) = track {
+            opening_center_near(tris, z, bb, od, px, py)
+        } else {
+            opening_center(tris, z, bb, od)
+        };
+        if let Some((x, y, r)) = found {
+            track = Some((x, y));
+            stations.push((z, x, y, r));
+        }
+    }
+    if stations.len() < 3 {
+        return None;
+    }
+    let mut radii: Vec<f32> = stations.iter().map(|s| s.3).collect();
+    radii.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let hole = radii[radii.len() / 4];
+    let holes: Vec<(f32, f32, f32)> = stations
+        .iter()
+        .filter(|s| s.3 <= hole * 1.35 && s.3 > 0.0008)
+        .map(|s| (s.0, s.1, s.2))
+        .collect();
+    if holes.len() < 3 {
+        return None;
+    }
+    let z_mid = 0.5 * (z0 + z1);
+    let (x0, tx) = fit_line(&holes, z_mid, true);
+    let (y0, ty) = fit_line(&holes, z_mid, false);
+    Some((x0, y0, tx, ty))
+}
+
+fn fit_line(holes: &[(f32, f32, f32)], z_mid: f32, x_axis: bool) -> (f32, f32) {
+    let n = holes.len() as f32;
+    let mut sz = 0.0;
+    let mut sv = 0.0;
+    let mut szz = 0.0;
+    let mut szv = 0.0;
+    for &(z, x, y) in holes {
+        let v = if x_axis { x } else { y };
+        let dz = z - z_mid;
+        sz += dz;
+        sv += v;
+        szz += dz * dz;
+        szv += dz * v;
+    }
+    let denom = n * szz - sz * sz;
+    let slope = if denom.abs() > 1.0e-12 {
+        (n * szv - sz * sv) / denom
+    } else {
+        0.0
+    };
+    let intercept = (sv - slope * sz) / n;
+    (intercept, slope)
+}
+
+fn untwist_bore(tris: &mut [Tri], tilt_x: f32, tilt_y: f32, bb: BBox) {
+    let z_mid = 0.5 * (bb.min[2] + bb.max[2]);
+    for t in tris.iter_mut() {
+        for p in [&mut t.a, &mut t.b, &mut t.c] {
+            let dz = p[2] - z_mid;
+            p[0] -= tilt_x * dz;
+            p[1] -= tilt_y * dz;
+        }
+    }
+}
+
+fn opening_center_near(
+    tris: &[Tri],
+    z: f32,
+    bb: &BBox,
+    od: f32,
+    px: f32,
+    py: f32,
+) -> Option<(f32, f32, f32)> {
+    let local: Vec<&Tri> = tris
+        .iter()
+        .filter(|t| {
+            let zmin = t.a[2].min(t.b[2]).min(t.c[2]);
+            let zmax = t.a[2].max(t.b[2]).max(t.c[2]);
+            zmin <= z && zmax >= z
+        })
+        .collect();
+    let mut best: Option<(f32, f32, f32)> = None;
+    let span = 0.006;
+    let step = 0.0006;
+    let mut x = px - span;
+    while x <= px + span {
+        let mut y = py - span;
+        while y <= py + span {
+            if let Some(r) = balanced_opening_local(&local, x, y, z, od) {
+                let closer = best
+                    .map(|b| (x - px).hypot(y - py) < (b.0 - px).hypot(b.1 - py) - 1.0e-6 || ((x - px).hypot(y - py) - (b.0 - px).hypot(b.1 - py)).abs() < 1.0e-6 && r < b.2)
+                    .unwrap_or(true);
+                if closer {
+                    best = Some((x, y, r));
+                }
+            }
+            y += step;
+        }
+        x += step;
+    }
+    let _ = bb;
+    best
+}
+
+fn opening_center(tris: &[Tri], z: f32, bb: &BBox, od: f32) -> Option<(f32, f32, f32)> {
+    let local: Vec<&Tri> = tris
+        .iter()
+        .filter(|t| {
+            let zmin = t.a[2].min(t.b[2]).min(t.c[2]);
+            let zmax = t.a[2].max(t.b[2]).max(t.c[2]);
+            zmin <= z && zmax >= z
+        })
+        .collect();
+    if local.len() < 8 {
+        return None;
+    }
+    let step = (od / 22.0).clamp(0.0010, 0.0020);
+    let mut best: Option<(f32, f32, f32)> = None;
+    let mut x = bb.min[0] + step;
+    while x < bb.max[0] - step {
+        let mut y = bb.min[1] + step;
+        while y < bb.max[1] - step {
+            if let Some(r) = balanced_opening_local(&local, x, y, z, od) {
+                if best.map(|b| r < b.2).unwrap_or(true) {
+                    best = Some((x, y, r));
+                }
+            }
+            y += step;
+        }
+        x += step;
+    }
+    let (mut x, mut y, mut r) = best?;
+    // Refine around the smallest opening.
+    let mut span = step;
+    for _ in 0..4 {
+        span *= 0.5;
+        let mut refined = (x, y, r);
+        for dx in [-span, 0.0, span] {
+            for dy in [-span, 0.0, span] {
+                if let Some(rr) = balanced_opening_local(&local, x + dx, y + dy, z, od) {
+                    let spread = opening_spread(&local, x + dx, y + dy, z, od).unwrap_or(f32::MAX);
+                    let best_spread = opening_spread(&local, refined.0, refined.1, z, od).unwrap_or(f32::MAX);
+                    if spread + 1.0e-6 < best_spread || ((spread - best_spread).abs() < 1.0e-6 && rr < refined.2) {
+                        refined = (x + dx, y + dy, rr);
+                    }
+                }
+            }
+        }
+        x = refined.0;
+        y = refined.1;
+        r = refined.2;
+    }
+    Some((x, y, r))
+}
+
+fn opening_spread(tris: &[&Tri], x: f32, y: f32, z: f32, od: f32) -> Option<f32> {
+    let mut hits = [0.0f32; 8];
+    for k in 0..8 {
+        let th = (k as f32) * std::f32::consts::TAU / 8.0;
+        hits[k] = ray_radius_local(tris, [x, y, z], [th.cos(), th.sin(), 0.0], od)?;
+    }
+    let mut sorted = hits;
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    Some(sorted[7] - sorted[0])
+}
+
+fn balanced_opening_local(tris: &[&Tri], x: f32, y: f32, z: f32, od: f32) -> Option<f32> {
+    let mut hits = [0.0f32; 8];
+    for k in 0..8 {
+        let th = (k as f32) * std::f32::consts::TAU / 8.0;
+        hits[k] = ray_radius_local(tris, [x, y, z], [th.cos(), th.sin(), 0.0], od)?;
+    }
+    let mut sorted = hits;
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let med = sorted[4];
+    // Baffle and bore holes are a few millimetres. Sub-millimetre vents and
+    // the blast chamber are not the bullet path.
+    if med < 0.0022 || med > od * 0.36 {
+        return None;
+    }
+    let spread = sorted[7] - sorted[0];
+    if spread > med * 0.28 {
+        return None;
+    }
+    Some(med)
 }
 
 fn center_xy_shift_z(tris: &mut [Tri]) {
@@ -465,8 +748,9 @@ fn detect_barrel_insert_from_profile(can: &LoadedCan, samples: &[(f32, f32)]) ->
 
 fn opening_profile(can: &LoadedCan) -> Vec<(f32, f32)> {
     let z_breech = can.bbox.min[2];
-    let cx = 0.5 * (can.bbox.min[0] + can.bbox.max[0]);
-    let cy = 0.5 * (can.bbox.min[1] + can.bbox.max[1]);
+    // The mesh is centered on the bore axis, which is the origin.
+    let cx = 0.0;
+    let cy = 0.0;
     let dz = 0.00035f32;
     let z_limit = (z_breech + BARREL_INSERT_MAX_M).min(can.bbox.max[2] - 0.006);
     let mut samples = Vec::new();
@@ -588,6 +872,20 @@ fn ray_radius(tris: &[Tri], origin: [f32; 3], dir: [f32; 3], od: f32) -> Option<
     hit.then_some(best)
 }
 
+fn ray_radius_local(tris: &[&Tri], origin: [f32; 3], dir: [f32; 3], od: f32) -> Option<f32> {
+    let mut best = od;
+    let mut hit = false;
+    for t in tris {
+        if let Some(dist) = ray_triangle(origin, dir, t) {
+            if dist > 0.00015 && dist < best {
+                best = dist;
+                hit = true;
+            }
+        }
+    }
+    hit.then_some(best)
+}
+
 fn ray_triangle(origin: [f32; 3], dir: [f32; 3], t: &Tri) -> Option<f32> {
     let eps = 1e-8;
     let e1 = sub(t.b, t.a);
@@ -638,8 +936,8 @@ pub fn seat_barrel_insert(grid: &mut Grid3, can: &LoadedCan, bore_r: f32, insert
     } else {
         z_breech
     };
-    let collar_r = (barrel_od + 0.0015).min(can.od * 0.5);
-    let rear_seal_r = can.od * 0.5;
+    let collar_r = (barrel_od + 0.0015).min(can.outer_radius_m());
+    let rear_seal_r = can.outer_radius_m();
     let rear_band = 1.6 * grid.dx;
     for k in 0..grid.nz {
         let z = grid.origin[2] + (k as f32 + 0.5) * grid.dx;
@@ -661,7 +959,7 @@ pub fn seat_barrel_insert(grid: &mut Grid3, can: &LoadedCan, bore_r: f32, insert
                         grid.solid[id] = false;
                     } else if r <= barrel_od {
                         grid.solid[id] = true;
-                    } else if r < can.od * 0.55 {
+                    } else if r < can.outer_radius_m() * 1.10 {
                         grid.solid[id] = false;
                     }
                     continue;
@@ -881,7 +1179,7 @@ pub fn voxelize(can: &LoadedCan, domain: &Domain, dx: f32, bore_r: f32) -> Grid3
         // tried to paint the bounding box solid.
         let on_corner = (i == 0 || i + 1 == nx) && (j == 0 || j + 1 == ny) && (k == 0 || k + 1 == nz);
         let r = (c[0] * c[0] + c[1] * c[1]).sqrt();
-        if on_corner || r > can.od * 0.5 + 3.0 * dx {
+        if on_corner || r > can.outer_radius_m() + 3.0 * dx {
             if c[2] >= can.bbox.min[2] {
                 solid[id] = false;
             }
@@ -1311,6 +1609,8 @@ mod tests {
             breech_at_input_max: false,
             thread_cache: std::sync::OnceLock::new(),
             flipped_by_user: false,
+            bore_offset_x_m: 0.0,
+            bore_offset_y_m: 0.0,
         }
     }
 
@@ -1396,6 +1696,8 @@ mod tests {
             breech_at_input_max: false,
             thread_cache: std::sync::OnceLock::new(),
             flipped_by_user: false,
+            bore_offset_x_m: 0.0,
+            bore_offset_y_m: 0.0,
         }
     }
 

@@ -126,10 +126,12 @@ impl AxiSolver {
                     let id = self.field.idx(iz, ir);
                     if r <= can_r && !self.field.static_solid[id] {
                         species.y[id] = crate::afterburn::Species::depleted_air();
+                        species.in_can[id] = true;
                     }
                 }
             }
         }
+        species.follow_up = follow_up;
         self.species = Some(species);
         self.prime_species_inlet();
     }
@@ -429,7 +431,11 @@ impl AxiSolver {
                 prop: updated[0][id],
                 co: updated[1][id],
                 h2: updated[2][id],
-                o2: updated[3][id],
+                o2: if next.follow_up && next.in_can[id] {
+                    0.0
+                } else {
+                    updated[3][id]
+                },
             };
         }
         self.species = Some(next);
@@ -931,6 +937,10 @@ fn baffle_drag(field: &mut Field2D, breech_z: f64, muzzle_z: f64, gamma: f64, dt
     // Axisymmetric Euler has no turbulent baffle losses, so the bore core
     // otherwise accelerates well past a real suppressed muzzle jet.
     // A short-time momentum sink inside the can stands in for those losses.
+    // A free jet with no solid walls is not a baffled can, so the sink stays off.
+    if !field.static_solid.iter().any(|s| *s) {
+        return;
+    }
     let nz = field.nz;
     let nr = field.nr;
     for iz in 0..nz {

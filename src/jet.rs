@@ -121,16 +121,28 @@ pub fn run_jet(case: &JetCase, dx: f64, baffle_drag: bool, steps: usize) -> Vec<
             }
         }
     }
+    // Hold the inlet plane at the jet state. The blast decay law is not a jet BC.
+    let jet_rho = crate::gas::P_AMB / (287.05 * case.t_jet_k);
     for _ in 0..steps {
         let dt = solver.cfl_dt();
         if solver.step(dt).is_err() {
             break;
         }
+        for ir in 0..nr {
+            let r = (ir as f64 + 0.5) * dx;
+            let id = solver.field.idx(0, ir);
+            if r <= radius {
+                solver.field.w[id].rho = jet_rho;
+                solver.field.w[id].u = uj;
+                solver.field.w[id].v = 0.0;
+                solver.field.w[id].p = crate::gas::P_AMB;
+            }
+        }
     }
     let mut out = Vec::new();
     for x_d in [2.0, 5.0, 10.0] {
         let z = x_d * diameter;
-        let u = solver.field.sample(z, 0.5 * dx).u;
+        let u = solver.field.sample(z, 0.0).u;
         out.push((x_d, u / uj.max(1.0)));
     }
     out

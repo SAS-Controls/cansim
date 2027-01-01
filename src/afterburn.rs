@@ -217,6 +217,9 @@ pub struct SpeciesField {
     pub ignited: Vec<bool>,
     pub inlet: Species,
     pub params: AfterburnParams,
+    /// Follow-up keeps the can interior oxygen-depleted for the whole shot.
+    pub follow_up: bool,
+    pub in_can: Vec<bool>,
 }
 
 impl SpeciesField {
@@ -226,8 +229,55 @@ impl SpeciesField {
             ignited: vec![false; n],
             inlet: Species::propellant(class),
             params,
+            follow_up: false,
+            in_can: vec![false; n],
         }
     }
+}
+
+/// NASA 7-coefficient cp/R, low and high ranges, for the afterburn mixture.
+fn cp_over_r(species: u8, t: f64) -> f64 {
+    // species: 0 N2, 1 O2, 2 CO, 3 CO2, 4 H2, 5 H2O
+    let t = t.clamp(200.0, 3500.0);
+    let high = t >= 1000.0;
+    let a = match (species, high) {
+        (0, false) => [3.29868, 1.40824e-3, -3.96322e-6, 5.64152e-9, -2.44485e-12],
+        (0, true) => [2.92664, 1.48798e-3, -5.68476e-7, 1.00970e-10, -6.75335e-15],
+        (1, false) => [3.78246, -2.99673e-3, 9.84730e-6, -9.68130e-9, 3.24373e-12],
+        (1, true) => [3.28254, 1.48309e-3, -7.57967e-7, 2.09471e-10, -2.16718e-14],
+        (2, false) => [3.57953, -6.10354e-4, 1.01681e-6, 9.07006e-10, -9.04424e-13],
+        (2, true) => [2.71519, 2.06253e-3, -9.98826e-7, 2.30053e-10, -2.03648e-14],
+        (3, false) => [2.35677, 8.98460e-3, -7.12356e-6, 2.45919e-9, -1.43700e-13],
+        (3, true) => [3.85746, 4.41437e-3, -2.21481e-6, 5.23490e-10, -4.72084e-14],
+        (4, false) => [2.34433, 7.98052e-3, -1.94782e-5, 2.01572e-8, -7.37612e-12],
+        (4, true) => [3.33728, -4.94025e-5, 4.99457e-7, -1.79566e-10, 2.00255e-14],
+        (5, false) => [4.19864, -2.03643e-3, 6.52040e-6, -5.48797e-9, 1.77198e-12],
+        _ => [3.03399, 2.17692e-3, -1.64073e-7, -9.70420e-11, 1.68201e-14],
+    };
+    a[0] + t * (a[1] + t * (a[2] + t * (a[3] + t * a[4])))
+}
+
+/// Mixture cv, J/(kg K), from the transported fractions plus the inert remainder.
+pub fn mixture_cv(y: Species, t: f64) -> f64 {
+    let y_air = (1.0 - y.prop).clamp(0.0, 1.0);
+    let y_o2 = y.o2.clamp(0.0, 1.0);
+    let y_n2 = (y_air - y_o2).max(0.0);
+    let y_co = y.co.clamp(0.0, 1.0);
+    let y_h2 = y.h2.clamp(0.0, 1.0);
+    // Propellant remainder after CO and H2 is treated as CO2/H2O/N2 products.
+    let y_prod = (y.prop - y_co - y_h2).max(0.0);
+    let r = 8.314462618;
+    let cp = y_n2 * cp_over_r(0, t) * r / 0.028014
+        + y_o2 * cp_over_r(1, t) * r / 0.031998
+        + y_co * cp_over_r(2, t) * r / 0.028010
+        + y_h2 * cp_over_r(4, t) * r / 0.002016
+        + y_prod * 0.5 * (cp_over_r(3, t) * r / 0.044009 + cp_over_r(5, t) * r / 0.018015);
+    let r_mix = y_n2 * r / 0.028014
+        + y_o2 * r / 0.031998
+        + y_co * r / 0.028010
+        + y_h2 * r / 0.002016
+        + y_prod * 0.5 * (r / 0.044009 + r / 0.018015);
+    (cp - r_mix).max(200.0)
 }
 
 /// Strain-rate magnitude from resolved axisymmetric velocity gradients, 1/s.
@@ -317,8 +367,17 @@ pub fn apply_heat(field: &mut Field2D, species: &mut SpeciesField, dt: f64, gamm
             if field.solid[id] {
                 continue;
             }
+            if species.follow_up && species.in_can[id] {
+                species.y[id].o2 = 0.0;
+                continue;
+            }
             let w = field.w[id];
             let t_k = temperature(w.rho, w.p);
+            let y = species.y[id];
+            let fueled = (y.co > 1.0e-8 || y.h2 > 1.0e-8) && y.o2 > 1.0e-8;
+            if !fueled || (!species.ignited[id] && t_k < species.params.t_ignite_k) || t_k < species.params.t_sustain_k {
+                continue;
+            }
             let strain = strain_rate(field, iz, ir);
             let heat = react_cell(
                 w.rho,
@@ -330,7 +389,10 @@ pub fn apply_heat(field: &mut Field2D, species: &mut SpeciesField, dt: f64, gamm
                 species.params,
             );
             if heat > 0.0 {
-                field.w[id].p += (gamma - 1.0) * heat;
+                let cv = mixture_cv(species.y[id], t_k);
+                let t_new = t_k + heat / (w.rho.max(1.0e-6) * cv);
+                field.w[id].p = w.p * (t_new / t_k.max(1.0));
+                let _ = gamma;
             }
         }
     }
@@ -438,6 +500,49 @@ mod tests {
         );
         assert!(!ignited);
         assert_eq!(heat, 0.0);
+    }
+
+    /// Burn a uniform M2/air cell and return the final temperature.
+    pub fn uniform_cell_temperature() -> f64 {
+        let (y_co, y_h2) = inlet_mass_fractions(PropellantClass::DoubleBaseM2);
+        let mix = 0.40;
+        let mut y = Species {
+            prop: mix,
+            co: mix * y_co,
+            h2: mix * y_h2,
+            o2: 0.60 * AIR_O2_MASS,
+        };
+        let rho = 1.0;
+        let mut t = 1200.0;
+        let mut ignited = false;
+        for _ in 0..40 {
+            let heat = react_cell(
+                rho,
+                t,
+                &mut y,
+                &mut ignited,
+                1.0e6,
+                1.0e-3,
+                AfterburnParams::default(),
+            );
+            if heat <= 0.0 {
+                break;
+            }
+            let cv = mixture_cv(y, t);
+            t += heat / (rho * cv);
+        }
+        t
+    }
+
+    #[test]
+    fn uniform_cell_lands_near_cantera() {
+        let t = uniform_cell_temperature();
+        eprintln!("uniform cell T {t}");
+        // Cantera 3.2 constant-UV equilibrium of the same mixture is 2502 K.
+        assert!(
+            (t - 2502.0).abs() / 2502.0 < 0.10,
+            "uniform cell T {t} K is outside 10% of Cantera 2502 K"
+        );
     }
 
     #[test]
