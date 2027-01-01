@@ -1,8 +1,8 @@
-# CanSim v0.2.25 User Guide
+# CanSim v0.2.37 User Guide
 
 How to set up CanSim, what every setting does, and how to choose between 2D and 3D and between the five quality levels.
 
-CanSim v0.2.25 · Windows 10/11 · Portable desktop app
+CanSim v0.2.37 · Windows 10/11 · Portable desktop app
 
 ## Contents
 
@@ -279,7 +279,7 @@ As a real timing reference, one 3D Standard run of a 30 × 180 mm can on a Core 
 | A-weighted SEL | A-weighted sound exposure from the IEC 61672 filtered waveform. |
 | A-weighted peak | Instantaneous peak of the A-weighted waveform, in dB(A) re 20 µPa. CanSim resamples to 48 kHz, applies A-weighting, and takes the largest absolute sample. This is not Fast (125 ms) or Impulse (35 ms) RMS. A meter on Fast or Impulse reads lower on a blast. |
 | 1 m 90° | Far-field level 1 m from the blast exit, beside the muzzle, at bore height. This is the MIL-STD-1474E / SAAMI Z299.6 muzzle position. The CFD mesh cannot reach 1 m, so CanSim records pressure and velocity on a closed surface around the muzzle and propagates with a Kirchhoff surface integral. |
-| Shooter's ear | SAAMI Z299.6 long-gun user's ear: 152 mm from the bore on the ejection-port side, at bore height, and 305 mm behind the breech face. With barrel length L, the ear is L + 305 mm behind the bare muzzle. A can moves the blast exit forward by the can length, and the ear stays fixed on the rifle. |
+| Shooter's ear | SAAMI Z299.6 long-gun user's ear: 152 mm from the bore on the ejection-port side, at bore height, and 305 mm behind the breech face. With barrel length L, the ear is L + 305 mm behind the bare muzzle. A can moves the blast exit forward by the can length minus the barrel insertion depth, because the barrel already occupies the rear threads. The ear stays fixed on the rifle. |
 | Quieter than bare | Bare-muzzle level minus the can level, in dB SPL and dB(A), at the near mic, at 1 m, and at the ear. A positive number means the can is quieter than the bare muzzle. |
 | Exit jet peak | Highest gas speed leaving the muzzle, in m/s. |
 | Breech impulse | Positive pressure above ambient at the breech, accumulated over time, in Pa·s. Peak breech pressure is shown beside it. A quieter design may have a higher breech impulse. |
@@ -361,4 +361,4 @@ Command-line runs detect orientation and thread depth automatically. They have n
 
 ---
 
-Based on the CanSim v0.2.25 README and source code.
+Based on the CanSim v0.2.37 README and source code.
