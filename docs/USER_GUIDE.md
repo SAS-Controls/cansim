@@ -1,8 +1,8 @@
-# CanSim v0.2.39 User Guide
+# CanSim v0.2.40 User Guide
 
 How to set up CanSim, what every setting does, and how to choose between 2D and 3D and between the five quality levels.
 
-CanSim v0.2.39 · Windows 10/11 · Portable desktop app
+CanSim v0.2.40 · Windows 10/11 · Portable desktop app
 
 ## Contents
 
@@ -27,6 +27,10 @@ CanSim v0.2.39 · Windows 10/11 · Portable desktop app
 ![Virtual Mic card with bare-muzzle baseline](screenshots/cansim_v0225_virtualmic.png)
 
 *Virtual Mic keeps Distance and Angle for the near probe. Bare-muzzle baseline is on by default.*
+
+![Far-field receiver editor](images/receiver_editor.png)
+
+*Recording mic and custom receivers sit under the near-probe sliders. They stay off until checked or added. Distance is from the blast exit, 0° is straight downrange, and height is above the bore.*
 
 ![Compare preview of Can A and Can B](screenshots/cansim_v0220_compare_preview.png)
 
@@ -147,7 +151,9 @@ Drag the right edge of the left settings panel to make it narrower or wider. The
 | View slice | Open clips (default), Slice 0°, Slice 90° | Chooses how the cutaway is taken. In 2D Axi it also determines the wall shape used by the solver. |
 | Slice angle | 0–359°, in 1° steps; default 0° | Rotates the can to show different view angles. Shortcut buttons: 0°, 30°, 45°, 60°, 90°. After a 3D run, drag it during playback to re-cut the stored volume. The copper bullet stays on the solver body in that re-cut. 2D Axi needs a new Run for a new flow cut. |
 | Azimuthal avg | Off by default | Builds a 2D wall profile from samples taken all the way around the bore. Unchecking it returns to the previous slice mode. |
-| Virtual Mic: Distance | 30–300 mm; default 35 mm | Distance from the muzzle exit to the virtual microphone. |
+| Virtual Mic: Distance | 10–400 mm; default 35 mm | Distance from the muzzle exit to the virtual microphone. |
+| Recording mic | Off by default | Adds a far-field station 1.83 m straight downrange, about 6 ft in front of the muzzle. |
+| Add receiver | Off by default | Adds a custom station: distance in metres, angle from the bore, and height above the bore. |
 | Virtual Mic: Angle | 0–90°; default 90° | 0° points straight downrange into the jet; 90° is beside the muzzle. This is separate from Slice angle. |
 | Bare-muzzle baseline | On by default | After the can solve, CanSim runs or reuses a bare muzzle with the same load, barrel length, mode, quality, and bullet setting. The acoustics panel then shows how many dB and dB(A) quieter the can is. The bare result is cached for that load, barrel, quality, and mode. |
 | Run | Button | Builds the mesh and starts the solve using the current settings. Starting a new run clears the previous results, so save them first. |
@@ -338,6 +344,8 @@ If the run ends before the blast finishes crossing the recording surface, or bef
 
 The Kirchhoff surface sits in the near field, a few tens of millimetres from the muzzle. The outgoing wave there can still be weakly nonlinear, and CanSim neglects volume sources outside the surface. Treat absolute far-field dB as an engineering estimate. Rank cans, and compare each can with its bare baseline, under the same settings.
 
+Extra receivers use the same surface. The reconstructed window is long enough for the station range, about 5.5 ms of travel to 1.83 m plus the pulse. Peak SPL, peak dB(A), and A-weighted SEL for an extra receiver use a −2 to +40 ms window around the geometric arrival. A station within 12° of the bore can see the bullet cross the surface and the line of sight. CanSim reports that passage peak separately. When the passage is separated from the blast peak, it is left out of the gas-blast level. At 1.83 m a .22 LR bullet and the blast can arrive within a fraction of a millisecond, and the receiver level then keeps both. The 1 m and ear stations keep the previous window, so leaving receivers off does not change those numbers.
+
 Use CanSim to rank designs run under identical conditions. Absolute decibel values are estimates and change with the model, ammunition, barrel, microphone position, and grid.
 
 ### Saving and exporting
@@ -377,14 +385,16 @@ Start-Process ".\CanSim.exe" -Wait -ArgumentList '--headless --stl "C:\Sims\can.
 | --barrel | Inches; default 16 | Barrel length. |
 | --slice | 0, 90, avg, open; default open | Literal 0° cut, literal 90° cut, azimuthal average, or Open clips. |
 | --slice-angle | Degrees; default 0 | Sets the slice angle. Unless combined with --slice avg, it selects a literal flat cut. |
-| --mic-dist | 10–400 mm; default 35 | Microphone distance. Values outside this range are clamped. |
+| --mic-dist | 10–400 mm; default 35 | Microphone distance. Values outside this range are rejected. |
+| --receiver | `distance@angle` or `distance@angle+height` | Adds a far-field station. Distance is metres, angle is degrees from the bore, height is metres. Repeatable. |
+| --recording-mic | Flag; off by default | Adds the 1.83 m, 0° recording station. |
 | --mic-angle | 0–90°; default 90 | Microphone angle. |
 | --no-bullet | Flag; off by default | Runs a gas-only simulation. |
 | --bare | Flag; on by default | Attaches the bare-muzzle baseline and prints quieter-than-bare deltas. |
 | --no-bare | Flag | Skips the bare-muzzle baseline. |
 | --afterburn | `first`, `follow`, or `both` | Turns on the optional afterburn model. `both` reports first-round pop. |
 | --t-end | 0.2–12 ms; default automatic | Overrides the simulated duration. The automatic duration already lengthens so the far-field surface pulse can finish. |
-| --out | Folder; default out | Writes waveform.csv, cutaway.png, a frames folder, and blast.mp4. |
+| --out | Folder; default out | Writes waveform.csv, cutaway.png, a frames folder, and blast.mp4. When receivers are on, also writes receivers.csv and one waveform CSV per receiver. |
 | --self-test | Separate command | Checks the solver, MP4 writer, playback, cutaways, and saved sessions without opening the window. |
 | --help | Separate command | Prints the main command-line options. The --slice and --slice-angle options work but are not listed in that help text. |
 
@@ -411,4 +421,4 @@ Command-line runs detect orientation and thread depth automatically. They have n
 
 ---
 
-Based on the CanSim v0.2.39 README and source code.
+Based on the CanSim v0.2.40 README and source code.

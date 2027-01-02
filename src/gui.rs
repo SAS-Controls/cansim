@@ -132,6 +132,8 @@ pub struct CanSimApp {
     custom_bore_mm: f32,
     mic_mm: f32,
     mic_deg: f32,
+    recording_mic: bool,
+    extra_receivers: Vec<cansim::farfield::ReceiverSpec>,
     include_bare_baseline: bool,
     afterburn: bool,
     afterburn_mode: cansim::afterburn::AfterburnMode,
@@ -228,6 +230,8 @@ impl Default for CanSimApp {
             custom_bore_mm: 5.60,
             mic_mm: 35.0,
             mic_deg: 90.0,
+            recording_mic: false,
+            extra_receivers: Vec::new(),
             include_bare_baseline: true,
             afterburn: false,
             afterburn_mode: cansim::afterburn::AfterburnMode::First,
@@ -314,6 +318,11 @@ impl CanSimApp {
         };
         cfg.mic_distance_m = self.mic_mm as f64 / 1000.0;
         cfg.mic_angle_deg = self.mic_deg as f64;
+        cfg.receivers = self.extra_receivers.clone();
+        if self.recording_mic {
+            cfg.receivers
+                .insert(0, cansim::farfield::ReceiverSpec::recording_mic());
+        }
         cfg.include_bare_baseline = self.include_bare_baseline;
         cfg.afterburn = self.afterburn;
         cfg.afterburn_mode = self.afterburn_mode;
@@ -901,6 +910,9 @@ impl CanSimApp {
         let Some(result) = &self.result_a else { return };
         match save_csv_with_farfield(&result.trace, Some(result), &path) {
             Ok(()) => {
+                if let Some(dir) = path.parent() {
+                    let _ = cansim::export::save_receiver_csvs(result, dir);
+                }
                 self.saved_path = Some(path.display().to_string());
                 self.status = format!("Saved to {}", path.display());
             }
@@ -1068,6 +1080,8 @@ impl CanSimApp {
         self.custom_bore_mm = 5.60;
         self.mic_mm = 35.0;
         self.mic_deg = 90.0;
+        self.recording_mic = false;
+        self.extra_receivers.clear();
         self.three_panel = ThreePanelModes::default();
         self.live_frame = None;
         self.live_frame_b = None;
@@ -1114,6 +1128,16 @@ impl CanSimApp {
         self.afterburn_mode = cfg.afterburn_mode;
         self.mic_mm = (cfg.mic_distance_m * 1000.0) as f32;
         self.mic_deg = cfg.mic_angle_deg as f32;
+        self.recording_mic = cfg
+            .receivers
+            .iter()
+            .any(|r| r.name == "Recording mic");
+        self.extra_receivers = cfg
+            .receivers
+            .iter()
+            .filter(|r| r.name != "Recording mic")
+            .cloned()
+            .collect();
         self.flip = cfg.orient.flip_breech;
         self.axis_override = cfg.orient.axis_override;
         self.bore_axis = cfg.orient.bore_axis;
@@ -3034,7 +3058,7 @@ impl eframe::App for CanSimApp {
                                         ui,
                                         "Distance",
                                         &mut self.mic_mm,
-                                        30.0..=300.0,
+                                        10.0..=400.0,
                                         &dist_txt,
                                         "Distance from the muzzle exit to the exterior probe. Keep this identical when comparing two cans.",
                                     );
@@ -3053,6 +3077,56 @@ impl eframe::App for CanSimApp {
                                             .color(TEXT_MUTED),
                                     )
                                     .hover_tip("Keep the same mic distance and angle for every can you compare.");
+                                    ui.add_space(4.0);
+                                    ui.checkbox(
+                                        &mut self.recording_mic,
+                                        "Recording mic: 1.83 m at 0°",
+                                    )
+                                    .hover_tip("Off by default. Adds a far-field station 1.83 m straight downrange, matching a phone recording about 6 ft in front of the muzzle. The bullet's passage is reported separately from the gas blast.");
+                                    let mut remove = None;
+                                    for (i, rx) in self.extra_receivers.iter_mut().enumerate() {
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::DragValue::new(&mut rx.distance_m)
+                                                    .speed(0.01)
+                                                    .range(0.2..=20.0)
+                                                    .suffix(" m"),
+                                            );
+                                            ui.add(
+                                                egui::DragValue::new(&mut rx.angle_deg)
+                                                    .speed(1.0)
+                                                    .range(-20.0..=180.0)
+                                                    .suffix("°"),
+                                            );
+                                            ui.add(
+                                                egui::DragValue::new(&mut rx.height_m)
+                                                    .speed(0.01)
+                                                    .range(-1.0..=1.0)
+                                                    .suffix(" m h"),
+                                            );
+                                            if ui.small_button("Remove").clicked() {
+                                                remove = Some(i);
+                                            }
+                                        });
+                                    }
+                                    if let Some(i) = remove {
+                                        self.extra_receivers.remove(i);
+                                    }
+                                    if ui.button("Add receiver").clicked() {
+                                        self.extra_receivers.push(cansim::farfield::ReceiverSpec {
+                                            name: "Custom".into(),
+                                            distance_m: 1.83,
+                                            angle_deg: 0.0,
+                                            height_m: 0.0,
+                                        });
+                                    }
+                                    ui.label(
+                                        RichText::new(
+                                            "Receivers are off by default. 0° is straight downrange. Height is above bore height.",
+                                        )
+                                        .size(11.0)
+                                        .color(TEXT_MUTED),
+                                    );
                                     ui.add_space(4.0);
                                     ui.checkbox(&mut self.include_bare_baseline, "Bare-muzzle baseline")
                                         .hover_tip("On by default. After the can solve, CanSim runs or reuses a bare muzzle with the same load, barrel, mode, quality, and bullet setting, then reports how many dB quieter the can is at the near mic, at 1 m, and at the shooter's ear. The bare result is cached per load, barrel, quality, and mode.");
@@ -4601,6 +4675,33 @@ fn metrics_ui(ui: &mut egui::Ui, title: &str, result: &cansim::sim::SimResult) {
                 .size(11.0)
                 .color(STATUS_WARN),
         );
+    }
+    for (i, rx) in f.receivers.iter().enumerate() {
+        ui.label(
+            RichText::new(format!(
+                "{}  {:.1} dB SPL   {:.1} dB(A)   SEL {:.1} dB",
+                rx.spec.name, rx.mic.peak_spl_db, rx.mic.peak_a_db, rx.mic.a_sel_db
+            ))
+            .size(12.0)
+            .color(TEXT_SECONDARY),
+        );
+        if let Some(db) = rx.bullet_peak_db {
+            let note = if rx.passage_overlaps_blast {
+                format!("  bullet passage {db:.1} dB, overlaps the blast peak")
+            } else {
+                format!("  bullet passage {db:.1} dB, kept out of the gas-blast level")
+            };
+            ui.label(RichText::new(note).size(11.0).color(TEXT_MUTED));
+        }
+        if let Some(d) = &result.bare_delta {
+            if let Some((_, quieter)) = d.receivers_a_db.get(i) {
+                ui.label(
+                    RichText::new(format!("  {quieter:.1} dB(A) quieter than bare"))
+                        .size(12.0)
+                        .color(STATUS_GOOD),
+                );
+            }
+        }
     }
     if let Some(d) = &result.bare_delta {
         ui.label(

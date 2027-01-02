@@ -75,18 +75,77 @@ impl SurfaceHistory {
 }
 
 /// Standard observer in CanSim coordinates: +Z downrange, muzzle at `muzzle_z`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Observer {
-    pub name: &'static str,
+    pub name: String,
     pub x: f64,
     pub y: f64,
     pub z: f64,
 }
 
+/// Extra far-field station. Distance is from the blast exit, angle is from the
+/// bore axis (0° = straight downrange), and height is above bore height.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReceiverSpec {
+    pub name: String,
+    pub distance_m: f64,
+    pub angle_deg: f64,
+    pub height_m: f64,
+}
+
+impl ReceiverSpec {
+    /// Phone-recording station: 6 ft, 1.83 m, straight downrange.
+    pub fn recording_mic() -> Self {
+        Self {
+            name: "Recording mic".into(),
+            distance_m: 1.83,
+            angle_deg: 0.0,
+            height_m: 0.0,
+        }
+    }
+
+    pub fn observer(&self, muzzle_z: f64) -> Observer {
+        let ang = self.angle_deg.to_radians();
+        let horiz = self.distance_m * ang.sin();
+        Observer {
+            name: self.name.clone(),
+            x: horiz,
+            y: self.height_m,
+            z: muzzle_z + self.distance_m * ang.cos(),
+        }
+    }
+
+    pub fn range_m(&self) -> f64 {
+        (self.distance_m * self.distance_m + self.height_m * self.height_m).sqrt()
+    }
+}
+
+/// Bullet state used to separate the bullet's passage from the gas blast.
+#[derive(Clone, Copy, Debug)]
+pub struct BulletPassage {
+    pub speed_mps: f64,
+    /// Simulation time when the bullet nose reaches the blast exit.
+    pub exit_time_s: f64,
+}
+
+/// One extra receiver after the Kirchhoff propagation.
+#[derive(Clone, Debug)]
+pub struct ReceiverResult {
+    pub spec: ReceiverSpec,
+    pub mic: FarMic,
+    /// Peak of the bullet passage window. `None` when the station is not near the axis
+    /// or the bullet is off.
+    pub bullet_peak_pa: Option<f64>,
+    pub bullet_peak_db: Option<f64>,
+    /// True when the bullet-passage window contains the blast peak, so the
+    /// two cannot be separated on this waveform.
+    pub passage_overlaps_blast: bool,
+}
+
 /// 1 m beside the blast exit, 90° to the bore, at bore height.
 pub fn observer_1m(muzzle_z: f64) -> Observer {
     Observer {
-        name: "1 m",
+        name: "1 m".into(),
         x: MIC_1M,
         y: 0.0,
         z: muzzle_z,
@@ -112,7 +171,7 @@ pub fn observer_ear(muzzle_z: f64, barrel_in: f64, exit_ahead_of_bare_muzzle_m: 
     let barrel_m = barrel_in.clamp(3.0, 20.0) * INCH_M;
     let behind_exit = barrel_m + EAR_BEHIND_BREECH_M + exit_ahead_of_bare_muzzle_m.max(0.0);
     Observer {
-        name: "ear",
+        name: "ear".into(),
         x: EAR_LATERAL_M,
         y: 0.0,
         z: muzzle_z - behind_exit,
@@ -167,6 +226,8 @@ pub struct FarFieldReport {
     /// sat on the last samples of the reconstructed window.
     pub too_short: bool,
     pub warning: String,
+    /// Extra stations. Empty unless the run asked for receivers.
+    pub receivers: Vec<ReceiverResult>,
 }
 
 /// Closed cylinder around the muzzle blast, inset from the CFD boundary.
@@ -371,7 +432,7 @@ fn fluid_or_ambient(field: &Field2D, iz: usize, ir: usize) -> Prim {
 pub fn kirchhoff_waveform(
     panels: &[SurfacePanel],
     hist: &SurfaceHistory,
-    observer: Observer,
+    observer: &Observer,
     c: f64,
     t_end: f64,
     dt_out: f64,
@@ -517,22 +578,70 @@ pub fn propagate_run(
     z0: f64,
     z1: f64,
 ) -> FarFieldReport {
+    propagate_receivers(
+        panels,
+        hist,
+        muzzle_z,
+        barrel_in,
+        exit_ahead_of_bare_muzzle_m,
+        radius,
+        z0,
+        z1,
+        &[],
+        None,
+    )
+}
+
+/// Propagate to the default stations and any extra receivers.
+///
+/// Extra receivers lengthen the reconstructed window to the farthest station.
+/// A receiver within 12° of the bore has the bullet-passage window removed
+/// from the gas-blast peak and from the −2 to +40 ms SEL window.
+pub fn propagate_receivers(
+    panels: &[SurfacePanel],
+    hist: &SurfaceHistory,
+    muzzle_z: f64,
+    barrel_in: f64,
+    exit_ahead_of_bare_muzzle_m: f64,
+    radius: f64,
+    z0: f64,
+    z1: f64,
+    receivers: &[ReceiverSpec],
+    bullet: Option<BulletPassage>,
+) -> FarFieldReport {
     let c = c_amb();
     let ear = observer_ear(muzzle_z, barrel_in, exit_ahead_of_bare_muzzle_m);
     let m1 = observer_1m(muzzle_z);
-    let r_max = MIC_1M.max(ear_range_m(barrel_in, exit_ahead_of_bare_muzzle_m));
+    let r_default = MIC_1M.max(ear_range_m(barrel_in, exit_ahead_of_bare_muzzle_m));
+    let mut r_extra = r_default;
+    for spec in receivers {
+        r_extra = r_extra.max(spec.range_m());
+    }
     let t_last = hist.t.last().copied().unwrap_or(0.0);
-    let t_obs_end = t_last + (r_max + radius) / c + 0.0004;
+    // Default stations keep the v0.2.39 window. Extra receivers get a window
+    // long enough for their own range.
+    let t_obs_end = t_last + (r_default + radius) / c + 0.0004;
+    let t_extra_end = t_last + (r_extra + radius) / c + 0.0004;
     let dt_out = 1.0 / 48_000.0;
-    let (t1, p1) = kirchhoff_waveform(panels, hist, m1, c, t_obs_end, dt_out);
-    let (te, pe) = kirchhoff_waveform(panels, hist, ear, c, t_obs_end, dt_out);
+    let (t1, p1) = kirchhoff_waveform(panels, hist, &m1, c, t_obs_end, dt_out);
+    let (te, pe) = kirchhoff_waveform(panels, hist, &ear, c, t_obs_end, dt_out);
     let mic_1m = FarMic::from_waveform(t1, p1);
     let mic_ear = FarMic::from_waveform(te, pe);
+    let mut receiver_results = Vec::with_capacity(receivers.len());
+    let mut late_receiver = false;
+    for spec in receivers {
+        let obs = spec.observer(muzzle_z);
+        let (t, p) = kirchhoff_waveform(panels, hist, &obs, c, t_extra_end, dt_out);
+        let result = score_receiver(spec, t, p, bullet, c);
+        late_receiver |= observer_peak_at_end(&result.mic);
+        receiver_results.push(result);
+    }
     let unfinished = surface_pulse_unfinished(hist);
-    let late_peak = observer_peak_at_end(&mic_1m) || observer_peak_at_end(&mic_ear);
+    let late_peak =
+        observer_peak_at_end(&mic_1m) || observer_peak_at_end(&mic_ear) || late_receiver;
     let too_short = unfinished || late_peak;
     let warning = if too_short {
-        "Far-field peak may be incomplete: the run ended before the blast finished crossing the recording surface or arriving at 1 m / the ear. Lengthen the run.".into()
+        "Far-field peak may be incomplete: the run ended before the blast finished crossing the recording surface or arriving at a receiver. Lengthen the run.".into()
     } else {
         String::new()
     };
@@ -546,6 +655,84 @@ pub fn propagate_run(
         surface_z1: z1,
         too_short,
         warning,
+        receivers: receiver_results,
+    }
+}
+
+fn score_receiver(
+    spec: &ReceiverSpec,
+    t: Vec<f64>,
+    p: Vec<f64>,
+    bullet: Option<BulletPassage>,
+    c: f64,
+) -> ReceiverResult {
+    let near_axis = spec.angle_deg.abs() <= 12.0;
+    let bullet_window = match (near_axis, bullet) {
+        (true, Some(b)) if b.speed_mps > 1.0 => {
+            let t_b = b.exit_time_s + spec.range_m() / b.speed_mps;
+            Some((t_b - 0.0003, t_b + 0.0010))
+        }
+        _ => None,
+    };
+    let arrival = spec.range_m() / c;
+    let sel_lo = arrival - 0.002;
+    let sel_hi = arrival + 0.040;
+    let mut peak: f64 = 0.0;
+    let mut peak_t = arrival;
+    let mut bullet_peak: f64 = 0.0;
+    let mut sel_t = Vec::new();
+    let mut sel_p = Vec::new();
+    for i in 0..t.len().min(p.len()) {
+        let op = (p[i] - P_AMB).abs();
+        let in_bullet = bullet_window.is_some_and(|(a, b)| t[i] >= a && t[i] <= b);
+        if in_bullet {
+            bullet_peak = bullet_peak.max(op);
+        }
+        if t[i] >= sel_lo && t[i] <= sel_hi {
+            if op > peak {
+                peak = op;
+                peak_t = t[i];
+            }
+            sel_t.push(t[i]);
+            sel_p.push(p[i]);
+        }
+    }
+    let overlaps = bullet_window.is_some_and(|(a, b)| peak_t >= a && peak_t <= b);
+    // A phone records the blast and, near the axis, the bullet passage.
+    // Report the arrival-window level. Remove the passage from that level
+    // only when the passage peak is separate from the blast peak.
+    let mut gas_peak = peak;
+    if let Some((a, b)) = bullet_window {
+        if !overlaps {
+            gas_peak = 0.0;
+            for i in 0..t.len().min(p.len()) {
+                if t[i] >= sel_lo && t[i] <= sel_hi && !(t[i] >= a && t[i] <= b) {
+                    gas_peak = gas_peak.max((p[i] - P_AMB).abs());
+                }
+            }
+            sel_t.clear();
+            sel_p.clear();
+            for i in 0..t.len().min(p.len()) {
+                if t[i] >= sel_lo && t[i] <= sel_hi && !(t[i] >= a && t[i] <= b) {
+                    sel_t.push(t[i]);
+                    sel_p.push(p[i]);
+                }
+            }
+        }
+    }
+    let mut mic = FarMic::from_waveform(t, p);
+    mic.peak_overpressure_pa = gas_peak;
+    mic.peak_spl_db = spl_db(gas_peak);
+    if sel_t.len() >= 4 {
+        mic.peak_a_db = a_weighted_peak_db(&sel_t, &sel_p);
+        mic.a_sel_db = a_weighted_sel(&sel_t, &sel_p);
+    }
+    ReceiverResult {
+        spec: spec.clone(),
+        mic,
+        bullet_peak_pa: bullet_window.map(|_| bullet_peak),
+        bullet_peak_db: bullet_window.map(|_| spl_db(bullet_peak)),
+        passage_overlaps_blast: overlaps,
     }
 }
 
@@ -648,20 +835,20 @@ mod tests {
         let r1 = 1.0;
         let r2 = 2.0;
         let obs1 = Observer {
-            name: "1m",
+            name: "1m".into(),
             x: r1,
             y: 0.0,
             z: 0.0,
         };
         let obs2 = Observer {
-            name: "2m",
+            name: "2m".into(),
             x: r2,
             y: 0.0,
             z: 0.0,
         };
         let t_end = 0.0012 + r2 / c + 0.0004;
-        let (t_a, p_a) = kirchhoff_waveform(&panels, &hist, obs1, c, t_end, 1.0 / 96_000.0);
-        let (t_b, p_b) = kirchhoff_waveform(&panels, &hist, obs2, c, t_end, 1.0 / 96_000.0);
+        let (t_a, p_a) = kirchhoff_waveform(&panels, &hist, &obs1, c, t_end, 1.0 / 96_000.0);
+        let (t_b, p_b) = kirchhoff_waveform(&panels, &hist, &obs2, c, t_end, 1.0 / 96_000.0);
         let (ta, pa) = peak_op(&t_a, &p_a);
         let (tb, pb) = peak_op(&t_b, &p_b);
         let expect_a = amp / r1;
@@ -747,5 +934,75 @@ mod tests {
         assert!((bare.z - (-(16.0 * INCH_M + EAR_BEHIND_BREECH_M))).abs() < 1e-12);
         assert_eq!(exit_ahead_of_bare_muzzle_m(0.0, 0.0), 0.0);
         assert_eq!(exit_ahead_of_bare_muzzle_m(0.10, 0.20), 0.0);
+    }
+
+    #[test]
+    fn recording_station_matches_spherical_decay_on_axis_and_abeam() {
+        let radius = 0.08;
+        let amp = 40.0;
+        let sigma = 4.0e-5;
+        let t_peak = 2.0e-4;
+        let hist_end = 0.0012;
+        let (panels, hist) = spherical_pulse_history(
+            radius, 18, 36, hist_end, 1.0 / 96_000.0, amp, sigma, t_peak,
+        );
+        let c = c_amb();
+        let range = 1.83;
+        let t_end = hist_end + range / c + 0.0006;
+        for (name, x, z) in [("axis", 0.0, range), ("abeam", range, 0.0)] {
+            let obs = Observer {
+                name: name.into(),
+                x,
+                y: 0.0,
+                z,
+            };
+            let (t, p) = kirchhoff_waveform(&panels, &hist, &obs, c, t_end, 1.0 / 96_000.0);
+            let (ta, pa) = peak_op(&t, &p);
+            let expect = amp / range;
+            assert!(
+                (pa / expect - 1.0).abs() < 0.20,
+                "{name} 1.83 m peak {pa:.2} Pa, expected {expect:.2} Pa"
+            );
+            let t_expect = t_peak + range / c;
+            assert!(
+                (ta - t_expect).abs() < 8.0e-5,
+                "{name} arrival {ta:.6} s, expected {t_expect:.6} s"
+            );
+            assert!(
+                t.last().copied().unwrap_or(0.0) > t_expect + 0.0003,
+                "{name} window ended before the pulse arrived"
+            );
+        }
+    }
+
+    #[test]
+    fn receivers_off_leave_default_stations_unchanged() {
+        let radius = 0.08;
+        let (panels, hist) = spherical_pulse_history(
+            radius, 12, 24, 0.0010, 1.0 / 48_000.0, 40.0, 4.0e-5, 2.0e-4,
+        );
+        let plain = propagate_run(&panels, &hist, 0.0, 16.0, 0.0, radius, -0.05, 0.05);
+        let again = propagate_receivers(
+            &panels, &hist, 0.0, 16.0, 0.0, radius, -0.05, 0.05, &[], None,
+        );
+        assert!(plain.receivers.is_empty());
+        assert!((plain.mic_1m.peak_spl_db - again.mic_1m.peak_spl_db).abs() < 1e-9);
+        assert!((plain.mic_ear.peak_a_db - again.mic_ear.peak_a_db).abs() < 1e-9);
+        let with = propagate_receivers(
+            &panels,
+            &hist,
+            0.0,
+            16.0,
+            0.0,
+            radius,
+            -0.05,
+            0.05,
+            &[ReceiverSpec::recording_mic()],
+            None,
+        );
+        assert!((plain.mic_1m.peak_spl_db - with.mic_1m.peak_spl_db).abs() < 1e-9);
+        assert!((plain.mic_1m.a_sel_db - with.mic_1m.a_sel_db).abs() < 1e-9);
+        assert_eq!(with.receivers.len(), 1);
+        assert!(!with.too_short || plain.too_short);
     }
 }

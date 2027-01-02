@@ -248,6 +248,54 @@ pub fn save_csv(trace: &Trace, path: &Path) -> io::Result<()> {
     save_csv_with_farfield(trace, None, path)
 }
 
+/// Write `receivers.csv` and one waveform CSV per extra receiver.
+pub fn save_receiver_csvs(
+    result: &crate::sim::SimResult,
+    dir: &Path,
+) -> io::Result<()> {
+    if result.farfield.receivers.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(dir)?;
+    let mut summary = File::create(dir.join("receivers.csv"))?;
+    writeln!(
+        summary,
+        "name,distance_m,angle_deg,height_m,peak_spl_db,peak_a_db,a_sel_db,bullet_peak_db,quieter_than_bare_a_db"
+    )?;
+    for (i, rx) in result.farfield.receivers.iter().enumerate() {
+        let quieter = result
+            .bare_delta
+            .as_ref()
+            .and_then(|d| d.receivers_a_db.get(i))
+            .map(|(_, db)| format!("{db:.3}"))
+            .unwrap_or_default();
+        let bullet = rx
+            .bullet_peak_db
+            .map(|db| format!("{db:.3}"))
+            .unwrap_or_default();
+        writeln!(
+            summary,
+            "{},{:.4},{:.2},{:.4},{:.3},{:.3},{:.3},{},{}",
+            rx.spec.name.replace(',', " "),
+            rx.spec.distance_m,
+            rx.spec.angle_deg,
+            rx.spec.height_m,
+            rx.mic.peak_spl_db,
+            rx.mic.peak_a_db,
+            rx.mic.a_sel_db,
+            bullet,
+            quieter
+        )?;
+        let stem = format!("receiver_{i}_{}", rx.spec.name.replace(' ', "_"));
+        let mut wave = File::create(dir.join(format!("{stem}.csv")))?;
+        writeln!(wave, "t_s,p_Pa,dp_Pa")?;
+        for (t, p) in rx.mic.t.iter().zip(rx.mic.p.iter()) {
+            writeln!(wave, "{t:.8e},{p:.6},{:.6}", p - crate::gas::P_AMB)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn save_csv_with_farfield(
     trace: &Trace,
     result: Option<&crate::sim::SimResult>,
