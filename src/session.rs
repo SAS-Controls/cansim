@@ -17,7 +17,8 @@ use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"CANSIM01";
 /// Combined format: PR #4 Can B settings plus PR #5 3D blast metadata.
-const VERSION: u32 = 9;
+const VERSION: u32 = 10;
+const VERSION_RECEIVERS: u32 = 10;
 const VERSION_BORE: u32 = 9;
 const VERSION_AFTERBURN: u32 = 8;
 const VERSION_FAR: u32 = 7;
@@ -143,6 +144,7 @@ pub fn load_session(path: &Path) -> Result<SavedSession, String> {
         .map_err(|_| "This CanSim session is truncated.".to_string())?;
     let version = u32::from_le_bytes(ver);
     if version != VERSION
+        && version != VERSION_RECEIVERS
         && version != VERSION_AFTERBURN
         && version != VERSION_FAR
         && version != VERSION_BLAST
@@ -411,6 +413,13 @@ fn write_session(out: &mut Vec<u8>, session: &SavedSession) -> Result<(), String
     };
     write_f32(out, bx);
     write_f32(out, by);
+    write_u32(out, session.config.receivers.len() as u32);
+    for rx in &session.config.receivers {
+        write_string(out, &rx.name)?;
+        write_f64(out, rx.distance_m);
+        write_f64(out, rx.angle_deg);
+        write_f64(out, rx.height_m);
+    }
     Ok(())
 }
 
@@ -525,6 +534,23 @@ fn read_session(raw: &[u8], version: u32) -> Result<SavedSession, String> {
     } else {
         config.orient.bore_axis = crate::mesh::BoreAxisMode::Auto;
     }
+    if version >= VERSION_RECEIVERS {
+        let n = cur.u32()? as usize;
+        if n > 32 {
+            return Err("This CanSim session has too many receivers.".into());
+        }
+        config.receivers.clear();
+        for _ in 0..n {
+            config.receivers.push(crate::farfield::ReceiverSpec {
+                name: cur.string()?,
+                distance_m: cur.f64()?,
+                angle_deg: cur.f64()?,
+                height_m: cur.f64()?,
+            });
+        }
+    } else {
+        config.receivers.clear();
+    }
     if cur.pos != raw.len() {
         return Err("This CanSim session has trailing data.".into());
     }
@@ -629,6 +655,7 @@ fn read_config(cur: &mut Cursor<'_>) -> Result<SimConfig, String> {
         afterburn_t_ignite_k: crate::afterburn::T_IGNITE_K,
         afterburn_t_sustain_k: crate::afterburn::T_SUSTAIN_K,
         afterburn_strain_a: crate::afterburn::STRAIN_A,
+        receivers: Vec::new(),
     })
 }
 
@@ -699,7 +726,7 @@ fn write_result(out: &mut Vec<u8>, result: &SimResult) -> Result<(), String> {
     }
     write_farfield(out, &result.farfield)?;
     write_bare(out, result.bare.as_ref())?;
-    write_bare_delta(out, result.bare_delta.as_ref());
+    write_bare_delta(out, result.bare_delta.as_ref())?;
     Ok(())
 }
 
@@ -759,17 +786,17 @@ fn read_result(cur: &mut Cursor<'_>, version: u32) -> Result<SimResult, String> 
         body_shell_r,
         backend: String::new(),
         farfield: if version >= VERSION_FAR {
-            read_farfield(cur)?
+            read_farfield(cur, version)?
         } else {
             crate::farfield::FarFieldReport::default()
         },
         bare: if version >= VERSION_FAR {
-            read_bare(cur)?
+            read_bare(cur, version)?
         } else {
             None
         },
         bare_delta: if version >= VERSION_FAR {
-            read_bare_delta(cur)?
+            read_bare_delta(cur, version)?
         } else {
             None
         },
@@ -854,11 +881,28 @@ fn write_farfield(out: &mut Vec<u8>, f: &crate::farfield::FarFieldReport) -> Res
     write_f64(out, f.surface_z1);
     write_u8(out, f.too_short as u8);
     write_string(out, &f.warning)?;
+    write_u32(out, f.receivers.len() as u32);
+    for rx in &f.receivers {
+        write_string(out, &rx.spec.name)?;
+        write_f64(out, rx.spec.distance_m);
+        write_f64(out, rx.spec.angle_deg);
+        write_f64(out, rx.spec.height_m);
+        write_far_mic(out, &rx.mic)?;
+        match rx.bullet_peak_pa {
+            Some(p) => {
+                write_u8(out, 1);
+                write_f64(out, p);
+                write_f64(out, rx.bullet_peak_db.unwrap_or(0.0));
+            }
+            None => write_u8(out, 0),
+        }
+        write_u8(out, rx.passage_overlaps_blast as u8);
+    }
     Ok(())
 }
 
-fn read_farfield(cur: &mut Cursor<'_>) -> Result<crate::farfield::FarFieldReport, String> {
-    Ok(crate::farfield::FarFieldReport {
+fn read_farfield(cur: &mut Cursor<'_>, version: u32) -> Result<crate::farfield::FarFieldReport, String> {
+    let mut report = crate::farfield::FarFieldReport {
         mic_1m: read_far_mic(cur)?,
         mic_ear: read_far_mic(cur)?,
         ear_behind_exit_m: cur.f64()?,
@@ -868,7 +912,37 @@ fn read_farfield(cur: &mut Cursor<'_>) -> Result<crate::farfield::FarFieldReport
         surface_z1: cur.f64()?,
         too_short: cur.u8()? != 0,
         warning: cur.string()?,
-    })
+        receivers: Vec::new(),
+    };
+    if version >= VERSION_RECEIVERS {
+        let n = cur.u32()? as usize;
+        if n > 32 {
+            return Err("This CanSim session has too many receivers.".into());
+        }
+        for _ in 0..n {
+            let spec = crate::farfield::ReceiverSpec {
+                name: cur.string()?,
+                distance_m: cur.f64()?,
+                angle_deg: cur.f64()?,
+                height_m: cur.f64()?,
+            };
+            let mic = read_far_mic(cur)?;
+            let (bullet_peak_pa, bullet_peak_db) = if cur.u8()? != 0 {
+                (Some(cur.f64()?), Some(cur.f64()?))
+            } else {
+                (None, None)
+            };
+            let passage_overlaps_blast = cur.u8()? != 0;
+            report.receivers.push(crate::farfield::ReceiverResult {
+                spec,
+                mic,
+                bullet_peak_pa,
+                bullet_peak_db,
+                passage_overlaps_blast,
+            });
+        }
+    }
+    Ok(report)
 }
 
 fn write_metrics_full(out: &mut Vec<u8>, m: &Metrics) {
@@ -897,20 +971,23 @@ fn write_bare(out: &mut Vec<u8>, bare: Option<&crate::baseline::BareBaseline>) -
     Ok(())
 }
 
-fn read_bare(cur: &mut Cursor<'_>) -> Result<Option<crate::baseline::BareBaseline>, String> {
+fn read_bare(cur: &mut Cursor<'_>, version: u32) -> Result<Option<crate::baseline::BareBaseline>, String> {
     if cur.u8()? == 0 {
         return Ok(None);
     }
     Ok(Some(crate::baseline::BareBaseline {
         metrics: read_metrics_full(cur)?,
-        farfield: read_farfield(cur)?,
+        farfield: read_farfield(cur, version)?,
         wall_s: cur.f64()?,
         notes: cur.string()?,
         from_cache: cur.u8()? != 0,
     }))
 }
 
-fn write_bare_delta(out: &mut Vec<u8>, d: Option<&crate::baseline::BareDelta>) {
+fn write_bare_delta(
+    out: &mut Vec<u8>,
+    d: Option<&crate::baseline::BareDelta>,
+) -> Result<(), String> {
     match d {
         Some(d) => {
             write_u8(out, 1);
@@ -920,23 +997,43 @@ fn write_bare_delta(out: &mut Vec<u8>, d: Option<&crate::baseline::BareDelta>) {
             write_f64(out, d.m1_a_db);
             write_f64(out, d.ear_spl_db);
             write_f64(out, d.ear_a_db);
+            write_u32(out, d.receivers_a_db.len() as u32);
+            for (name, db) in &d.receivers_a_db {
+                write_string(out, name)?;
+                write_f64(out, *db);
+            }
         }
         None => write_u8(out, 0),
     }
+    Ok(())
 }
 
-fn read_bare_delta(cur: &mut Cursor<'_>) -> Result<Option<crate::baseline::BareDelta>, String> {
+fn read_bare_delta(
+    cur: &mut Cursor<'_>,
+    version: u32,
+) -> Result<Option<crate::baseline::BareDelta>, String> {
     if cur.u8()? == 0 {
         return Ok(None);
     }
-    Ok(Some(crate::baseline::BareDelta {
+    let mut delta = crate::baseline::BareDelta {
         near_spl_db: cur.f64()?,
         near_a_db: cur.f64()?,
         m1_spl_db: cur.f64()?,
         m1_a_db: cur.f64()?,
         ear_spl_db: cur.f64()?,
         ear_a_db: cur.f64()?,
-    }))
+        receivers_a_db: Vec::new(),
+    };
+    if version >= VERSION_RECEIVERS {
+        let n = cur.u32()? as usize;
+        if n > 32 {
+            return Err("This CanSim session has too many receiver deltas.".into());
+        }
+        for _ in 0..n {
+            delta.receivers_a_db.push((cur.string()?, cur.f64()?));
+        }
+    }
+    Ok(Some(delta))
 }
 
 fn write_trace(out: &mut Vec<u8>, trace: &Trace) -> Result<(), String> {

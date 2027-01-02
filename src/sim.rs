@@ -4,7 +4,7 @@ use crate::ammo::{AmmoPreset, BlastDrive};
 use crate::axi::AxiSolver;
 use crate::baseline::{BareBaseline, BareDelta};
 use crate::farfield::{
-    blast_surface, propagate_run, sample_surface_3d, sample_surface_axi, FarFieldReport,
+    blast_surface, sample_surface_3d, sample_surface_axi, FarFieldReport,
     SurfaceHistory, SurfacePanel,
 };
 use crate::mesh::{
@@ -87,6 +87,8 @@ pub struct SimConfig {
     pub afterburn_t_ignite_k: f64,
     pub afterburn_t_sustain_k: f64,
     pub afterburn_strain_a: f64,
+    /// Extra far-field receivers. Empty by default so 1 m and ear stay unchanged.
+    pub receivers: Vec<crate::farfield::ReceiverSpec>,
 }
 
 impl Default for SimConfig {
@@ -113,6 +115,7 @@ impl Default for SimConfig {
             afterburn_t_ignite_k: crate::afterburn::T_IGNITE_K,
             afterburn_t_sustain_k: crate::afterburn::T_SUSTAIN_K,
             afterburn_strain_a: crate::afterburn::STRAIN_A,
+            receivers: Vec::new(),
         }
     }
 }
@@ -933,7 +936,15 @@ pub fn run_simulation_can(
         },
         backend: backend_used,
         farfield: {
-            propagate_run(
+            let bullet = if cfg.simulate_bullet {
+                Some(crate::farfield::BulletPassage {
+                    speed_mps: bullet.speed_mps,
+                    exit_time_s: bullet.uncork_time(),
+                })
+            } else {
+                None
+            };
+            crate::farfield::propagate_receivers(
                 &surf_panels,
                 &surf_hist,
                 muzzle_z,
@@ -942,6 +953,8 @@ pub fn run_simulation_can(
                 surf_r,
                 surf_z0,
                 surf_z1,
+                &cfg.receivers,
+                bullet,
             )
         },
         bare: None,

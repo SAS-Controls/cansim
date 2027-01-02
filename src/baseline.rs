@@ -35,6 +35,8 @@ pub struct BareDelta {
     pub m1_a_db: f64,
     pub ear_spl_db: f64,
     pub ear_a_db: f64,
+    /// Quieter-than-bare peak dB(A) for each extra receiver, same order as the run.
+    pub receivers_a_db: Vec<(String, f64)>,
 }
 
 impl BareDelta {
@@ -46,6 +48,17 @@ impl BareDelta {
             m1_a_db: bare.farfield.mic_1m.peak_a_db - can_f.mic_1m.peak_a_db,
             ear_spl_db: bare.farfield.mic_ear.peak_spl_db - can_f.mic_ear.peak_spl_db,
             ear_a_db: bare.farfield.mic_ear.peak_a_db - can_f.mic_ear.peak_a_db,
+            receivers_a_db: can_f
+                .receivers
+                .iter()
+                .zip(bare.farfield.receivers.iter())
+                .map(|(can, bare_rx)| {
+                    (
+                        can.spec.name.clone(),
+                        bare_rx.mic.peak_a_db - can.mic.peak_a_db,
+                    )
+                })
+                .collect(),
         }
     }
 }
@@ -60,6 +73,7 @@ struct CacheKey {
     afterburn: bool,
     afterburn_mode: u8,
     custom: Option<(i32, i32, i32, i32)>,
+    receivers: Vec<(i32, i32, i32)>,
 }
 
 impl CacheKey {
@@ -85,6 +99,17 @@ impl CacheKey {
             } else {
                 None
             },
+            receivers: cfg
+                .receivers
+                .iter()
+                .map(|r| {
+                    (
+                        (r.distance_m * 1000.0).round() as i32,
+                        (r.angle_deg * 10.0).round() as i32,
+                        (r.height_m * 1000.0).round() as i32,
+                    )
+                })
+                .collect(),
         }
     }
 
@@ -99,7 +124,11 @@ impl CacheKey {
             self.afterburn as u8,
             self.afterburn_mode,
             self.custom
-        )
+        ) + &if self.receivers.is_empty() {
+            String::new()
+        } else {
+            format!("_rx{:?}", self.receivers)
+        }
     }
 }
 

@@ -176,16 +176,22 @@ CanSim --headless --stl mycan.stl --ammo 22lr-sv --barrel 16 --mode 2d --quality
 CanSim --headless --stl mycan.stl --ammo 9mm-sub --barrel 16 --bare --out out
 CanSim --headless --stl mycan.stl --no-bullet --no-bare --out out
 CanSim --headless --stl mycan.stl --mode 2d --afterburn both --out out
+CanSim --headless --stl mycan.stl --ammo 22lr-sv --barrel 16 --mode 2d --quality fast --recording-mic --out out
+CanSim --headless --stl mycan.stl --receiver 1.83@0 --receiver 1.0@90 --out out
+CanSim --help
+```
+
+`--mic-dist` is the mic distance in millimetres, from 10 to 400. A value outside that range is rejected. `--mic-angle` is the mic angle in degrees. `--receiver 1.83@0` adds a far-field station, distance in metres and angle from the bore. Repeat the flag for more stations. `--recording-mic` adds the 1.83 m, 0° phone-recording station. `--no-bullet` turns off the moving bullet for a gas-only solve. `--bare` is the default and attaches the cached bare-muzzle baseline. `--no-bare` skips that baseline. `--self-test` checks the shock tube, axisymmetric conservation, MP4 writer, playback speed timing, cutaway polarity, the six-hole slice check, the open-seam rotated slice, `.cansim` round-trip, and configurable 3-Panel slot modes without opening the window.
 
 Drag the right edge of the settings panel to change its width. The width is remembered the next time CanSim opens.
 
 ![Bore-axis controls and detected offset](docs/images/bore_offset.png)
 
 *Geometry bore controls. Auto shows the detected offset from the outer center.*
-CanSim --help
-```
 
-`--mic-dist` is the mic distance in millimetres. `--mic-angle` is the mic angle in degrees. `--no-bullet` turns off the moving bullet for a gas-only solve. `--bare` is the default and attaches the cached bare-muzzle baseline. `--no-bare` skips that baseline. `--self-test` checks the shock tube, axisymmetric conservation, MP4 writer, playback speed timing, cutaway polarity, the six-hole slice check, the open-seam rotated slice, `.cansim` round-trip, and configurable 3-Panel slot modes without opening the window.
+![Far-field receiver editor](docs/images/receiver_editor.png)
+
+*Virtual Mic keeps the near probe. The recording mic and custom receivers are off until you add them. 0° is straight downrange.*
 
 ## Test STLs
 
@@ -198,6 +204,7 @@ Both files are stored threads-up (`Z = 180` breech, `Z = 0` muzzle). CanSim flip
 
 ## Changelog
 
+- **v0.2.40** — Far-field receivers can be placed by distance, angle from the bore, and height. The default stations stay 1 m at 90° and the shooter's ear. A recording-mic preset sits 1.83 m straight downrange, and custom stations can be added in the window or with `--receiver`. Each extra station reports peak SPL, peak dB(A), A-weighted SEL over −2 to +40 ms around arrival, and a waveform CSV. Near 0° the bullet passage is reported separately, and it is left out of the gas-blast level when the two peaks are separated. `--mic-dist` outside 10–400 mm is rejected instead of clamped.
 - **v0.2.39** — Auto bore-axis centering for offset cans, with Outer center and manual X/Y overrides. Afterburn heat uses temperature-dependent mixture cv, follow-up keeps the can interior oxygen-depleted, and baffle drag stays off when a free jet has no solid walls. The status line reports the time actually solved, plus the frame count and frame time span. Pause holds a running solve, Continue resumes it, and a run that ends early says so instead of printing the planned end time.
 - **v0.2.38** — Optional **Afterburn**, off by default. The 2D axisymmetric solver can burn muzzle-gas CO and H2 with the oxygen in the can. First shot, Follow-up, and Both report first-round pop. `--afterburn first|follow|both` does the same from the command line. With Afterburn off, the v0.2.37 blast result is unchanged.
 - **v0.2.37** — The shooter's-ear station subtracts barrel insertion from the can length. A seated barrel already occupies the rear threads, so the blast exit sits `can length − insertion` ahead of the bare muzzle and the ear stays on the rifle. Near-mic and 1 m levels stay the same, and the cutaway and v0.2.25 controls stay the same.

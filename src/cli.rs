@@ -131,7 +131,7 @@ fn print_help() {
          \n\
          GUI:  CanSim\n\
          CLI:  CanSim --headless --stl can.stl [--mode 2d|3d] [--quality fast|standard|high|ultra|max]\n\
-                      [--ammo 22lr-sv] [--barrel 16] [--mic-dist 35] [--mic-angle 90] [--no-bullet] [--bare|--no-bare] [--afterburn first|follow|both] [--t-end 3.2] [--out outdir]\n\
+                      [--ammo 22lr-sv] [--barrel 16] [--mic-dist 35] [--mic-angle 90] [--receiver 1.83@0] [--recording-mic] [--no-bullet] [--bare|--no-bare] [--afterburn first|follow|both] [--t-end 3.2] [--out outdir]\n\
                CanSim --e2e --out /opt/cursor/artifacts\n\
                CanSim --self-test\n\
                CanSim --compare-3d-preview --out /opt/cursor/artifacts/compare_3d_fix_preview.png\n\
@@ -189,6 +189,30 @@ fn parse_quality(s: &str) -> Quality {
     }
 }
 
+fn parse_receiver(spec: &str) -> Result<crate::farfield::ReceiverSpec, String> {
+    let (dist, rest) = spec
+        .split_once('@')
+        .ok_or("--receiver must look like 1.83@0 or 1.83@0+0.1")?;
+    let distance_m: f64 = dist.parse().map_err(|_| "bad receiver distance")?;
+    let (angle, height) = if let Some((a, h)) = rest.split_once('+') {
+        (
+            a.parse::<f64>().map_err(|_| "bad receiver angle")?,
+            h.parse::<f64>().map_err(|_| "bad receiver height")?,
+        )
+    } else {
+        (rest.parse::<f64>().map_err(|_| "bad receiver angle")?, 0.0)
+    };
+    if !(0.2..=20.0).contains(&distance_m) || !(-20.0..=180.0).contains(&angle) {
+        return Err("receiver distance must be 0.2–20 m and angle −20–180°".into());
+    }
+    Ok(crate::farfield::ReceiverSpec {
+        name: format!("{distance_m:.2} m @ {angle:.0}°"),
+        distance_m,
+        angle_deg: angle,
+        height_m: height,
+    })
+}
+
 fn arg_val<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
     args.iter()
         .position(|a| a == key)
@@ -213,7 +237,23 @@ fn headless(args: &[String]) -> Result<(), String> {
     }
     if let Some(d) = arg_val(args, "--mic-dist") {
         let mm: f64 = d.parse().map_err(|_| "bad --mic-dist")?;
-        cfg.mic_distance_m = (mm / 1000.0).clamp(0.010, 0.400);
+        if !(10.0..=400.0).contains(&mm) {
+            return Err("--mic-dist must be between 10 and 400 mm".into());
+        }
+        cfg.mic_distance_m = mm / 1000.0;
+    }
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--receiver" {
+            let spec = args.get(i + 1).ok_or("--receiver needs distance@angle")?;
+            cfg.receivers.push(parse_receiver(spec)?);
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    if args.iter().any(|a| a == "--recording-mic") {
+        cfg.receivers.push(crate::farfield::ReceiverSpec::recording_mic());
     }
     if let Some(a) = arg_val(args, "--mic-angle") {
         let deg: f64 = a.parse().map_err(|_| "bad --mic-angle")?;
@@ -302,6 +342,7 @@ fn headless(args: &[String]) -> Result<(), String> {
 fn dump_result(result: &crate::sim::SimResult, out: &Path) -> Result<(), String> {
     save_csv_with_farfield(&result.trace, Some(result), &out.join("waveform.csv"))
         .map_err(|e| e.to_string())?;
+    crate::export::save_receiver_csvs(result, out).map_err(|e| e.to_string())?;
     if let Some(last) = result.frames.last() {
         let overlay = scene_overlay(result, &result.name);
         let img = render_scene(last, ColorMap::OpenFoamPro, true, &overlay);
@@ -382,6 +423,28 @@ fn print_metrics(result: &crate::sim::SimResult) {
     );
     if f.too_short {
         println!("WARNING: {}", f.warning);
+    }
+    for (i, rx) in f.receivers.iter().enumerate() {
+        println!(
+            "{}  {:.2} m @ {:.0}°   {:.1} dB SPL   {:.1} dB(A) peak   SEL {:.1} dB",
+            rx.spec.name,
+            rx.spec.distance_m,
+            rx.spec.angle_deg,
+            rx.mic.peak_spl_db,
+            rx.mic.peak_a_db,
+            rx.mic.a_sel_db
+        );
+        if let Some(db) = rx.bullet_peak_db {
+            println!("  bullet passage (reported separately)  {db:.1} dB");
+        }
+        if rx.passage_overlaps_blast {
+            println!("  bullet passage overlaps the blast peak; the receiver level keeps both");
+        }
+        if let Some(d) = &result.bare_delta {
+            if let Some((_, quieter)) = d.receivers_a_db.get(i) {
+                println!("  quieter than bare  {quieter:+.1} dB(A)");
+            }
+        }
     }
     if let (Some(bare), Some(d)) = (&result.bare, &result.bare_delta) {
         println!(
